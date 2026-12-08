@@ -483,7 +483,8 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 			if (attach === undefined) s = await spawn();
 			else {
 				try {
-					s = await vm.attach(attach, size);
+					// saved() records only these terminals' pty sessions.
+					s = (await vm.attach(attach, size)) as Pty;
 				} catch (e) {
 					// Gone (kwtty hung it up, or the guest cannot reattach): a tty N terminal gets a new shell.
 					if (!(e instanceof PtyError && e.code === "ENOENT") || !tty || t.gone) throw e;
