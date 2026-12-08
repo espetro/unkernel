@@ -100,6 +100,22 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
+/** Serializable AWS Signature Version 4 credentials lookup for object-store requests. */
+export interface FileGenerationChunkStoreSigV4Spec {
+	kind: "sigv4";
+	region: string;
+	/** Signing service, default s3 (also used by R2-style endpoints). */
+	service?: string;
+	/** Environment variable containing the access key id. The value does not cross as spec data. */
+	accessKeyEnv: string;
+	/** Environment variable containing the secret access key. The value does not cross as spec data. */
+	secretKeyEnv: string;
+	/** Optional environment variable containing a session token. */
+	sessionTokenEnv?: string;
+	/** Use UNSIGNED-PAYLOAD over HTTPS when the provider supports it, avoiding a second large-body hash at the cost of removing payload bytes from the signature. */
+	unsignedPayload?: boolean;
+}
+
 /** Serializable external chunk storage for a file-generation catalog. */
 export interface FileGenerationChunkStoreSpec {
 	kind: "http";
@@ -115,6 +131,8 @@ export interface FileGenerationChunkStoreSpec {
 	headerEnv?: Record<string, string>;
 	/** Node: JSON credential file {"schemaVersion":1,"headers":{...}}, read when the disk opens and reread if the object endpoint rejects credentials, so rotated secrets can be picked up without reopening the disk; rotation agents should replace it atomically; keep it outside the catalog directory. */
 	headersFile?: string;
+	/** Node: sign requests with AWS Signature Version 4 using environment-resolved credentials. */
+	signing?: FileGenerationChunkStoreSigV4Spec;
 }
 
 /** A Node data disk seeded once from a template, whose writes persist in a file-backed overlay generation catalog. */
