@@ -118,6 +118,7 @@ test("flow evaluation: first match wins, wildcards, CIDRs, guards, direct-IP byp
 	assert.equal(evaluateNetPolicyFlow(spec, { transport: "tcp", host: "192.0.2.10", port: 22 }).rule, "cidr");
 	assert.equal(evaluateNetPolicyFlow(spec, { transport: "tcp", host: "192.0.2.10", port: 443 }).rule, "broad", "without a name, hostname rules do not match a direct IP");
 	assert.equal(evaluateNetPolicyFlow(spec, { transport: "tcp", host: "10.1.2.3", port: 443 }).reason, "guard-private-ipv4", "guards precede even a broad allow");
+	assert.equal(evaluateNetPolicyFlow(spec, { transport: "tcp", host: "0.0.0.0", port: 443 }).reason, "guard-loopback", "this-host address space cannot become a loopback SSRF alias");
 	assert.equal(evaluateNetPolicyFlow(spec, { transport: "tcp", host: "169.254.169.254", port: 80 }).reason, "guard-metadata-endpoint");
 
 	const loose = compileNetPolicySpec({ version: 1, defaults: { outbound: "deny", dns: "deny", enforcement: "audit" }, guards: { privateIPv4: "allow", loopback: "allow", linkLocal: "allow", multicast: "allow", metadataEndpoints: "allow" } });
@@ -132,7 +133,7 @@ test("DNS evaluation: host rules permit prerequisite lookups; unmatched names fo
 	assert.equal(evaluateNetPolicyDns(spec, "API.example.com.").decision, "allow");
 	assert.equal(evaluateNetPolicyDns(spec, "bad.example.com").decision, "deny");
 	assert.equal(evaluateNetPolicyDns(spec, "other.example.com").reason, "default-dns-deny");
-	assert.deepEqual(filterNetPolicyAnswers(spec, ["93.184.216.34", "10.0.0.8", "127.0.0.1", "224.0.0.1", "169.254.169.254"]), ["93.184.216.34"]);
+	assert.deepEqual(filterNetPolicyAnswers(spec, ["93.184.216.34", "10.0.0.8", "127.0.0.1", "0.0.0.0", "224.0.0.1", "169.254.169.254"]), ["93.184.216.34"]);
 });
 
 test("declarative backend denies DNS before resolution, filters guarded answers and audits generation/fingerprint", async () => {
