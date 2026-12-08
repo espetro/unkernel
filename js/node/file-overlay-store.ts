@@ -224,6 +224,8 @@ export class FileOverlayStore implements OverlayStore {
 	readonly name: string;
 	readonly dir: string;
 	readonly chunks: ChunkStore;
+	/** @internal Catalog-declared chunk backend binding, when the store was opened through a generation catalog. */
+	readonly chunkStoreBinding?: string;
 	#meta?: FileOverlayMeta;
 	#records = new Map<number, RecordEntry>();
 	#gen = 0;
@@ -233,11 +235,12 @@ export class FileOverlayStore implements OverlayStore {
 	#writes: Promise<void> = Promise.resolve();
 	readonly sync: boolean;
 
-	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend; sync?: boolean } = {}) {
+	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend; sync?: boolean; chunkStoreBinding?: string } = {}) {
 		this.dir = dir;
 		this.name = opts.name ?? `file-overlay:${dir}`;
 		this.sync = opts.sync ?? true;
 		this.chunks = opts.chunks instanceof ChunkStore ? opts.chunks : new ChunkStore(opts.chunks ?? new FileChunkStoreBackend(join(dir, "chunks"), "file-overlay-chunks", { sync: this.sync }));
+		this.chunkStoreBinding = opts.chunkStoreBinding;
 	}
 
 	get gen(): number {
