@@ -24,6 +24,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #11 — net: proxy custom backends in worker mode](https://github.com/espetro/unkernel/pull/11) | [#15](https://github.com/pithings/unkernel/issues/15), worker custom `NetBackend` | Implementation-ready. Typecheck and worker-proxy tests pass; round-trip measurements plus real-kernel worker-mode DNS/TCP/source/half-close validation in PR |
 | [PR #12 — disk: flush file images off the vCPU thread](https://github.com/espetro/unkernel/pull/12) | [#197](https://github.com/pithings/unkernel/issues/197), fsync stalls | Host-side implementation slice. 128 MiB isolated flush event-loop lag improved from 42.1 ms synchronous to 1.2 ms asynchronous; real-kernel 128 MiB write-plus-fsync median lag improved from 92.0 ms upstream to 23.3 ms branch, with residual workload/writeback noise |
 | [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Fixes a pre-existing Node 26 race reproduced on unmodified `main`; full block suite 36/36 locally |
+| [PR #46 — test: make vsock refusal injection deterministic](https://github.com/espetro/unkernel/pull/46) | Test reliability prerequisite | Removes a probabilistic vsock assertion observed failing once during validation; deterministic first/seventh-packet refusal preserves retry coverage, focused inline+worker test repeated 5/5 runs (10/10 instances), typecheck pass |
 | [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 4.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 18/18 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown evidence and exact-token Node/Python lockfile transitive native dependency evidence included |
@@ -414,7 +415,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 
 ## 6. Recommended review/publication order
 
-1. Test correctness prerequisite: PR #13.
+1. Test correctness prerequisites: PR #13 and PR #46.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30/#37 (#41), PR #36 (#43 host-side).
 3. Agent validation infrastructure: PR #4.
 4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18 and object-backend PR #40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39, #41, #42, #43, #44 and #45.
