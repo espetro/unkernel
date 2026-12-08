@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { createServer, connect as tcpConnect, type Server, type Socket } from "node:net";
 import { Duplex } from "node:stream";
 import type { GuestConnect } from "../js/core/http.ts";
-import { WebSocketHandshakeError, websocketOver, type GuestWebSocket } from "../js/core/ws.ts";
+import { WebSocketHandshakeError, guestWebSocketConstructor, websocketOver, type GuestWebSocket, type GuestWebSocketCompat } from "../js/core/ws.ts";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -276,6 +276,86 @@ test("cancelling messages closes the connection", async () => {
 	const ws = await websocketOver(connect, "ws://localhost/");
 	await ws.messages.cancel();
 	assert.deepEqual(await ws.closed, { code: 1000, reason: "", wasClean: true });
+	await done;
+	server.close();
+});
+
+function once(ws: GuestWebSocketCompat, type: string): Promise<Event> {
+	return new Promise((resolve) => ws.addEventListener(type, resolve, { once: true }));
+}
+
+test("browser-shaped constructor: events, binaryType, send and close", async () => {
+	const { connect, done, server } = await setup(async (p) => {
+		const r = await p.head();
+		p.accept(r.headers.get("sec-websocket-key")!, "Sec-WebSocket-Protocol: b\r\n");
+		const f1 = await p.frame();
+		assert.equal(f1!.payload.toString(), "héllo");
+		const f2 = await p.frame();
+		assert.deepEqual([...f2!.payload], [1, 2]);
+		p.send(1, "from guest");
+		p.send(2, new Uint8Array([9, 8]));
+		p.close(1000, "done");
+		const echo = await p.frame();
+		assert.equal(echo!.op, 8);
+	});
+	const WS = guestWebSocketConstructor({ connect });
+	const ws = new WS("ws://localhost:8080/", ["a", "b"]);
+	assert.equal(ws.readyState, WS.CONNECTING);
+	assert.equal(WS.OPEN, 1);
+	assert.throws(() => ws.send("early"), { name: "InvalidStateError" });
+	const opened = once(ws, "open");
+	const closedEvent = once(ws, "close");
+	const messages: unknown[] = [];
+	ws.addEventListener("message", (ev) => messages.push((ev as MessageEvent).data));
+	await opened;
+	assert.equal(ws.readyState, ws.OPEN);
+	assert.equal(ws.protocol, "b");
+	assert.equal(ws.extensions, "");
+	assert.equal(ws.binaryType, "blob");
+	ws.binaryType = "arraybuffer";
+	ws.send("héllo");
+	ws.send(new Uint8Array([1, 2]).buffer);
+	const close = (await closedEvent) as CloseEvent;
+	assert.equal(ws.readyState, ws.CLOSED);
+	assert.deepEqual([close.code, close.reason, close.wasClean], [1000, "done", true]);
+	assert.deepEqual(await ws.closed, { code: 1000, reason: "done", wasClean: true });
+	assert.equal(messages[0], "from guest");
+	assert.deepEqual([...new Uint8Array(messages[1] as ArrayBuffer)], [9, 8]);
+	await done;
+	server.close();
+});
+
+test("browser-shaped constructor: a failed handshake is error then close 1006", async () => {
+	const { connect, server } = await setup(async (p) => {
+		await p.head();
+		p.socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+	});
+	const WS = guestWebSocketConstructor(connect);
+	const ws = new WS("ws://localhost/");
+	const events: string[] = [];
+	ws.onerror = () => events.push("error");
+	ws.onclose = () => events.push("close");
+	assert.deepEqual(await ws.closed, { code: 1006, reason: "", wasClean: false });
+	assert.deepEqual(events, ["error", "close"]);
+	server.close();
+});
+
+test("browser-shaped constructor: close follows a message sent in the same task", async () => {
+	const { connect, done, server } = await setup(async (p) => {
+		const r = await p.head();
+		p.accept(r.headers.get("sec-websocket-key")!);
+		const data = await p.frame();
+		assert.deepEqual([data!.op, data!.payload.toString()], [1, "before close"]);
+		const close = await p.frame();
+		assert.equal(close!.op, 8);
+		p.close(1000, "ok");
+	});
+	const WS = guestWebSocketConstructor(connect);
+	const ws = new WS("ws://localhost/");
+	await once(ws, "open");
+	ws.send("before close");
+	ws.close(1000);
+	assert.deepEqual(await ws.closed, { code: 1000, reason: "ok", wasClean: true });
 	await done;
 	server.close();
 });
