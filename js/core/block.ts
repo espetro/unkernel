@@ -18,7 +18,8 @@
 // (DirectBlocks, in core/cpu.ts), with no hop through CPU 0.
 //
 // Backends (all share one interface, BlockDevice):
-//   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
+//   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node),
+//     fdatasync off the vCPU thread.
 //   * OpfsDisk (opfs-disk.ts): a disk in a directory of extent files with
 //     synchronous handles (OPFS in a dedicated worker, web/opfs.ts), no
 //     write cache, as FileDisk.
