@@ -31,7 +31,7 @@ export { FileChunkStoreBackend } from "./node/chunk-store-file.ts";
 export { FileOverlayStore } from "./node/file-overlay-store.ts";
 export type { FileOverlayCompactionResult } from "./node/file-overlay-store.ts";
 export { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, deleteFileOverlayGeneration, flattenFileOverlayGenerationChain, forkFileOverlayGeneration, listFileOverlayGenerations, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "./node/file-overlay-generations.ts";
-export type { FileOverlayGenerationFlattenResult, FileOverlayGenerationGcResult, FileOverlayGenerationLockOptions, FileOverlayGenerationMeta } from "./node/file-overlay-generations.ts";
+export type { FileOverlayGenerationCatalogOptions, FileOverlayGenerationChunkStoreOptions, FileOverlayGenerationFlattenResult, FileOverlayGenerationGcResult, FileOverlayGenerationLockOptions, FileOverlayGenerationMeta, FileOverlayGenerationOpenOptions } from "./node/file-overlay-generations.ts";
 export { FileOverlayGenerationLockError, lockFileOverlayGenerationCatalog } from "./node/file-overlay-generation-lock.ts";
 export type { FileOverlayGenerationCatalogLock } from "./node/file-overlay-generation-lock.ts";
 export { DistroFetchError, RELEASE_REPO, defaultCacheDir } from "./node/distro-fetch.ts";

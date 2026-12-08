@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // File-backed overlay generation catalog. Each generation is one directory
 // holding a FileOverlayStore plus a small generation.json written atomically.
+// Chunk bytes use the catalog-local .chunks store by default; a new catalog
+// can instead bind them to a caller-supplied external chunk store in
+// catalog.json, so a later open cannot split bytes across stores accidentally.
 // Parent metadata is marked sealed before a child is created, so reopening an
 // old generation cannot silently rewrite history; fork it instead. Catalog
 // mutations are serialized by the advisory single-writer lock in .lock.
@@ -9,7 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { ChunkStore } from "../core/chunk-store.ts";
+import { ChunkStore, type ChunkStoreBackend } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer, type OverlayGenerationWriteSerializer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
 import { FileOverlayStore, replayFileOverlayBatches, scanFileOverlayChunkReferences, writeFileOverlayCheckpointStore, type FileOverlayCompactionResult, type FileOverlayRecordEntry } from "./file-overlay-store.ts";
@@ -55,6 +58,116 @@ export interface FileOverlayGenerationLockOptions {
 	lockTimeoutMs?: number;
 }
 
+export interface FileOverlayGenerationChunkStoreOptions {
+	/** External content-addressed store for chunk bytes. Overlay metadata and batch manifests remain local files. */
+	chunkStore?: ChunkStore | ChunkStoreBackend;
+	/** Stable non-secret configuration identifier bound into catalog.json when a new external catalog is created. Required with chunkStore; use the same id exactly when the backend targets equivalent object contents. */
+	chunkStoreId?: string;
+}
+
+export interface FileOverlayGenerationCatalogOptions extends FileOverlayGenerationLockOptions, FileOverlayGenerationChunkStoreOptions {}
+
+export interface FileOverlayGenerationOpenOptions extends FileOverlayGenerationChunkStoreOptions {
+	maxDepth?: number;
+	withWrite?: OverlayGenerationWriteSerializer;
+}
+
+const CATALOG_SCHEMA_VERSION = 1;
+const CATALOG_META = "catalog.json";
+type CatalogChunkBinding = { kind: "file" } | { kind: "external"; id: string };
+interface FileOverlayGenerationCatalogMeta {
+	schemaVersion: typeof CATALOG_SCHEMA_VERSION;
+	chunkStore: CatalogChunkBinding;
+}
+
+function validChunkStoreId(id: unknown): id is string {
+	return typeof id === "string" && id.length > 0 && id.length <= 256 && !/[\0-\x1f\x7f]/.test(id);
+}
+
+function parseCatalogMeta(input: unknown): FileOverlayGenerationCatalogMeta {
+	if (!input || typeof input !== "object") throw invalid("catalog metadata is not an object");
+	const meta = input as Record<string, unknown>;
+	for (const key of Object.keys(meta)) if (!["schemaVersion", "chunkStore"].includes(key)) throw invalid(`unknown catalog metadata field ${key}`);
+	if (meta.schemaVersion !== CATALOG_SCHEMA_VERSION) throw invalid(`unsupported catalog schemaVersion ${String(meta.schemaVersion)}`);
+	if (!meta.chunkStore || typeof meta.chunkStore !== "object") throw invalid("catalog chunkStore is not an object");
+	const store = meta.chunkStore as Record<string, unknown>;
+	for (const key of Object.keys(store)) if (!["kind", "id"].includes(key)) throw invalid(`unknown catalog chunkStore field ${key}`);
+	if (store.kind === "file") {
+		if (store.id !== undefined) throw invalid("file catalog chunkStore cannot carry an id");
+		return { schemaVersion: CATALOG_SCHEMA_VERSION, chunkStore: { kind: "file" } };
+	}
+	if (store.kind !== "external" || !validChunkStoreId(store.id)) throw invalid("catalog external chunkStore id is invalid");
+	return { schemaVersion: CATALOG_SCHEMA_VERSION, chunkStore: { kind: "external", id: store.id } };
+}
+
+function catalogMetaPath(rootDir: string): string {
+	return join(rootDir, CATALOG_META);
+}
+
+async function readCatalogBinding(rootDir: string): Promise<FileOverlayGenerationCatalogMeta | undefined> {
+	try {
+		return parseCatalogMeta(JSON.parse(await readFile(catalogMetaPath(rootDir), "utf8")));
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+async function catalogHasDurableEntries(rootDir: string): Promise<boolean> {
+	let entries;
+	try {
+		entries = await readdir(rootDir, { withFileTypes: true });
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
+		throw error;
+	}
+	return entries.some((entry) => entry.name !== CATALOG_META && entry.name !== ".lock" && !entry.name.startsWith(".lock-reclaim-"));
+}
+
+interface ResolvedCatalogChunks {
+	chunks: ChunkStore;
+	external: boolean;
+	binding: string;
+}
+
+/**
+ * Resolve the catalog's chunk backend fail-closed. An external backend is
+ * bound once in catalog.json so a later open cannot silently split chunk
+ * bytes between local .chunks files and the remote/object backend. Existing
+ * catalogs without catalog.json are legacy file-backed catalogs.
+ */
+async function resolveCatalogChunks(rootDir: string, opts: FileOverlayGenerationChunkStoreOptions | undefined, { create = false }: { create?: boolean } = {}): Promise<ResolvedCatalogChunks> {
+	const storeInput = opts?.chunkStore;
+	const suppliedStore = storeInput === undefined ? undefined : storeInput instanceof ChunkStore ? storeInput : new ChunkStore(storeInput);
+	const supplied = suppliedStore !== undefined;
+	const id = opts?.chunkStoreId;
+	if (supplied && id === undefined) throw new OverlayGenerationError("chunkStore and chunkStoreId must be supplied together");
+	if (!supplied && id !== undefined) throw new OverlayGenerationError("chunkStore and chunkStoreId must be supplied together");
+	if (id !== undefined && !validChunkStoreId(id)) throw new OverlayGenerationError("chunkStoreId must be non-secret text of at most 256 characters");
+	const binding = await readCatalogBinding(rootDir);
+	if (binding?.chunkStore.kind === "external") {
+		const bound = binding.chunkStore.id;
+		if (!supplied) throw invalid(`catalog is bound to external chunk store ${JSON.stringify(bound)}; supply chunkStore and chunkStoreId`);
+		if (id !== bound) throw invalid(`catalog is bound to external chunk store ${JSON.stringify(bound)}, not ${JSON.stringify(id)}`);
+		return { chunks: suppliedStore, external: true, binding: `external:${bound}` };
+	}
+	if (binding?.chunkStore.kind === "file" && supplied) throw invalid("catalog is bound to the local file chunk store");
+	if (binding || !supplied) return { chunks: catalogChunks(rootDir), external: false, binding: "file" };
+	if (!create) throw invalid("catalog has no external chunk-store binding");
+	if (await catalogHasDurableEntries(rootDir)) throw invalid("cannot bind an external chunk store to a nonempty unbound catalog");
+	await writeJsonAtomic(catalogMetaPath(rootDir), { schemaVersion: CATALOG_SCHEMA_VERSION, chunkStore: { kind: "external", id } });
+	await syncDirectory(rootDir);
+	return { chunks: suppliedStore, external: true, binding: `external:${id}` };
+}
+
+function assertCatalogChain(rootDir: string, chain: LayeredOverlayStore, resolved: ResolvedCatalogChunks): void {
+	for (const layer of chain.layers) {
+		if (!(layer.store instanceof FileOverlayStore)) continue;
+		if (layer.store.dir !== generationDir(rootDir, layer.id)) throw new OverlayGenerationError(`overlay generation ${layer.id} does not belong to this catalog`);
+		if (layer.store.chunkStoreBinding !== resolved.binding) throw new OverlayGenerationError(`overlay generation ${layer.id} uses another chunk store than this catalog`);
+	}
+}
+
 async function withCatalogLock<T>(rootDir: string, opts: FileOverlayGenerationLockOptions | undefined, fn: (lock: FileOverlayGenerationCatalogLock) => Promise<T>): Promise<T> {
 	if (opts?.lock) {
 		await opts.lock.assertOwner();
@@ -74,8 +187,8 @@ function catalogChunks(rootDir: string): ChunkStore {
 	return new ChunkStore(new FileChunkStoreBackend(join(rootDir, ".chunks"), "file-overlay-generation-chunks", { sync: true }));
 }
 
-function catalogStore(rootDir: string, id: string, chunks: ChunkStore): FileOverlayStore {
-	return new FileOverlayStore(generationDir(rootDir, id), { chunks });
+function catalogStore(rootDir: string, id: string, resolved: ResolvedCatalogChunks): FileOverlayStore {
+	return new FileOverlayStore(generationDir(rootDir, id), { chunks: resolved.chunks, chunkStoreBinding: resolved.binding });
 }
 
 function generationMetaPath(rootDir: string, id: string): string {
@@ -108,11 +221,12 @@ async function writeFileOverlayGeneration(rootDir: string, meta: FileOverlayGene
 }
 
 /** Create the metadata for a root generation. The overlay store itself is initialized when the chain is opened. */
-export async function createFileOverlayGeneration(rootDir: string, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<void> {
+export async function createFileOverlayGeneration(rootDir: string, id: string, opts: FileOverlayGenerationCatalogOptions = {}): Promise<void> {
 	assertId(id);
 	await withCatalogLock(rootDir, opts, async (lock) => {
 		await mkdir(rootDir, { recursive: true });
 		await syncDirectory(dirname(rootDir));
+		await resolveCatalogChunks(rootDir, opts, { create: true });
 		await mkdir(generationDir(rootDir, id));
 		await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, createdAt: new Date().toISOString(), sealed: false });
 		await lock.assertOwner();
@@ -120,8 +234,8 @@ export async function createFileOverlayGeneration(rootDir: string, id: string, o
 }
 
 /** Open a generation chain by id, following immutable parent links with cycle/depth protection. */
-export async function openFileOverlayGenerationChain(rootDir: string, id: string, { maxDepth = 128, withWrite }: { maxDepth?: number; withWrite?: OverlayGenerationWriteSerializer } = {}): Promise<LayeredOverlayStore> {
-	const chunks = catalogChunks(rootDir);
+export async function openFileOverlayGenerationChain(rootDir: string, id: string, { maxDepth = 128, withWrite, ...chunkOpts }: FileOverlayGenerationOpenOptions = {}): Promise<LayeredOverlayStore> {
+	const resolved = await resolveCatalogChunks(rootDir, chunkOpts);
 	const layers: OverlayGenerationLayer[] = [];
 	const seen = new Set<string>();
 	let at: string | undefined = id;
@@ -131,7 +245,7 @@ export async function openFileOverlayGenerationChain(rootDir: string, id: string
 		seen.add(at);
 		const meta = await readFileOverlayGeneration(rootDir, at);
 		if (meta.id !== at) throw invalid(`generation directory ${at} carries id ${meta.id}`);
-		layers.unshift({ id: meta.id, ...(meta.parent === undefined ? {} : { parent: meta.parent }), store: catalogStore(rootDir, meta.id, chunks), sealed: meta.sealed });
+		layers.unshift({ id: meta.id, ...(meta.parent === undefined ? {} : { parent: meta.parent }), store: catalogStore(rootDir, meta.id, resolved), sealed: meta.sealed });
 		at = meta.parent;
 	}
 	const serializeWrite: OverlayGenerationWriteSerializer = withWrite ?? ((write) => withCatalogLock(rootDir, undefined, () => write()));
@@ -143,16 +257,18 @@ export async function openFileOverlayGenerationChain(rootDir: string, id: string
  * child write then fails, history remains immutable rather than ambiguous.
  * The returned child starts unsealed.
  */
-export async function forkFileOverlayGeneration(rootDir: string, parent: LayeredOverlayStore, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<LayeredOverlayStore> {
+export async function forkFileOverlayGeneration(rootDir: string, parent: LayeredOverlayStore, id: string, opts: FileOverlayGenerationCatalogOptions = {}): Promise<LayeredOverlayStore> {
 	assertId(id);
 	return withCatalogLock(rootDir, opts, async (lock) => {
+		const resolved = await resolveCatalogChunks(rootDir, opts);
+		assertCatalogChain(rootDir, parent, resolved);
 		const parentId = parent.generation().id;
 		const parentMeta = await readFileOverlayGeneration(rootDir, parentId);
 		if (!parentMeta.sealed) await writeFileOverlayGeneration(rootDir, { ...parentMeta, sealed: true });
 		await mkdir(generationDir(rootDir, id));
 		await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, parent: parentId, createdAt: new Date().toISOString(), sealed: false });
 		await lock.assertOwner();
-		return parent.fork((childId) => catalogStore(rootDir, childId, catalogChunks(rootDir)), id);
+		return parent.fork((childId) => catalogStore(rootDir, childId, resolved), id);
 	});
 }
 
@@ -165,8 +281,10 @@ export async function listFileOverlayGenerations(rootDir: string): Promise<FileO
 		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return [];
 		throw error;
 	}
+	await readCatalogBinding(rootDir);
 	const generations: FileOverlayGenerationMeta[] = [];
 	for (const entry of entries) {
+		if (entry.isFile() && entry.name === CATALOG_META) continue;
 		if (entry.isDirectory() && entry.name === ".chunks") continue;
 		if (entry.isDirectory() && (entry.name === ".lock" || entry.name.startsWith(".lock-reclaim-"))) continue;
 		if (!entry.isDirectory() || !validGenerationId(entry.name)) throw invalid(`unknown catalog entry ${entry.name}`);
@@ -238,13 +356,18 @@ export interface FileOverlayGenerationGcResult {
  * GC takes the catalog's writer lock for the scan/delete pass; a caller that
  * already holds it passes it through the options. GC first verifies that every
  * referenced chunk exists and refuses ambiguous/corrupt catalogs before it
- * deletes anything. Deletion durability is best-effort; a power loss can
- * resurrect garbage, never live data, and a later GC can repeat the pass.
+ * deletes anything. Catalogs bound to an external chunk store are refused
+ * explicitly because the portable chunk-store API has no object listing from
+ * which to discover garbage. Deletion durability is best-effort; a power loss
+ * can resurrect garbage, never live data, and a later GC can repeat the pass.
  */
-export async function collectFileOverlayGenerationGarbage(rootDir: string, { dryRun = false, lock, lockTimeoutMs }: { dryRun?: boolean } & FileOverlayGenerationLockOptions = {}): Promise<FileOverlayGenerationGcResult> {
-	return withCatalogLock(rootDir, { ...(lock ? { lock } : {}), ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }) }, async (held) => {
+export async function collectFileOverlayGenerationGarbage(rootDir: string, opts: { dryRun?: boolean } & FileOverlayGenerationCatalogOptions = {}): Promise<FileOverlayGenerationGcResult> {
+	const dryRun = opts.dryRun ?? false;
+	return withCatalogLock(rootDir, opts, async (held) => {
+		const resolved = await resolveCatalogChunks(rootDir, opts);
+		if (resolved.external) throw new OverlayGenerationError("external chunk-store catalogs do not support portable garbage collection: the portable chunk-store API cannot list objects");
 		const chunkDir = join(rootDir, ".chunks");
-		const chunks = catalogChunks(rootDir);
+		const chunks = resolved.chunks;
 		const scan = await scanFileChunkStoreEntries(chunkDir);
 		const generations = await listFileOverlayGenerations(rootDir);
 		const referenced = new Set<string>();
@@ -320,7 +443,7 @@ async function pathExists(path: string): Promise<boolean> {
  * longer wanted. The catalog's writer lock serializes flattening with saves,
  * forks, deletion and GC.
  */
-async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: LayeredOverlayStore, id: string): Promise<FileOverlayGenerationFlattenResult> {
+async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: LayeredOverlayStore, id: string, chunks: ChunkStore, openOpts: FileOverlayGenerationOpenOptions): Promise<FileOverlayGenerationFlattenResult> {
 	assertId(id);
 	const generations = await listFileOverlayGenerations(rootDir);
 	if (generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} already exists`);
@@ -337,7 +460,6 @@ async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: 
 		for (const [block, record] of replayed.records) finalRecords.set(block, record);
 		gen = Math.max(gen, replayed.gen);
 	}
-	const chunks = catalogChunks(rootDir);
 	const keys = new Set<string>();
 	let logicalBytes = 0, zeroRecords = 0;
 	for (const record of finalRecords.values()) {
@@ -368,7 +490,7 @@ async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: 
 		if (!published) await rm(stage, { recursive: true, force: true });
 	}
 	return {
-		chain: await openFileOverlayGenerationChain(rootDir, id),
+		chain: await openFileOverlayGenerationChain(rootDir, id, openOpts),
 		id,
 		sourceId: source.head.id,
 		depthBefore: source.layers.length,
@@ -380,18 +502,20 @@ async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: 
 	};
 }
 
-export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<FileOverlayGenerationFlattenResult> {
+export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string, opts: FileOverlayGenerationCatalogOptions = {}): Promise<FileOverlayGenerationFlattenResult> {
 	return withCatalogLock(rootDir, opts, async (lock) => {
-		const result = await flattenFileOverlayGenerationChainLocked(rootDir, source, id);
+		const resolved = await resolveCatalogChunks(rootDir, opts);
+		assertCatalogChain(rootDir, source, resolved);
+		const result = await flattenFileOverlayGenerationChainLocked(rootDir, source, id, resolved.chunks, opts);
 		await lock.assertOwner();
 		return result;
 	});
 }
 
 /** Rewind by branching from an immutable historical generation; history itself is never rewritten. */
-export async function rewindFileOverlayGeneration(rootDir: string, sourceId: string, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<LayeredOverlayStore> {
+export async function rewindFileOverlayGeneration(rootDir: string, sourceId: string, id: string, opts: FileOverlayGenerationCatalogOptions = {}): Promise<LayeredOverlayStore> {
 	return withCatalogLock(rootDir, opts, async (lock) => {
-		const source = await openFileOverlayGenerationChain(rootDir, sourceId);
-		return forkFileOverlayGeneration(rootDir, source, id, { lock });
+		const source = await openFileOverlayGenerationChain(rootDir, sourceId, opts);
+		return forkFileOverlayGeneration(rootDir, source, id, { ...opts, lock });
 	});
 }
