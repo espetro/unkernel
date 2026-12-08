@@ -4,7 +4,11 @@
 // adapters. The parser copies only control bytes; fixed and chunked bodies
 // stream through as pass emissions. It is not a general HTTP implementation:
 // ambiguous framing, unsupported transfer codings, invalid characters and
-// oversized control sections fail closed.
+// oversized control sections fail closed. Request targets are deliberately
+// limited to canonical origin-form paths (or the CONNECT/OPTIONS special
+// forms): absolute-form, percent-encoded paths, backslashes and dot segments
+// are rejected because policy matching cannot know how an upstream framework
+// would normalize them.
 
 export interface HttpRequestMeta {
 	method: string;
@@ -41,7 +45,15 @@ export function parseHead(raw: Uint8Array): HttpRequestMeta | undefined {
 	const parts = start.split(" ");
 	if (parts.length !== 3 || !parts[2]?.startsWith("HTTP/")) return undefined;
 	const [method, target, version] = parts as [string, string, string];
-	if (!/^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$/.test(method) || /[\x00-\x20\x7f]/.test(target)) return undefined;
+	if (!/^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$/.test(method) || !/^HTTP\/1\.[01]$/.test(version) || /[\x00-\x20\x7f]/.test(target)) return undefined;
+	let path: string;
+	if (target === "*") path = "*";
+	else if (method === "CONNECT" && !target.includes("/")) path = target;
+	else if (target.startsWith("/")) {
+		path = target.split("?", 1)[0] || "/";
+		const segments = path.split("/");
+		if (path.includes("%") || path.includes("\\") || segments.includes(".") || segments.includes("..") || segments.slice(1, -1).includes("")) return undefined;
+	} else return undefined;
 	const headers: [string, string][] = [];
 	for (const line of lines) {
 		const colon = line.indexOf(":");
@@ -51,7 +63,7 @@ export function parseHead(raw: Uint8Array): HttpRequestMeta | undefined {
 		if (!/^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$/.test(name) || /[\x00-\x08\x0a-\x1f\x7f]/.test(value)) return undefined;
 		headers.push([name, value]);
 	}
-	return { method, target, path: target.split("?", 1)[0] || "/", version, headers };
+	return { method, target, path, version, headers };
 }
 
 export function serializeHead(meta: HttpRequestMeta): Uint8Array {
