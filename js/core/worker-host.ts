@@ -1241,7 +1241,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
 			const t0 = performance.now();
 			progress({ stage: "compile" });
-			const kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal: inputSignal, smp: (opts.cpus ?? 1) > 1 });
+			const kernel = await loadKernelModule(src, { what: "kernel", cache: opts.kernelCache, readFile: platform.readFile, onProgress: progress, signal: inputSignal, smp: (opts.cpus ?? 1) > 1 });
 			const ms = performance.now() - t0;
 			if (!inputSignal?.aborted) progress({ stage: "compiled", ms, memory64: moduleIsMemory64(kernel) });
 			return [kernel, [], ms];
@@ -1267,7 +1267,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			delete net.tailscale;
 		}
 		spec = {
-			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
+			kernel, kernelCache: opts.kernelCache, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,

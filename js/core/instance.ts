@@ -88,6 +88,14 @@ export interface CreateKernelOptions {
 	 */
 	kernel?: KernelSource;
 	/**
+	 * Fetch cache mode when `kernel` is fetched from a URL (including the
+	 * bundled kernel URL). Default "no-cache", suitable for mutable development
+	 * URLs. For a versioned immutable package/CDN URL, "default" lets the
+	 * browser use its HTTP cache instead of revalidating the kernel on every
+	 * load; use it only when the URL changes whenever the kernel bytes change.
+	 */
+	kernelCache?: RequestCache;
+	/**
 	 * The initramfs (a cpio, optionally gzipped). Default (undefined): the
 	 * one bundled into the kernel, if any; null boots without one.
 	 */
@@ -1241,7 +1249,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
 	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 }),
+		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", cache: opts.kernelCache, smp: (opts.cpus ?? 1) > 1 }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;

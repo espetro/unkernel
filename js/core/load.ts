@@ -37,6 +37,14 @@ export interface LoadOptions {
 	 */
 	readFile?: (src: URL | string) => Promise<Uint8Array> | undefined;
 	/**
+	 * Fetch cache mode for URL sources. Default "no-cache" (the previous
+	 * behavior): correct for mutable development URLs, but expensive for
+	 * versioned immutable package/CDN URLs whose server does not answer a
+	 * conditional request with 304. Use "default" or another RequestCache
+	 * mode deliberately for those immutable URLs.
+	 */
+	cache?: RequestCache;
+	/**
 	 * Want the SMP kernel: if the kernel is a bundle with an SMP patch
 	 * (kernel/tools/bundle.mjs --smp), load its bytes (no streaming
 	 * compile), patch them (kpatch.ts) and compile the result. A bundle
@@ -123,10 +131,10 @@ function expectedLength(r: Response): number {
 		(r.headers.get("content-encoding") ? 0 : r.headers.get("content-length"))) || 0;
 }
 
-async function fetchOk(url: URL | string, signal?: AbortSignal): Promise<Response> {
+async function fetchOk(url: URL | string, signal?: AbortSignal, cache?: RequestCache): Promise<Response> {
 	let r: Response;
 	try {
-		r = await fetch(url, { cache: "no-cache", signal });
+		r = await fetch(url, { cache: cache ?? "no-cache", signal });
 	} catch (e) {
 		throw new BootError("download", `Network error fetching ${url}: ${(e as Error).message}`, { cause: e });
 	}
@@ -184,7 +192,7 @@ function withProgress(r: Response, url: string, opts: LoadOptions, headers?: Hea
  * is unknown (0).
  */
 export async function download(url: URL | string, opts: LoadOptions = {}): Promise<Uint8Array> {
-	const r = await fetchOk(url, opts.signal);
+	const r = await fetchOk(url, opts.signal, opts.cache);
 	return readResponse(r, String(url), opts);
 }
 
@@ -244,7 +252,7 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 	if (isLocation(src)) {
 		const local = opts.readFile?.(src);
 		if (local) return compile(await local);
-		r = await fetchOk(src, opts.signal);
+		r = await fetchOk(src, opts.signal, opts.cache);
 	} else {
 		r = src;
 	}

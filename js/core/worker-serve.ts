@@ -447,6 +447,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
 				},
 				kernel: spec.kernel,
+				kernelCache: spec.kernelCache,
 				initrd: spec.initrd,
 				cmdline: spec.cmdline,
 				memoryMiB: spec.memoryMiB,
