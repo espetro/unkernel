@@ -5,14 +5,17 @@
 // written to a temporary name and atomically hard-linked. Readers replay whole
 // batch files in sequence order, so a multi-block save is never half-visible.
 // Orphaned chunks can be left by a crash before its batch commit and need a
-// later garbage collector. The store is single-writer per directory.
+// later garbage collector. With sync enabled (the default) file contents and
+// directory entries are fsynced before a save reports success. The store is
+// single-writer per directory.
 
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { OverlayStore, StoreIndex } from "../core/block.ts";
 import { ChunkStore, DEFAULT_CHUNK_SIZE, validChunkKey, type ChunkStoreBackend } from "../core/chunk-store.ts";
 import { FileChunkStoreBackend } from "./chunk-store-file.ts";
+import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 const SCHEMA_VERSION = 1;
 const BLOCK_BYTES = 4096;
@@ -98,11 +101,13 @@ export class FileOverlayStore implements OverlayStore {
 	#opened = false;
 	#readOnly = false;
 	#writes: Promise<void> = Promise.resolve();
+	readonly sync: boolean;
 
-	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend } = {}) {
+	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend; sync?: boolean } = {}) {
 		this.dir = dir;
 		this.name = opts.name ?? `file-overlay:${dir}`;
-		this.chunks = opts.chunks instanceof ChunkStore ? opts.chunks : new ChunkStore(opts.chunks ?? new FileChunkStoreBackend(join(dir, "chunks")));
+		this.sync = opts.sync ?? true;
+		this.chunks = opts.chunks instanceof ChunkStore ? opts.chunks : new ChunkStore(opts.chunks ?? new FileChunkStoreBackend(join(dir, "chunks"), "file-overlay-chunks", { sync: this.sync }));
 	}
 
 	get gen(): number {
@@ -138,8 +143,9 @@ export class FileOverlayStore implements OverlayStore {
 		await mkdir(this.dir, { recursive: true });
 		const tmp = join(this.dir, `.meta-${randomUUID()}.tmp`);
 		try {
-			await writeFile(tmp, `${JSON.stringify(meta)}\n`);
+			await writeFileSyncing(tmp, `${JSON.stringify(meta)}\n`, this.sync);
 			await rename(tmp, this.#metaPath());
+			if (this.sync) await syncDirectory(this.dir);
 		} finally {
 			await rm(tmp, { force: true });
 		}
@@ -292,8 +298,12 @@ export class FileOverlayStore implements OverlayStore {
 		await mkdir(this.#batchesDir(), { recursive: true });
 		const tmp = join(this.#batchesDir(), `.${randomUUID()}.tmp`);
 		try {
-			await writeFile(tmp, `${JSON.stringify(batch)}\n`);
+			await writeFileSyncing(tmp, `${JSON.stringify(batch)}\n`, this.sync);
 			await link(tmp, path);
+			if (this.sync) {
+				await syncDirectory(this.#batchesDir());
+				await syncDirectory(this.dir);
+			}
 		} finally {
 			await rm(tmp, { force: true });
 		}
