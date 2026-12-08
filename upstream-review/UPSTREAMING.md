@@ -28,6 +28,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 13/13 fixture tests; streaming archive and package-scan measurements in PR |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
+| [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 12/12 memory/file conformance tests; write/read/dedup measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -166,7 +167,7 @@ Define a minimal chunk-store interface plus conformance tests. Implement file/OP
 - storage bytes by generation/snapshot are observable.
 ```
 
-Status: not implemented.
+Status: foundation implemented in fork PR #18: the port contract, strict manifests, memory/file adapters, conformance tests and measurements. Remaining work: OPFS/object adapters, garbage collection/reference ownership, integration into streaming snapshots and disk generations.
 
 ### 4.6 Snapshot integrity and provenance
 
@@ -351,7 +352,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14, then disk generations and chunk-store implementations once ready.
+4. Durable-execution storage: PR #14 and chunk-store PR #18, then disk generations built on them.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
