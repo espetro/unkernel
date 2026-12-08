@@ -1267,7 +1267,7 @@ export class HttpBase implements DiskBase {
 			void r.body?.cancel().catch(() => {});
 			throw new Error(`${url}: server does not support Range requests`);
 		}
-		const size = rangeSize(r, 0, chunkSize, url);
+		const size = rangeSize(r, 0, probeBytes, url);
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
