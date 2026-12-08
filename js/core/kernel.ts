@@ -382,6 +382,10 @@ export class Kernel {
 	exited: Promise<ExitResult>;
 	/** Record the exit (the first one wins). */
 	exit!: (res: ExitResult) => void;
+	/** AbortSignal for a snapshot hold, aborted when the kernel exits; one per kernel so a hold adds no reaction to exited. */
+	snapshotHoldEnd = new AbortController();
+	/** "ended" once exited settles; made once because per-snapshot promise reactions would retain the hold scope. */
+	snapshotHoldEnded!: Promise<"ended">;
 	/** The exit, once there is one. */
 	result: ExitResult | undefined;
 	stats: KernelStats;
@@ -509,6 +513,8 @@ export class Kernel {
 			try { this.onStage("exit", res); } catch {}
 			r(res);
 		}));
+		this.snapshotHoldEnded = this.exited.then(() => "ended" as const);
+		void this.exited.then((r) => this.snapshotHoldEnd.abort(new Error(`the kernel has ended (${r.reason})`)));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
 		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
@@ -1164,12 +1170,9 @@ export class Kernel {
 		cancel();
 		if (w.hold && !this.result) {
 			// Stored: no timeout from here on; the hold's own decision, or the kernel's end.
-			const ended = new AbortController();
-			void this.exited.then((r) => ended.abort(new Error(`the kernel has ended (${r.reason})`)));
-			const exited = this.exited.then(() => "ended" as const);
 			let how: string;
 			try {
-				how = String(await Promise.race([Promise.resolve().then(() => w.hold!(snap, ended.signal)), exited]));
+				how = String(await Promise.race([Promise.resolve().then(() => w.hold!(snap, this.snapshotHoldEnd.signal)), this.snapshotHoldEnded]));
 			} catch (e) {
 				this.log(`[host] snapshot: the hold failed (${(e as Error)?.message ?? e}); stopping at the snapshot`);
 				how = "stop";
