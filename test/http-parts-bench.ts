@@ -86,6 +86,7 @@ async function measure(shape: "single" | "multipart"): Promise<Record<string, st
 		const http = () => ({ requests: s.requests.length, bytes: s.requests.reduce((n, r) => n + r.end - r.start, 0) });
 		const coldBefore = http();
 		const cold = await open(false);
+		const coldOpened = http();
 		const tRead = performance.now();
 		const readOff = partSize - readLen / 2;
 		const data = await cold.read(readOff, readLen);
@@ -93,20 +94,22 @@ async function measure(shape: "single" | "multipart"): Promise<Record<string, st
 		for (let i = 0; i < readLen; i++) if (data[i] !== byteAt(readOff + i)) throw new Error("multipart benchmark data mismatch");
 		const coldAfter = http();
 
-		const warmBefore = http();
 		const warm = await open(true);
+		const warmOpened = http();
 		const tPrefetch = performance.now();
 		await until(() => warm.stats.prefetchState === "done", "prefetch");
 		const prefetchMs = performance.now() - tPrefetch;
 		const warmAfter = http();
 		return {
 			shape,
+			open_requests: coldOpened.requests - coldBefore.requests,
+			open_bytes: coldOpened.bytes - coldBefore.bytes,
 			cold_ms: Number(coldMs.toFixed(2)),
-			cold_requests: coldAfter.requests - coldBefore.requests,
-			cold_bytes: coldAfter.bytes - coldBefore.bytes,
+			cold_requests: coldAfter.requests - coldOpened.requests,
+			cold_bytes: coldAfter.bytes - coldOpened.bytes,
 			prefetch_ms: Number(prefetchMs.toFixed(2)),
-			prefetch_requests: warmAfter.requests - warmBefore.requests,
-			prefetch_bytes: warmAfter.bytes - warmBefore.bytes,
+			prefetch_requests: warmAfter.requests - warmOpened.requests,
+			prefetch_bytes: warmAfter.bytes - warmOpened.bytes,
 		};
 	} finally {
 		await s.close();
@@ -114,10 +117,10 @@ async function measure(shape: "single" | "multipart"): Promise<Record<string, st
 }
 
 const rows = [await measure("single"), await measure("multipart")];
-console.log(`| shape | part size | logical size | 128 KiB boundary read (incl. open probes) | requests | bytes | ${prefetch / 1024} KiB prefetch (incl. open probes) | requests | bytes |`);
-console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+console.log(`| shape | part size | logical size | open probes | probe bytes | 128 KiB boundary read | read requests | read bytes | ${prefetch / 1024} KiB prefetch | prefetch requests | prefetch bytes |`);
+console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 for (const r of rows)
-	console.log(`| ${r.shape} | ${shapePartSize(String(r.shape)) / 1024} KiB | ${size / 1024} KiB | ${r.cold_ms} ms | ${r.cold_requests} | ${r.cold_bytes} | ${r.prefetch_ms} ms | ${r.prefetch_requests} | ${r.prefetch_bytes} |`);
+	console.log(`| ${r.shape} | ${shapePartSize(String(r.shape)) / 1024} KiB | ${size / 1024} KiB | ${r.open_requests} | ${r.open_bytes} | ${r.cold_ms} ms | ${r.cold_requests} | ${r.cold_bytes} | ${r.prefetch_ms} ms | ${r.prefetch_requests} | ${r.prefetch_bytes} |`);
 
 function shapePartSize(shape: string): number {
 	return shape === "single" ? size : partSize;

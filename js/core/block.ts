@@ -1168,7 +1168,7 @@ export interface HttpBaseOptions {
 	 */
 	readAhead?: number | false;
 	/**
-	 * Bytes of the opening Range request. Internal composite images use one
+	 * @internal Bytes of the opening Range request. Composite images use one
 	 * byte for shards after the first: their first chunk is fetched only if
 	 * the logical image reads there. Default `chunkSize`.
 	 */
