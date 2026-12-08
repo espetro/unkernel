@@ -20,6 +20,7 @@ import {
 	type SandboxAuditEvent,
 	type SandboxInstance,
 } from "../js/core/sandbox.ts";
+import { sandboxPlacementFromScan, type SandboxScanEvidenceReport } from "../js/core/sandbox-scan.ts";
 
 function memoryProvider(name: string, remote: boolean, capabilities: readonly string[], instances: MemorySandboxInstance[] = []) {
 	return new ManualSandboxProvider({
@@ -220,4 +221,104 @@ test("the facade type stays minimal and instances do not need kernel-specific ty
 	const instance: SandboxInstance = new MemorySandboxInstance("contract", execCaps);
 	assert.deepEqual([...instance.capabilities()], execCaps);
 	assert.equal((await instance.exec({ file: "/bin/true" })).exitCode, 0);
+});
+
+
+function scanReport(routes: SandboxScanEvidenceReport["routes"], target: SandboxScanEvidenceReport["target"] = {}, codes: readonly string[] = []): SandboxScanEvidenceReport {
+	return {
+		schemaVersion: 1,
+		target,
+		diagnostics: codes.map((code) => ({ code })),
+		routes,
+	};
+}
+
+test("scan evidence maps native aarch64 Linux evidence to local-capable unkernel placement", () => {
+	const decision = sandboxPlacementFromScan(scanReport([
+		{ route: "unkernel", fit: "recommended", reasons: ["native aarch64 Linux user-space compatibility"] },
+		{ route: "remote-native", fit: "fallback", reasons: ["remote fallback"] },
+	], { os: "linux", architecture: "aarch64" }, ["UKSCAN002"]));
+	assert.equal(decision.kind, "sandbox");
+	if (decision.kind !== "sandbox") return;
+	assert.equal(decision.route, "unkernel");
+	assert.equal(decision.request.placement, undefined);
+	assert.equal(decision.request.architecture, "aarch64");
+	assert.deepEqual(decision.request.requiredCapabilities, [SANDBOX_CAPABILITY.Exec]);
+	assert.deepEqual(decision.request.evidence, ["UKSCAN002"]);
+	assert.equal(decision.request.reason, "scan route unkernel (recommended)");
+});
+
+test("scan evidence maps x86 and native-dependency risk to explicit remote-native placement", () => {
+	const decision = sandboxPlacementFromScan(scanReport([
+		{ route: "unkernel", fit: "fallback", reasons: ["x86 compatibility is fallback"] },
+		{ route: "remote-native", fit: "recommended", reasons: ["x86-64 avoids a second ISA translation layer"] },
+	], { os: "linux", architecture: "x86_64" }, ["UKSCAN001"]));
+	assert.equal(decision.kind, "sandbox");
+	if (decision.kind !== "sandbox") return;
+	assert.equal(decision.route, "remote-native");
+	assert.equal(decision.request.placement, "remote");
+	assert.equal(decision.request.architecture, "x86_64");
+	assert.equal(decision.request.allowRemoteFallback, undefined);
+});
+
+test("scan evidence maps WASI modules to a WASI-capable sandbox without enabling hidden remote fallback", () => {
+	const decision = sandboxPlacementFromScan(scanReport([
+		{ route: "host-wasi", fit: "recommended", reasons: ["WASI module can bypass guest CPU emulation"] },
+		{ route: "unkernel", fit: "feasible", reasons: ["Linux fallback"] },
+	], { format: "wasm", runtime: "wasi-preview1" }, ["UKSCAN005"]));
+	assert.equal(decision.kind, "sandbox");
+	if (decision.kind !== "sandbox") return;
+	assert.equal(decision.route, "host-wasi");
+	assert.deepEqual(decision.request.requiredCapabilities, [SANDBOX_CAPABILITY.Exec, SANDBOX_CAPABILITY.Wasi]);
+	assert.equal(decision.request.placement, undefined);
+	assert.equal(decision.request.allowRemoteFallback, undefined);
+});
+
+test("scan evidence keeps Bolo, scriptc and pyscriptc outside the sandbox facade", () => {
+	for (const route of ["bolo", "scriptc", "pyscriptc"] as const) {
+		const decision = sandboxPlacementFromScan(scanReport([{ route, fit: "recommended", reasons: [`${route} route`] }]));
+		assert.equal(decision.kind, "external-runtime");
+		if (decision.kind === "external-runtime") assert.equal(decision.route, route);
+	}
+});
+
+test("scan route ties deterministically prefer the scanner's canonical unkernel-first order", () => {
+	const decision = sandboxPlacementFromScan(scanReport([
+		{ route: "remote-native", fit: "recommended", reasons: ["remote"] },
+		{ route: "unkernel", fit: "recommended", reasons: ["local compatibility"] },
+	]));
+	assert.equal(decision.kind, "sandbox");
+	if (decision.kind === "sandbox") assert.equal(decision.route, "unkernel");
+});
+
+test("blocked scan evidence stays blocked and truncation becomes stable evidence", () => {
+	const report = scanReport([
+		{ route: "unkernel", fit: "blocked", reasons: ["input was not recognized"] },
+		{ route: "remote-native", fit: "blocked", reasons: ["input was not recognized"] },
+	], {}, ["UKSCAN401"]);
+	report.stats = { truncated: true };
+	const decision = sandboxPlacementFromScan(report);
+	assert.equal(decision.kind, "blocked");
+	assert.deepEqual(decision.evidence, ["UKSCAN401", "UKSCAN_TRUNCATED"]);
+	assert.deepEqual(decision.reasons, ["input was not recognized"]);
+});
+
+test("scan placement requests carry fixed audit reasons, not free-form scanner text", () => {
+	const secretish = "do not put /home/user/token-or-command here";
+	const decision = sandboxPlacementFromScan(scanReport([
+		{ route: "unkernel", fit: "feasible", reasons: [secretish] },
+	]));
+	assert.equal(decision.kind, "sandbox");
+	if (decision.kind !== "sandbox") return;
+	assert.equal(decision.reasons[0], secretish);
+	assert.equal(decision.request.reason, "scan route unkernel (feasible)");
+	assert.ok(!decision.request.reason?.includes(secretish));
+});
+
+test("scan evidence validation is deterministic", () => {
+	assert.throws(() => sandboxPlacementFromScan({ schemaVersion: 2, diagnostics: [], routes: [] } as never), /unsupported schemaVersion/);
+	assert.throws(() => sandboxPlacementFromScan(scanReport([{ route: "unkernel", fit: "feasible" }, { route: "unkernel", fit: "recommended" }])), /duplicate route/);
+	assert.throws(() => sandboxPlacementFromScan({ schemaVersion: 1, diagnostics: [{ code: "path /tmp/secret" }], routes: [{ route: "unkernel", fit: "feasible" }] }), /stable tokens/);
+	assert.throws(() => sandboxPlacementFromScan(scanReport([{ route: "host-wasi", fit: "sometimes" as never }])), /unknown fit/);
+	assert.throws(() => sandboxPlacementFromScan(scanReport([{ route: "host-wasi", fit: "feasible", reasons: [1] as never }])), /must be strings/);
 });
