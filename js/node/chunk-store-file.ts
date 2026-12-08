@@ -39,7 +39,10 @@ export class FileChunkStoreBackend implements ChunkStoreBackend {
 
 	async get(key: string): Promise<Uint8Array | undefined> {
 		try {
-			return await readFile(this.#path(key));
+			const data = await readFile(this.#path(key));
+			const out = new Uint8Array(data.byteLength);
+			out.set(data);
+			return out;
 		} catch (error) {
 			if (notFound(error)) return undefined;
 			throw error;
