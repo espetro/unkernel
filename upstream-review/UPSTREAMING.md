@@ -29,6 +29,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 18/18 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown evidence and exact-token Node/Python lockfile transitive native dependency evidence included |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
+| [PR #48 — sandbox: derive placement from scan evidence](https://github.com/espetro/unkernel/pull/48) | New remote-fallback issue (draft 4.12) | Scanner/SPI bridge stacked on PR #17. 21/21 sandbox tests; deterministic route/fit mapping, stable audit evidence and external-runtime boundaries; 0.96 µs/decision benchmark |
 | [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 13/13 memory/file conformance tests; write/read/dedup and fsync-mode measurements in PR |
 | [PR #47 — storage: add an OPFS chunk backend](https://github.com/espetro/unkernel/pull/47) | New chunk-store issue (draft 4.5) | Browser/OPFS adapter slice stacked on PR #18. 19/19 chunk-store tests including 6 File System API model tests; torn chunks fail safe and are repairable; 5/5 rewrite chunks reused with 0 bytes written; framing exactly 16 bytes/chunk (0.0015% at 1 MiB); browser validation intentionally not run |
 | [PR #40 — storage: add an HTTP object chunk backend](https://github.com/espetro/unkernel/pull/40) | New chunk-store issue (draft 4.5) | Object-storage portability slice stacked on PR #18. 20/20 conformance tests against a real local HTTP object endpoint; redacted errors, object-key layout, missing-write refusal, custom headers/fetch coverage; loopback adapter measurements in PR (not cloud throughput) |
@@ -399,7 +400,7 @@ Define the adapter interface for remote native sandboxes/microVMs. First impleme
 - no hidden fallback or silent workload movement.
 ```
 
-Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement, deterministic capability failures and audit events with a local/manual/memory implementation. Remaining work: real remote vendor adapters, scanner-to-placement evidence helpers, durable execution/session lifecycle integration and conformance corpora.
+Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement, deterministic capability failures and audit events with a local/manual/memory implementation. Scanner-to-placement evidence bridging is implemented in fork PR #48. Remaining work: real remote vendor adapters, durable execution/session lifecycle integration and conformance corpora.
 
 ## 5. Not worth opening upstream now
 
@@ -422,7 +423,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18 and backend adapters PR #47/#40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39, #41, #42, #43, #44 and #45.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
-7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
+7. Scanner PR #16 and remote-fallback SPI PRs #17/#48 together, so maintainers can review diagnostics and placement as one migration story.
 8. WASI productization slices PR #27 and PR #33.
 9. Investigation-before-code performance items: #194 is now measured (TLS/userland CPU cost, not kwnet); #102 is implemented in PR #38 with real modified-base validation and a disclosed residual transport-window boundary.
 10. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction, #130/#131 kernel config, #196 ASLR/JIT reuse, #234 kwnet capabilities.
