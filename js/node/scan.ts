@@ -65,6 +65,7 @@ interface Facts {
 		typedEvidence: boolean;
 		fastapi: boolean;
 		pydantic: boolean;
+		pydanticVersion: "v1" | "v2" | "unknown";
 		nativeDependencies: string[];
 	};
 	elf?: { machine: string; executableType: number; dynamic: boolean };
@@ -246,15 +247,47 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	if (nodeImports.has("node:child_process")) diag(facts, "UKSCAN108", "warning", "node", "child_process evidence observed", "host process spawning must be capability-mediated; compile/browser runtimes generally cannot reproduce it transparently");
 }
 
-function requirementNames(text: string): string[] {
-	const names: string[] = [];
+interface PythonRequirement {
+	name: string;
+	spec: string;
+}
+
+function parsePythonRequirement(input: string): PythonRequirement | undefined {
+	const line = input.trim().replace(/\s+#.*$/, "");
+	if (!line || line.startsWith("#") || line.startsWith("-")) return undefined;
+	const match = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*(?:\[[^\]]+\])?\s*([^;]*)/.exec(line);
+	if (!match) return undefined;
+	return { name: match[1]!.toLowerCase(), spec: (match[2] ?? "").trim() };
+}
+
+function requirementLines(text: string): PythonRequirement[] {
+	const out: PythonRequirement[] = [];
 	for (const raw of text.split(/\r?\n/)) {
-		const line = raw.trim();
-		if (!line || line.startsWith("#") || line.startsWith("-")) continue;
-		const name = /^[A-Za-z0-9_.-]+/.exec(line)?.[0]?.toLowerCase();
-		if (name) names.push(name);
+		const requirement = parsePythonRequirement(raw);
+		if (requirement) out.push(requirement);
 	}
-	return names;
+	return out;
+}
+
+function pyprojectRequirements(text: string): PythonRequirement[] {
+	const out: PythonRequirement[] = [];
+	for (const block of text.matchAll(/(?:^|\n)\s*dependencies\s*=\s*\[([\s\S]*?)\]/gm)) {
+		for (const quoted of block[1]!.matchAll(/["']([^"']+)["']/g)) {
+			const requirement = parsePythonRequirement(quoted[1]!);
+			if (requirement) out.push(requirement);
+		}
+	}
+	return out;
+}
+
+/** Conservative version evidence only: unknown stays unknown; conflicting constraints do not become a v2 claim. */
+function pydanticVersionEvidence(requirements: PythonRequirement[], deps: Set<string>): "v1" | "v2" | "unknown" {
+	if (deps.has("pydantic-core")) return "v2";
+	const spec = requirements.find((req) => req.name === "pydantic")?.spec.replace(/\s+/g, "") ?? "";
+	if (!spec) return "unknown";
+	if (/(?:^|,)(?:<|<=)2(?:\.|,|$)/.test(spec) || /^(?:==|~=|===)1(?:\.|,|$)/.test(spec)) return "v1";
+	if (/^(?:==|~=|===|>=?)2(?:\.|,|$)/.test(spec) && !/(?:<|<=)2(?:\.|,|$)/.test(spec)) return "v2";
+	return "unknown";
 }
 
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
@@ -263,16 +296,10 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	if (!files.includes(pyproject) && !files.includes(requirements) && !files.some((f) => f.endsWith(".py"))) return;
 	facts.forms.add("python-project");
 	facts.target.runtime ||= "python";
-	let depText = "";
-	for (const file of [requirements, pyproject]) {
-		if (!files.includes(file)) continue;
-		const data = await readLimited(file, facts, maxBytes);
-		if (data) depText += `\n${data.toString("utf8")}`;
-	}
-	const deps = new Set(requirementNames(depText));
-	for (const block of depText.matchAll(/(?:^|\n)\s*dependencies\s*=\s*\[([\s\S]*?)\]/gm)) {
-		for (const quoted of block[1]!.matchAll(/["']([A-Za-z0-9_.-]+)(?:[^"']*)["']/g)) deps.add(quoted[1]!.toLowerCase());
-	}
+	const requirementsText = files.includes(requirements) ? (await readLimited(requirements, facts, maxBytes))?.toString("utf8") ?? "" : "";
+	const pyprojectText = files.includes(pyproject) ? (await readLimited(pyproject, facts, maxBytes))?.toString("utf8") ?? "" : "";
+	const requirementsParsed = [...requirementLines(requirementsText), ...pyprojectRequirements(pyprojectText)];
+	const deps = new Set(requirementsParsed.map((req) => req.name));
 	const pyFiles = files.filter((f) => f.endsWith(".py"));
 	let annotatedLines = 0;
 	let importsFastapi = false, importsPydantic = false, networkEvidence = false;
@@ -290,11 +317,17 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	networkEvidence ||= ["requests", "httpx", "aiohttp", "uvicorn", "fastapi", "starlette"].some((name) => deps.has(name));
 	const fastapi = deps.has("fastapi") || importsFastapi;
 	const pydantic = deps.has("pydantic") || deps.has("pydantic-core") || importsPydantic;
+	const pydanticVersion = pydantic ? pydanticVersionEvidence(requirementsParsed, deps) : "unknown";
 	const nativeDependencies = [...deps].filter((name) => NATIVE_PYTHON_DEPS.has(name));
-	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, nativeDependencies };
+	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, pydanticVersion, nativeDependencies };
 	diag(facts, "UKSCAN201", "info", "python", "Python project detected");
 	if (facts.pythonProject.typedEvidence) diag(facts, "UKSCAN203", "info", "python", "type-annotation evidence found; pyscriptc migration can be evaluated on a narrowed typed core");
-	if (fastapi || pydantic) diag(facts, "UKSCAN202", "warning", "python", "FastAPI/Pydantic usage detected", "resolve the exact versions: pydantic v2 uses native pydantic-core, so do not expect wholesale pyscriptc native compilation. Prefer a narrow pyscriptc core plus a routing/validation compatibility layer, or run unmodified CPython under unkernel/remote-native");
+	if (fastapi || pydantic) {
+		const versionHint = pydanticVersion === "unknown" ? "resolve the exact versions: " : "";
+		diag(facts, "UKSCAN202", "warning", "python", "FastAPI/Pydantic usage detected", `${versionHint}pydantic v2 uses native pydantic-core, so do not expect wholesale pyscriptc native compilation. Prefer a narrow pyscriptc core plus a routing/validation compatibility layer, or run unmodified CPython under unkernel/remote-native`);
+	}
+	if (pydanticVersion === "v2") diag(facts, "UKSCAN206", "warning", "python", "Pydantic v2/native-core dependency evidence detected", "direct compiler migration must isolate or replace the validation layer; unkernel aarch64 Linux or remote-native preserves the existing dependency chain");
+	else if (pydanticVersion === "v1") diag(facts, "UKSCAN207", "info", "python", "Pydantic v1 constraint evidence detected", "v1 avoids pydantic-core but remains dynamic Python; evaluate a narrow typed pyscriptc core rather than assuming framework compilation");
 	if (nativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${nativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
 	if (networkEvidence) diag(facts, "UKSCAN205", "warning", "python", "Python network client/server evidence observed", "inbound listeners, raw sockets and exact TLS behavior need explicit adapter validation; unsupported cases route to unkernel networking or remote-native");
 }
@@ -548,7 +581,7 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 	}
 	if (facts.forms.has("python-project")) {
 		const py = facts.pythonProject!;
-		const nativeRisk = py.nativeDependencies.length > 0;
+		const nativeRisk = py.nativeDependencies.length > 0 || py.pydanticVersion === "v2";
 		let pyscriptcFit: ScanFit = "fallback";
 		let pyscriptcReason = "insufficient typed subset evidence";
 		if (py.fastapi || py.pydantic) {
