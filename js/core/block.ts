@@ -1629,6 +1629,9 @@ export class HttpPartsBase implements DiskBase {
 	readonly identity: string;
 	/** The composite image's distro header, if its first bytes carry one. */
 	readonly header: DistroHeader | null;
+	#warmLogical: { from: number; to: number; go: () => void } | null = null;
+	#prefetchTarget = 0;
+	#backgroundTarget = 0;
 
 	private constructor(parts: HttpBase[], partSize: number) {
 		this.parts = parts;
@@ -1657,7 +1660,12 @@ export class HttpPartsBase implements DiskBase {
 		if (parts.at(-1)!.size > partSize) throw new Error(`multipart HTTP disk: last part is ${parts.at(-1)!.size} bytes, larger than partSize ${partSize}`);
 		const base = new HttpPartsBase(parts, partSize);
 		const n = opts.prefetch === false ? 0 : Math.min(base.size, Math.max(0, opts.prefetch ?? base.header?.prefetch ?? 0));
-		if (n > 0) void base.#prefetchLogical(n);
+		base.#prefetchTarget = n;
+		const boot = n > 0 ? base.#prefetchLogical(n) : Promise.resolve();
+		const bg = opts.background === false || (opts.prefetch === false && opts.background === undefined) ? 0
+			: Math.min(base.size, Math.max(0, opts.background ?? base.header?.background ?? 0));
+		base.#backgroundTarget = bg;
+		if (bg > n) void base.#backgroundLogical(n, bg, boot);
 		return base;
 	}
 
@@ -1677,6 +1685,36 @@ export class HttpPartsBase implements DiskBase {
 				break;
 			}
 		}
+	}
+
+	async #backgroundLogical(from: number, to: number, boot: Promise<void>): Promise<void> {
+		for (const part of this.parts) if (part.stats.backgroundState === "none") part.stats.backgroundState = "waiting";
+		if ((globalThis as { navigator?: { connection?: { saveData?: boolean } } }).navigator?.connection?.saveData) {
+			for (const part of this.parts) part.stats.backgroundState = "skipped";
+			return;
+		}
+		await new Promise<void>((go) => { this.#warmLogical = { from, to, go }; });
+		await boot;
+		let failed = false;
+		for (let pos = from; pos < to && !failed;) {
+			const i = Math.floor(pos / this.partSize);
+			const part = this.parts[i]!;
+			const partEnd = Math.min(part.size, to - i * this.partSize);
+			const piece = part.maxChunks * part.chunkSize;
+			part.stats.background = Math.max(part.stats.background, Math.min(part.size, Math.ceil(partEnd / part.chunkSize) * part.chunkSize));
+			part.stats.backgroundState = "running";
+			try {
+				for (let a = Math.max(0, pos - i * this.partSize); a < partEnd; a += piece)
+					await part.warm(a, Math.min(partEnd, a + piece), (k) => { part.stats.backgroundBytes += k; });
+				if (part.stats.backgroundState === "running") part.stats.backgroundState = "done";
+				pos = i * this.partSize + partEnd;
+			} catch (e) {
+				part.stats.backgroundState = "failed";
+				part.log(`[host] ${part.url}: multipart background fetch failed (${(e as Error)?.message ?? e}); reading lazily`);
+				failed = true;
+			}
+		}
+		for (const part of this.parts) if (part.stats.backgroundState === "waiting") part.stats.backgroundState = "skipped";
 	}
 
 	/** Aggregate fetch counters of the parts. */
@@ -1704,11 +1742,18 @@ export class HttpPartsBase implements DiskBase {
 			else if (s.backgroundState === "waiting" && out.backgroundState === "none") out.backgroundState = "waiting";
 			else if (s.backgroundState === "done" && out.backgroundState === "none") out.backgroundState = "done";
 		}
+		if (this.#prefetchTarget) out.prefetch = this.#prefetchTarget;
+		if (this.#backgroundTarget) out.background = this.#backgroundTarget;
 		return out;
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
 		if (len <= 0) return new Uint8Array(0);
+		const warm = this.#warmLogical;
+		if (warm && off < warm.to && off + len > warm.from) {
+			this.#warmLogical = null;
+			warm.go();
+		}
 		const first = Math.floor(off / this.partSize);
 		const last = Math.floor((off + len - 1) / this.partSize);
 		if (first === last) return this.parts[first]!.read(off - first * this.partSize, len);
