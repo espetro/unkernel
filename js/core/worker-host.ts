@@ -1324,6 +1324,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			jit: opts.jit,
 			aslr: opts.aslr,
 			cpus: opts.cpus,
+			smpBringup: opts.smpBringup,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,
 			compileMs,
