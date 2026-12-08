@@ -163,8 +163,10 @@ export interface CreateKernelOptions {
 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
 	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
 	 * eth0). The instance closes it (and its backend) when the kernel exits.
-	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
-	 * (Tailscale's code loads only then; its events go to onTailscale).
+	 * Worker mode takes a spec, or a NetBackend object kept on the calling
+	 * thread and proxied to the worker (end, pause/resume, UDP, DNS and ping
+	 * included). A spec's `tailscale` joins a tailnet (Tailscale's code loads
+	 * only then; its events go to onTailscale).
 	 */
 	net?: NetDevice | NetBackend | NetSpec;
 	/**
@@ -438,8 +440,9 @@ export interface WorkerOption {
 	 * result is a WorkerKernel: the console, sync(), stop(), stats(),
 	 * exited, the disks' state, the display (frame() is the latest frame
 	 * the worker sent; readFrame() waits for a fresh one), evdev and sound,
-	 * without the low-level `kernel`. Disks and the network must be specs
-	 * (devices.ts), which the worker builds. A `display` function is asked
+	 * without the low-level `kernel`. Disks must be specs (devices.ts), which
+	 * the worker builds. The network may be a spec or a NetBackend object kept
+	 * on this thread and proxied. A `display` function is asked
 	 * on this thread at boot, on resize() and on
 	 * WorkerKernel.updateDisplaySize(). The worker starts at once, and while
 	 * it starts this thread downloads (or reads) and compiles the kernel
