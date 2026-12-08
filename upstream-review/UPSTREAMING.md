@@ -52,7 +52,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #36 — kernel: cache verified SMP kernel derivations](https://github.com/espetro/unkernel/pull/36) | [#43](https://github.com/pithings/unkernel/issues/43), host-side SMP derivation | Implementation-ready host-side slice. Verified-hit median 21.6–25.8 ms versus 126.7–129.3 ms cold on the exact release bundle; byte-identical output, package build/typecheck/focused tests pass, real-kernel two-boot smoke shows one hit. Guest RCU/`udhcpc` and first-boot cost are explicitly out of scope |
 | [PR #49 — kernel: expose SMP bring-up timing](https://github.com/espetro/unkernel/pull/49) | [#283](https://github.com/pithings/unkernel/issues/283), first spawn waits for deferred CPU bring-up | Host-side workaround/configuration slice, not the kernel root fix. Typed SDK/worker/CLI control; focused inline+worker tests pass; real-kernel 4-CPU first-program median improved 559 ms deferred to 234 ms `boot` or 260 ms `first-idle` in the PR reproduction on the e33fa0c artifact; rerun against the next release because upstream has since changed fork-child CPU placement |
 | [PR #50 — test: measure stock guest Node.js runtime cost](https://github.com/espetro/unkernel/pull/50) | [#233](https://github.com/pithings/unkernel/issues/233), host-accelerated JavaScript runtime | Measurement-harness slice. Real Alpine/kw-shim e33fa0c-artifact baseline (now behind upstream kernel performance patches): first-use install+version 9.9 s; warm Node startup median 1591 ms vs 26.8 ms host (59.4x); integer workload wall 44.5x and in-process 12.2x; `/bin/true` baseline isolates process/vsock overhead. No runtime behavior change |
-| [PR #52 — core: guard workerd waitAsync continuations](https://github.com/espetro/unkernel/pull/52) | New workerd/serverless wedge issue (draft 1.1) | Opt-in compatibility wedge. Controlled tests cover out-of-request dropping, pass-through and nested release; measured default crypto probe cost about 1.6 µs/wake in Node. No real workerd validation yet, so publish with the reproduction evidence/request for validation |
+| [PR #52 — jit: detect blocked synchronous wasm compilation](https://github.com/espetro/unkernel/pull/52) | New workerd/serverless issue (draft 4.1) | Narrow correctness/performance slice after real workerd reproduction. Blocked synchronous codegen is detected once instead of failing every hot JIT block; unit tests 3/3, typecheck passes, probe cost 3.3 µs median, and workerd 1.20261207.1 booted the statically imported kernel to a base-shell echo in 117 ms with no JIT log spam. Cross-invocation persistence remains an explicit issue-draft topic, not falsely claimed as fixed |
 | [PR #53 — docs: distinguish unkernel from library unikernels](https://github.com/espetro/unkernel/pull/53) | [#25](https://github.com/pithings/unkernel/issues/25) | Documentation-only terminology clarification |
 | [PR #54 — test: measure stock guest curl latency](https://github.com/espetro/unkernel/pull/54) | [#194](https://github.com/pithings/unkernel/issues/194) | Measurement-harness slice. Real Alpine e33fa0c-artifact baseline (now behind upstream kernel performance patches): warm curl startup 4.7x host, loopback HTTP curl-internal TTFB 3.3x but only 1.8 ms median, public HTTPS TTFB 272.5 ms guest vs 77.9 ms host. Supports the TLS/userland-CPU interpretation; no runtime behavior change |
 | [PR #55 — test: benchmark S3 object chunk stores](https://github.com/espetro/unkernel/pull/55) | external generation storage object-backend validation | Measurement-harness slice stacked on [PR #51](https://github.com/espetro/unkernel/pull/51). LocalStack S3 SigV4/ListObjectsV2 validation: 16 MiB writes 72.4 MiB/s, verified reads 117.8 MiB/s, dedup rewrite 78.8 ms, cleanup verified independent of the implementation |
@@ -133,28 +133,34 @@ Fork synchronization note: fork `main` was fast-forwarded first to upstream `e33
 
 ## 4. Copy-ready new upstream issue drafts
 
-### 4.1 workerd-style asynchronous wakeup wedge
+### 4.1 serverless invocation lifetime and wasm-codegen constraints
 
-Title: `workerd-style Atomics.waitAsync wedge reproduction and fallback`
+Title: `document and design serverless-invocation kernel lifetime`
 
 ```markdown
 ## Summary
 
-unkernel's worker/event-drive model can wedge in workerd-like serverless environments when asynchronous wakeup depends on `Atomics.waitAsync` behavior that is unsupported, incomplete, or observably different outside browsers/Node. This blocks credible serverless/edge deployment before networking or storage policy questions.
+A local workerd reproduction shows that unkernel can boot in a serverless isolate when the kernel is deployed as a statically imported `WebAssembly.Module`, but two constraints define the product boundary:
 
-## First PR scope
+1. runtime wasm code generation is disallowed, so kwemu's dynamic JIT cannot compile hot blocks (PR #52 now detects this cleanly and falls back rather than spamming per-block failures);
+2. a VM created in one invocation does not advance after that invocation ends. Even after a successful in-invocation boot, a second request cannot progress the guest unless the original invocation context is still alive.
 
-Add a narrow reproduction harness and a guarded fallback or maintainer-approved cleaner fix, informed by the MIT-licensed computerplease/computer-made-of-pages wait/job-pump pattern. No control-plane rewrite and no Cloudflare product integration.
+In local workerd 1.20261207.1, a base-shell boot plus echo completed in 117-159 ms within one invocation. Keeping the first invocation alive with `ctx.waitUntil()` allowed a later command to complete in 43 ms locally, but Cloudflare documents a 30-second post-response `waitUntil` limit for HTTP-triggered Workers. Therefore indefinite keep-alive is not a production persistence design.
+
+## Design question
+
+Should serverless support be shaped as single-invocation execution plus snapshot restore, a request-held streaming session, a Durable Object/queue lifecycle with explicit host-job pumping, or some combination? The answer should avoid pretending that warm kernel continuations can migrate arbitrarily between isolate invocations.
 
 ## Acceptance metrics
 
-- workerd-style harness completes thousands of short sleeps/host-command wakes without frozen stats or missed wakeups;
-- browser and Node regression tests remain unchanged or explicitly improved;
-- added wakeup latency is measured and reported;
-- failure modes surface deterministic errors rather than silent wedges.
+- a reproducible workerd harness is upstreamed or documented with exact versions and byte-size/memory measurements;
+- single-invocation boot/exec/exit and snapshot/restore semantics are deterministic;
+- JIT-disabled interpreter/decoded-tier performance is measured rather than hidden;
+- any multi-invocation warm mode has explicit lifetime limits and failure behavior;
+- no API claims durable warm execution across invocations unless the runtime contract actually provides it.
 ```
 
-Status: not implemented; runtime reproduction is environment/toolchain-blocked here.
+Status: evidence gathered and PR #52 implements only the narrow blocked-codegen detection slice. Runtime harness/lifecycle design intentionally not upstreamed yet because indefinite `ctx.waitUntil()` is production-limited and the correct serverless shape is a maintainer/product decision.
 
 ### 4.2 Optional swap-enabled kernel variant
 
