@@ -31,6 +31,8 @@ export { credentialInjectBackend } from "./net-credentials.ts";
 export type { NetCredentialAuditEvent, NetCredentialBackendOptions, NetCredentialBinding, NetCredentialEndpointMatch, NetCredentialSecretSource } from "./net-credentials.ts";
 export { diffNetPolicySpecs, exportNetPolicySpec, riskCheckNetPolicySpec } from "./net-policy-diff.ts";
 export { applyNetPolicyProposal, proposeNetPolicyRule } from "./net-policy-proposal.ts";
+export { decodeNetPolicyAuditChain, encodeNetPolicyAuditChain, tamperEvidentNetPolicyAuditSink, verifyNetPolicyAuditChain, verifyNetPolicyAuditExport } from "./net-policy-audit-chain.ts";
+export type { NetPolicyAuditBatch, NetPolicyAuditBatchSignature, NetPolicyAuditChainExport, NetPolicyAuditChainRecord, NetPolicyAuditChainSigner, NetPolicyAuditChainVerification, NetPolicyAuditChainVerifyOptions, TamperEvidentAuditSink } from "./net-policy-audit-chain.ts";
 export type { NetPolicyProposal, NetPolicyProposalApproval, NetPolicyProposalResult, NetPolicyProposalSubject } from "./net-policy-proposal.ts";
 export type { NetPolicyChange, NetPolicyDiffReport, NetPolicyExportFormat, NetPolicyExportResult, NetPolicyExportUnsupported, NetPolicyRisk, NetPolicyRiskSeverity } from "./net-policy-diff.ts";
 export { netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetPolicyAuditSink } from "./net-policy-ocsf.ts";
