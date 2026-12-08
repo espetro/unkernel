@@ -1,60 +1,56 @@
 # unkernel upstreaming inventory and draft issues
 
 Date: 2026-12-08
-Purpose: fork-only review surface for deciding what to publish upstream. Nothing in this file has been opened upstream.
+Purpose: fork-only review surface for deciding what to publish upstream. Nothing here has been opened upstream.
 
 ## 1. Scope answer
 
-The deep-research report was explored broadly, but **not all recommendations were implemented**. Implementation so far covers only the section-13 declarative network-policy/audit sequence, packaged for fork review in [PR #1](https://github.com/espetro/unkernel/pull/1).
+The deep-research report was explored broadly, but **not all recommendations should become upstream code**. Implementation is proceeding as narrow, measurable fork PRs. Several report items remain intentionally deferred, XXL, ecosystem work, or not worth doing.
 
-That partial implementation is consistent with the report's recommendation to ship narrow, measurable issue/PR pairs. The report intentionally marks several ideas as deferred, XXL, not worth doing, or ecosystem work rather than upstream-core work.
+Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue text below is copy-ready rather than filed as fork issues.
 
-Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so these are copy-ready issue drafts in this review PR rather than open fork issues.
+## 2. Fork PRs ready for owner review
 
-## 2. Implementation-ready upstream PR candidates
-
-### 2.1 Declarative network policy/audit
-
-Fork evidence: [PR #1](https://github.com/espetro/unkernel/pull/1), 11 commits, `pnpm typecheck` green and `pnpm test:net` 104/104 green in the authoring VM.
-
-Recommended upstream split before opening upstream PRs:
-
-| Upstream PR | Commits / content | Why split |
+| Fork PR | Upstream topic | Status and evidence |
 |---|---|---|
-| `net: add declarative L4/DNS policies` | schema/evaluator, DNS/direct-IP enforcement, audit events, live replacement, worker plumbing | This is the v0 enterprise blocker and can be reviewed as the core contract |
-| `net: add policy operations tooling` | OCSF L4/DNS export, diff/risk/export, proposals, tamper-evident audit | Useful but separable operations/SIEM layer |
-| `net: add credential and TLS HTTP adapters` | plaintext credential injection, Node-only selective TLS termination, HTTP/1 policy, OCSF HTTP export | Higher-risk security surface; needs careful maintainer review |
-| `net: harden HTTP path and loopback edge cases` | `0.0.0.0/8` guard and canonical-path fail-closed rules | Can ride with the relevant adapter PR, but call out explicitly |
+| [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Implementation-ready. 44/44 net tests; deterministic refusal measurement in PR |
+| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 3.10) | First implementation slice. Typecheck and focused router checks pass |
+| [PR #5 — net: add declarative L4/DNS egress policies](https://github.com/espetro/unkernel/pull/5) | New network-policy issue | Base of the split network-policy chain |
+| [PR #6 — net: export policy audit events as OCSF](https://github.com/espetro/unkernel/pull/6) | New network-policy issue | Stacked on PR #5 |
+| [PR #7 — net: add endpoint-scoped credential injection](https://github.com/espetro/unkernel/pull/7) | New network-policy issue | Stacked on PR #6 |
+| [PR #8 — net: add policy diff and proposal tooling](https://github.com/espetro/unkernel/pull/8) | New network-policy issue | Stacked on PR #7 |
+| [PR #9 — net: add tamper-evident policy audit exports](https://github.com/espetro/unkernel/pull/9) | New network-policy issue | Stacked on PR #8 |
+| [PR #10 — net: add selective TLS HTTP policy termination](https://github.com/espetro/unkernel/pull/10) | New network-policy issue | Stacked on PR #9; highest-risk security adapter |
+| [PR #11 — net: proxy custom backends in worker mode](https://github.com/espetro/unkernel/pull/11) | [#15](https://github.com/pithings/unkernel/issues/15), worker custom `NetBackend` | Implementation-ready. Typecheck and worker-proxy tests pass; round-trip measurements in PR |
+| [PR #12 — disk: flush file images off the vCPU thread](https://github.com/espetro/unkernel/pull/12) | [#197](https://github.com/pithings/unkernel/issues/197), fsync stalls | Host-side implementation slice. 128 MiB flush event-loop lag improved from 42.1 ms synchronous to 1.2 ms asynchronous; guest-clock validation is kernel-blocked |
+| [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Fixes a pre-existing Node 26 race reproduced on unmodified `main`; full block suite 36/36 locally |
+| [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 3.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
+| [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 
-Blockers before upstream publication:
+Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
-1. Run real kernel boot/API tests on a machine with `vendor/build/bundle/unkernel.wasm`.
-2. Run browser tests if maintainers expect them for worker-protocol changes.
-3. Maintainer decision on strict canonical-path HTTP v1 semantics.
-4. Maintainer decision on hostname-only TLS termination endpoint caveats.
-5. Decide whether the large fork PR remains one proposal or is split as above.
+Common validation blocker: this VM lacks the gitignored `vendor/build/bundle/unkernel.wasm`, so real kernel boot/API integration has not been run for any fork PR. Browser tests were not run because repository instructions say not to run them unless asked.
 
-### 2.2 Small correctness PRs against existing upstream issues
+## 3. Existing upstream issue disposition
 
-These do not need new upstream issues. They need implementation first, then PRs linked to the existing issues:
-
-| Upstream issue | PR readiness | First PR scope |
+| Upstream issue | Current upstream state | Fork disposition |
 |---|---|---|
-| [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Not implemented | Make restore settle or reject deterministically; bounded-time repro and CLI exit test |
-| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Not implemented | Release/copy retained references after commit/hold; RSS plateau test |
-| [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Not implemented | Make disk flush completion asynchronous where semantics allow; max-stall benchmark |
-| [#126](https://github.com/pithings/unkernel/issues/126) offline networking | Not implemented | Serializable offline/noop network mode with deterministic refusal in inline and worker modes |
-| [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Not implemented | Serializable backend spec plus explicit host callback/proxy capability id |
-| [#44](https://github.com/pithings/unkernel/issues/44) Wisp half-close/DNS semantics | Not implemented | Narrow stream/parser fix with transcript fixtures |
-| [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Not implemented | Enable `CONFIG_SECURITY`/`CONFIG_SECURITY_LANDLOCK`, measure overhead, document host/guest distinction |
-| [#132](https://github.com/pithings/unkernel/issues/132) MCP server / Codex integration | Not implemented; likely ecosystem repo | Small MCP adapter over stable facade with policy/audit, outside kernel runtime |
-| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JS runtime | Not implemented; epic | First PR only measurement harness/adapter interface, no transparent routing |
+| [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Closed upstream | No fork action needed unless regression evidence appears |
+| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | No fork action needed unless regression evidence appears |
+| [#44](https://github.com/pithings/unkernel/issues/44) Wisp half-close/DNS semantics | Closed upstream | No fork action needed |
+| [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Closed upstream | OpenShell composition remains an integration validation topic, not a config implementation issue |
+| [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
+| [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open | Partially addressed by PR #12; needs real-kernel guest-clock validation and possibly kernel-side semantics |
+| [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open | Addressed by PR #3, pending owner review |
+| [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Open | Addressed by PR #11, pending owner review |
+| [#132](https://github.com/pithings/unkernel/issues/132) official MCP server | Open | Alpha addressed by PR #15, pending owner review |
+| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
+| [#100](https://github.com/pithings/unkernel/issues/100) native x86-64 frontend | Open | XXL; not recommended as a near-term ROI item |
+| [#211](https://github.com/pithings/unkernel/issues/211) iPadOS Safari crash | Open | Device/browser reproduction blocked in this VM |
 
-## 3. Copy-ready new upstream issue drafts
+## 4. Copy-ready new upstream issue drafts
 
-The following are new issues worth opening upstream, ordered by priority. Each draft includes the first PR scope so it does not become an unbounded epic.
-
-### 3.1 workerd-style asynchronous wakeup wedge
+### 4.1 workerd-style asynchronous wakeup wedge
 
 Title: `workerd-style Atomics.waitAsync wedge reproduction and fallback`
 
@@ -73,13 +69,11 @@ Add a narrow reproduction harness and a guarded fallback or maintainer-approved 
 - browser and Node regression tests remain unchanged or explicitly improved;
 - added wakeup latency is measured and reported;
 - failure modes surface deterministic errors rather than silent wedges.
-
-## Observability
-
-Counters/logs for fallback activation, wake latency distribution, missed/timeout wakeups, and completed host jobs.
 ```
 
-### 3.2 Optional swap-enabled kernel variant
+Status: not implemented; runtime reproduction is environment/toolchain-blocked here.
+
+### 4.2 Optional swap-enabled kernel variant
 
 Title: `optional swap-enabled kernel build profile`
 
@@ -100,7 +94,9 @@ Add an optional config fragment/build profile analogous to computerplease: `CONF
 - documentation states the performance and security tradeoff.
 ```
 
-### 3.3 Rewind/fork disk generations
+Status: not implemented; kernel toolchain and validation are blocked in this VM.
+
+### 4.3 Rewind/fork disk generations
 
 Title: `immutable disk generations for rewind and workspace fork`
 
@@ -122,7 +118,9 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 - storage bytes by generation are observable.
 ```
 
-### 3.4 Streaming snapshot encode/decode
+Status: not implemented; high-priority next storage item.
+
+### 4.4 Streaming snapshot encode/decode
 
 Title: `streaming chunked snapshot encode/decode`
 
@@ -143,7 +141,9 @@ Replace one contiguous `encodeSnapshot` output allocation with a chunked/streami
 - corrupt/truncated/chunk-order rejection tests.
 ```
 
-### 3.5 Content-addressed chunk-store port
+Status: first slice implemented in fork PR #14. Remaining work: object-store/chunk-store integration, larger memory measurements, and real kernel snapshot round trips.
+
+### 4.5 Content-addressed chunk-store port
 
 Title: `content-addressed chunk-store port for disks and snapshots`
 
@@ -164,7 +164,9 @@ Define a minimal chunk-store interface plus conformance tests. Implement file/OP
 - storage bytes by generation/snapshot are observable.
 ```
 
-### 3.6 Snapshot integrity and provenance
+Status: not implemented.
+
+### 4.6 Snapshot integrity and provenance
 
 Title: `snapshot integrity, provenance, and trusted-input manifest`
 
@@ -185,7 +187,9 @@ Add an optional signed/hash-protected provenance manifest and explicit trusted-i
 - verification time and bytes/snapshot overhead are measured.
 ```
 
-### 3.7 Productize WASI execution, phase 1
+Status: not implemented. PR #14's strict format validation is only malformed-input rejection, not authenticity or provenance.
+
+### 4.7 Productize WASI execution, phase 1
 
 Title: `productize host-WASI execution phase 1`
 
@@ -208,7 +212,9 @@ Add explicit opt-in CLI/API surface, browser/Node smoke matrix, module-cache met
 - browser support matrix.
 ```
 
-### 3.8 Host-job pump/driver abstraction
+Status: not implemented; real kernel/browser validation is blocked here.
+
+### 4.8 Host-job pump/driver abstraction
 
 Title: `host-job pump/driver abstraction for async host commands`
 
@@ -229,7 +235,9 @@ Extract or specify the minimal host-job request/completion pattern, with a delay
 - delayed completion, error, cancellation, and close fixtures pass.
 ```
 
-### 3.9 Slim distribution profiles
+Status: not implemented; overlaps the workerd wedge and needs runtime reproduction design first.
+
+### 4.9 Slim distribution profiles
 
 Title: `slim distribution profiles and first-activation manifests`
 
@@ -251,7 +259,9 @@ Split optional SMP/media/dev/demo/compiler assets behind profile manifests and p
 - browser matrix for core/profile loading.
 ```
 
-### 3.10 PR smoke CI and agent check router
+Status: not implemented. PR #15 adds a separate MCP binary entry but does not change the main entry sizes.
+
+### 4.10 PR smoke CI and agent check router
 
 Title: `PR smoke CI and agent check router`
 
@@ -273,7 +283,9 @@ Add a fast static/unit/adapter smoke workflow and an `agent:check` command that 
 - coverage of changed-area routing fixtures.
 ```
 
-### 3.11 Workload migration scanner alpha
+Status: first slice implemented in fork PR #4.
+
+### 4.11 Workload migration scanner alpha
 
 Title: `workload migration scanner alpha`
 
@@ -294,7 +306,9 @@ Static scan of package/binary/container inputs producing architecture/syscall/ne
 - machine-readable schema version.
 ```
 
-### 3.12 Remote-execution fallback SPI
+Status: not implemented; high business-integration ROI and feasible without the kernel bundle.
+
+### 4.12 Remote-execution fallback SPI
 
 Title: `remote-execution fallback service provider interface`
 
@@ -315,7 +329,9 @@ Define the adapter interface for remote native sandboxes/microVMs. First impleme
 - no hidden fallback or silent workload movement.
 ```
 
-## 4. Issues/PRs not worth opening upstream now
+Status: not implemented; high business-integration ROI, but should follow the scanner so placement diagnostics have a concrete producer.
+
+## 5. Not worth opening upstream now
 
 | Candidate | Recommendation |
 |---|---|
@@ -328,17 +344,22 @@ Define the adapter interface for remote native sandboxes/microVMs. First impleme
 | Broad distro-museum support | Prefer OCI/templates and curated aarch64 images |
 | Full SaaS control plane | Not upstream core. Build ecosystem/control-plane adapters after stable ports exist |
 
-## 5. Recommended publication order
+## 6. Recommended review/publication order
 
-1. Correctness blockers: #124, #177, #197, then offline/custom networking #126/#15.
-2. New workerd wedge issue/PR.
-3. Network policy v0 core, split from fork PR #1.
-4. Optional swap profile and Landlock #115 if maintainers accept the security-model documentation.
-5. Disk generations + streaming snapshots + chunk-store port, because they compose into durable execution.
-6. WASI phase 1.
-7. Agent smoke CI/check router.
-8. Scanner/MCP/remote fallback as ecosystem-facing proposals.
+1. Test correctness prerequisite: PR #13.
+2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side).
+3. Agent validation infrastructure: PR #4.
+4. Durable-execution storage: PR #14, then disk generations and chunk-store implementations once ready.
+5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
+6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
+7. Scanner and remote-fallback SPI once implemented.
+8. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
 
-## 6. Bottom line
+## 7. Explicitly blocked rather than silently done
 
-The report is a research and sequencing artifact, not a commitment that every idea should become upstream code. The only implementation currently ready for fork review is the network-policy/audit branch in [PR #1](https://github.com/espetro/unkernel/pull/1). Everything else above is either a copy-ready upstream issue draft or an existing-upstream-issue implementation candidate.
+- Real kernel boot/API validation for every runtime-affecting PR: missing `vendor/build/bundle/unkernel.wasm` in this VM.
+- Browser validation: intentionally not run without being asked.
+- Kernel config/toolchain work (swap profile, kernel-level fsync semantics): missing kernel toolchain/bundle.
+- workerd wakeup reproduction: needs a credible workerd harness/environment.
+- iPadOS crash reproduction: needs the affected browser/device.
+- x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
