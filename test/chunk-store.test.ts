@@ -161,6 +161,19 @@ test("readChunkedParts rejects missing data before yielding later chunks", async
 });
 
 
+
+test("file backend accepts synchronous durability mode", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "unkernel-chunks-sync-"));
+	try {
+		const store = new ChunkStore(new FileChunkStoreBackend(dir, "sync-file-test", { sync: true }));
+		const data = new Uint8Array(1024).fill(7);
+		const { key } = await store.put(data);
+		assert.deepEqual(await store.get(key), data);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("file backend concurrent puts of the same content commit one chunk", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "unkernel-chunks-race-"));
 	try {

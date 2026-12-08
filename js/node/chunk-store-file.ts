@@ -6,7 +6,7 @@
 // one fanout directory by their first digest byte pair.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertChunkKey, type ChunkStoreBackend, type ChunkStoreUsage } from "../core/chunk-store.ts";
 
@@ -14,12 +14,33 @@ function notFound(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
+async function writeFileSyncing(path: string, data: Uint8Array, sync: boolean): Promise<void> {
+	const handle = await open(path, "w");
+	try {
+		await handle.write(data);
+		if (sync) await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+async function syncDirectory(dir: string): Promise<void> {
+	const handle = await open(dir, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 export class FileChunkStoreBackend implements ChunkStoreBackend {
 	readonly name: string;
 	readonly dir: string;
-	constructor(dir: string, name = "file-chunks") {
+	readonly sync: boolean;
+	constructor(dir: string, name = "file-chunks", opts: { sync?: boolean } = {}) {
 		this.dir = dir;
 		this.name = name;
+		this.sync = opts.sync ?? false;
 	}
 
 	#path(key: string): string {
@@ -56,13 +77,17 @@ export class FileChunkStoreBackend implements ChunkStoreBackend {
 		await mkdir(dir, { recursive: true });
 		const tmp = join(dir, `.${randomUUID()}.tmp`);
 		try {
-			await writeFile(tmp, data);
+			await writeFileSyncing(tmp, data, this.sync);
 			try {
 				await rename(tmp, path);
 			} catch (error) {
 				// Another writer may have committed the same content first. POSIX
 				// rename replaces it atomically; some platforms reject instead.
 				if (!(await this.has(key))) throw error;
+			}
+			if (this.sync) {
+				await syncDirectory(dir);
+				await syncDirectory(this.dir);
 			}
 		} finally {
 			await rm(tmp, { force: true });
