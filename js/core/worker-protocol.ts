@@ -27,7 +27,8 @@ import type { ExitKind } from "./kernel.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
-import type { NetPolicyAuditEvent } from "./net-policy-spec.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
+import type { NetPolicyUpdateOptions, NetPolicyUpdateResult } from "./net-policy-declarative.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -230,7 +231,9 @@ export type ToWorker =
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
 	| { t: "snapshot-release"; id: number; stop: boolean }
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
-	| { t: "profile"; id: number };
+	| { t: "profile"; id: number }
+	/** Replace the network spec's declarative policy (KernelHandle.updateNetPolicy()); answered by "net-policy-result". */
+	| { t: "net-policy-update"; id: number; spec: NetPolicySpec; opts?: NetPolicyUpdateOptions };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -334,6 +337,8 @@ export type FromWorker =
 	 */
 	| { t: "snapshot-result"; id: number; ok: true; snapshot?: KernelSnapshot }
 	| { t: "snapshot-result"; id: number; ok: false; error: string; commitFailed?: boolean; timedOut?: boolean }
+	/** The answer to "net-policy-update". */
+	| { t: "net-policy-result"; id: number; ok: true; result: NetPolicyUpdateResult } | { t: "net-policy-result"; id: number; ok: false; error: string }
 	/** The answer to "profile" (undefined: no profile option, or the kernel had none). */
 	| { t: "profile-result"; id: number; report?: ProfileReport }
 	/** Sent after every save in flight has settled, so the worker can be ended at once; with the profile option, its last report. */

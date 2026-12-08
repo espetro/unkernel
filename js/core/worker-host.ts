@@ -14,7 +14,8 @@
 // web/worker.ts).
 
 import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
-import type { NetPolicyAuditEvent } from "./net-policy-spec.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
+import type { NetPolicyUpdateOptions, NetPolicyUpdateResult } from "./net-policy-declarative.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
@@ -276,6 +277,8 @@ export class WorkerKernel implements KernelHandle {
 	/** profile() calls waiting for "profile-result", by id; the last report, from "exit". */
 	#profiles = new Map<number, (r: ProfileReport | undefined) => void>();
 	#nextProfile = 1;
+	#netPolicyOps = new Map<number, { resolve: (v: NetPolicyUpdateResult) => void; reject: (e: Error) => void }>();
+	#nextNetPolicy = 1;
 	#profile: ProfileReport | undefined;
 	/**
 	 * Snapshots asked of the worker, by id. With a commit: the snapshot the
@@ -465,6 +468,13 @@ export class WorkerKernel implements KernelHandle {
 			this.#syncs.get(m.id)?.(m.ok);
 			this.#syncs.delete(m.id);
 			break;
+		case "net-policy-result": {
+			const op = this.#netPolicyOps.get(m.id);
+			this.#netPolicyOps.delete(m.id);
+			if (m.ok) op?.resolve(m.result);
+			else op?.reject(new Error(m.error));
+			break;
+		}
 		case "display":
 			this.#frames?.setMode(m.mode);
 			try { this.#onDisplay?.(m.mode); } catch {}
@@ -709,6 +719,8 @@ export class WorkerKernel implements KernelHandle {
 		this.#syncs.clear();
 		for (const op of this.#diskOps.values()) op.reject(new Error(`the kernel worker has ended (${res.reason})`));
 		this.#diskOps.clear();
+		for (const op of this.#netPolicyOps.values()) op.reject(new Error(`the kernel worker has ended (${res.reason})`));
+		this.#netPolicyOps.clear();
 		// The worker answers every snapshot before "exit"; these are left when it died, did not
 		// answer, or was ended here. One whose commit succeeded is good: the worker held the
 		// kernel at the snapshot until told to stop, so it never ran past it.
@@ -1173,6 +1185,16 @@ export class WorkerKernel implements KernelHandle {
 	/** Disk `index`'s current content as a kwsparse image in parts (CowDisk or OpfsDisk exportParts(); gzipBlob() compresses them). */
 	exportDisk(index: number): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
 		return this.#diskOp(index, "export") as Promise<{ size: number; blocks: number; parts: BlobPart[] }>;
+	}
+
+	/** Replace the network's declarative policy in the worker (NetSpec.policy). */
+	updateNetPolicy(spec: NetPolicySpec, opts?: NetPolicyUpdateOptions): Promise<NetPolicyUpdateResult> {
+		if (this.#result) return Promise.reject(new Error(`the kernel has exited (${this.#result.reason})`));
+		const id = this.#nextNetPolicy++;
+		return new Promise((resolve, reject) => {
+			this.#netPolicyOps.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "net-policy-update", id, spec, opts });
+		});
 	}
 
 	/** With the profile option: the samples so far (a round trip), or after the exit the worker's last report. */

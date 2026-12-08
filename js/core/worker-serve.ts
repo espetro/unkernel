@@ -674,6 +674,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			} else holds.set(msg.id, { early: how }); // before the kernel asked (its microtasks after the commit)
 			break;
 		}
+		case "net-policy-update": {
+			const { id } = msg;
+			if (!instance) post({ t: "net-policy-result", id, ok: false, error: "updateNetPolicy: the kernel is not running" });
+			else void instance.updateNetPolicy(msg.spec, msg.opts).then(
+				(result) => post({ t: "net-policy-result", id, ok: true, result }),
+				(e) => post({ t: "net-policy-result", id, ok: false, error: (e as Error)?.message ?? String(e) }));
+			break;
+		}
 		case "profile": {
 			const { id } = msg;
 			if (!instance) post({ t: "profile-result", id });
