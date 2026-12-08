@@ -640,6 +640,7 @@ if (forwards.length && flag("no-vsock")) {
 
 const interactive = process.stdin.isTTY && !scripted;
 let vm: KernelHandle;
+let wasiServer: ReturnType<typeof serveWasiPrograms> | undefined;
 let vmReady!: (vm: KernelHandle) => void;
 const booted = new Promise<KernelHandle>((r) => (vmReady = r));
 // Listen before booting, so a taken port fails at once; connections wait for the kernel.
@@ -727,7 +728,7 @@ try {
 		: await createKernelOn(nodePlatform(bundledKernelUrl), { ...common, disks, net: net ?? netSpec });
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
-	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
+	if (flag("wasi")) wasiServer = serveWasiPrograms(vm.vsock!, { log });
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
@@ -935,7 +936,15 @@ function finishNow(res: ExitResult): never {
 				`${b.writes} writes (${(b.bytesWritten / 1048576).toFixed(1)} MiB), ${b.flushes} flushes, ` +
 				`${b.discards} discards, ${b.async} async\n`);
 		}
+		if (wasiServer) {
+			const w = wasiServer.stats;
+			const rate = (hits: number, lookups: number) => lookups ? ` ${hits}/${lookups} (${(hits / lookups * 100).toFixed(1)}%)` : " none";
+			process.stderr.write(`[host] wasi: ${w.started} started (${w.running} running, ${w.failed} failed), ${w.threads} threads, ${w.requests} requests; ` +
+				`modules ${w.received} received, ${w.cached} cached, identity hits${rate(w.moduleHits, w.moduleLookups)}, ` +
+				`compile reuse${rate(w.compileHits, w.compileLookups)}; workers ${w.workers} (${w.idle} idle), shared channels ${w.channels}\n`);
+		}
 	}
+	wasiServer?.close();
 	process.stderr.write(`[host] kernel exited: ${res.reason} (code ${res.code})\n`);
 	process.exit(res.code);
 }
