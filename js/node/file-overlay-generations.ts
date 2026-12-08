@@ -7,12 +7,13 @@
 // writes are single-writer per root directory.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend } from "./chunk-store-file.ts";
 import { FileOverlayStore } from "./file-overlay-store.ts";
+import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 export interface FileOverlayGenerationMeta {
 	schemaVersion: typeof OVERLAY_GENERATION_SCHEMA_VERSION;
@@ -49,7 +50,7 @@ function generationDir(rootDir: string, id: string): string {
 // Generation ids cannot start with a dot, so .chunks is reserved for the
 // chain-wide content-addressed store without colliding with a generation.
 function catalogChunks(rootDir: string): ChunkStore {
-	return new ChunkStore(new FileChunkStoreBackend(join(rootDir, ".chunks")));
+	return new ChunkStore(new FileChunkStoreBackend(join(rootDir, ".chunks"), "file-overlay-generation-chunks", { sync: true }));
 }
 
 function catalogStore(rootDir: string, id: string, chunks: ChunkStore): FileOverlayStore {
@@ -63,8 +64,9 @@ function generationMetaPath(rootDir: string, id: string): string {
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
 	const tmp = join(dirname(path), `.${randomUUID()}.tmp`);
 	try {
-		await writeFile(tmp, `${JSON.stringify(value)}\n`);
+		await writeFileSyncing(tmp, `${JSON.stringify(value)}\n`, true);
 		await rename(tmp, path);
+		await syncDirectory(dirname(path));
 	} finally {
 		await rm(tmp, { force: true });
 	}
