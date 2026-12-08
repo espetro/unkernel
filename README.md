@@ -160,8 +160,41 @@ The page takes a few URL parameters:
 | `?jit=0` | Interpreter only |
 | `?data=0` | No persistent disk, a fresh system every time |
 | `?worker=0` | Run the kernel on the page's thread (default: in a Web Worker where the page is cross-origin isolated) |
+| `?try=gh:owner/repo` | Confirm and run a project's external `unkernel.json` try spec |
 | `?cpus=2` | Boot on that many CPUs, each in a Web Worker (default: half the device's threads, up to 4 on desktops and 2 in Firefox and on phones, where the page has the SMP kernel and is cross-origin isolated; `?cpus=1`: one CPU) |
 | `?gl=0` | No guest GL (on by default on Debian: the guest's Mesa renders through your browser's WebGL2, see below) |
+
+A CLI project can link visitors straight into a shell with `?try=`:
+
+```text
+https://unkernel.dev/?try=gh:owner/repo          # default branch
+https://unkernel.dev/?try=gh:owner/repo@v1.2.0   # tag or branch
+```
+
+The page reads `unkernel.json` from the repository (or a plain https URL),
+shows every package, pinned download and command, and runs nothing until the
+visitor confirms. A spec looks like:
+
+```json
+{
+  "unkernel": 1,
+  "name": "jq",
+  "description": "Command-line JSON processor",
+  "install": {
+    "aarch64": {
+      "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-arm64",
+      "sha256": "8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309"
+    }
+  },
+  "try": ["jq --version", "echo '{\"n\":[1,2,3]}' | jq '.n | add'"]
+}
+```
+
+`install` prefers `aarch64` and falls back to `x86_64` or `riscv64` through
+the guest's qemu-user integration; `bin` names a binary inside a `.tar.gz`,
+`.tgz` or `.zip`. `packages` names Alpine packages, `setup` runs shell
+commands first, and `try` runs examples before the shell stays open. GitHub's
+raw URLs allow the browser fetch; a plain https spec URL needs CORS headers.
 
 On Debian the guest gets a GPU (`/dev/dri`, Settings, Guest GL): Mesa's
 virgl driver draws through your browser's WebGL2. The renderer behind it
