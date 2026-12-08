@@ -14,8 +14,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { openHttpDiskBase } from "../js/core/devices.ts";
+import { DistroDisk } from "../js/core/distro.ts";
 import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
@@ -1058,6 +1059,26 @@ test("HttpPartsBase background warming waits for a read, then continues across p
 		assert.equal(base.stats.lazyRequests, lazy, "background bytes are already cached across the part boundary");
 		assert.equal(base.stats.background, background);
 		assert.ok(base.stats.backgroundBytes > 0);
+	} finally {
+		await s.close();
+	}
+});
+
+
+test("an http parts spec opens as one distro disk", async () => {
+	const partSize = 384 * KiB;
+	const s = await partsServer(partSize, 3, 100 * KiB);
+	try {
+		const dv = new DataView(s.img.buffer);
+		dv.setUint32(1024, 0xe0f5e1e2, true);
+		s.img.fill(0, 1024 + 64, 1024 + 80);
+		s.img.set(Array.from("kwroot", (c) => c.charCodeAt(0)), 1024 + 64);
+		const base = await openHttpDiskBase({ kind: "http", parts: s.urls, partSize, readOnly: true }, { prefetch: false, readAhead: false });
+		const disk = await DistroDisk.open(new BaseDisk(base), { log: () => {} });
+		assert.equal(disk.info.fs, "erofs");
+		assert.equal(disk.info.label, "kwroot");
+		assert.equal(disk.size, s.img.length);
+		assert.match(disk.snapshotState().stamp ?? "", /^base multipart 3 /);
 	} finally {
 		await s.close();
 	}
