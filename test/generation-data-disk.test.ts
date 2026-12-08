@@ -64,6 +64,7 @@ test("a generation data disk seeds the template once and reads it back", async (
 		assert.deepEqual(await readBlock(opened.disk, 2), fill(2));
 		assert.equal(opened.disk.persistent, true);
 		assert.match(opened.disk.snapshotState().identity, /^store file-overlay-generation:main kwdata-v1 size=32768 bs=4096 /);
+		await opened.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -80,11 +81,13 @@ test("writes flush into the active generation and survive reopening the same cat
 		assert.equal(first.disk.gen, 1);
 		assert.equal(first.disk.storedGen, 1);
 
+		await first.close();
 		const second = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
 		assert.equal(second.created, false);
 		assert.deepEqual(await readBlock(second.disk, 3), changed);
 		assert.deepEqual(await readBlock(second.disk, 0), fill(1), "the seeded template still reads back");
 		assert.equal(second.disk.gen, 1, "the stored write generation is restored");
+		await second.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -99,14 +102,17 @@ test("an existing catalog is self-contained, while a different disk size is refu
 
 		// A newer kernel may carry a different template: an already seeded
 		// catalog keeps its own initial image, as the browser data disk does.
+		await first.close();
 		const updated = await openFileGenerationDataDisk({ dir, template: templateBytes({ first: 9 }), log: () => {} });
 		assert.equal(updated.seeded, false);
 		assert.deepEqual(await readBlock(updated.disk, 0), fill(1));
 		assert.deepEqual(await readBlock(updated.disk, 3), fill(7));
+		await updated.close();
 
 		await assert.rejects(openFileGenerationDataDisk({ dir, template: templateBytes({ size: 12 * BLOCK }), log: () => {} }), /saved data belongs to/);
 		const again = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
 		assert.deepEqual(await readBlock(again.disk, 3), fill(7), "the refused catalog was left intact");
+		await again.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -118,20 +124,24 @@ test("a forked generation opens through the same data-disk path without changing
 		const main = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
 		await writeBlock(main.disk, 3, fill(7));
 		await main.disk.flush();
-		await forkFileOverlayGeneration(dir, main.chain, "child");
+		await forkFileOverlayGeneration(dir, main.chain, "child", { lock: main.lock });
+		await main.close();
 
 		const child = await openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "child", log: () => {} });
 		assert.deepEqual(await readBlock(child.disk, 3), fill(7));
 		await writeBlock(child.disk, 3, fill(8));
 		await writeBlock(child.disk, 4, fill(9));
 		await child.disk.flush();
+		await child.close();
 
 		const parentAgain = await openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "main", log: () => {} });
 		assert.deepEqual(await readBlock(parentAgain.disk, 3), fill(7));
 		assert.deepEqual(await readBlock(parentAgain.disk, 4), new Uint8Array(BLOCK));
+		await parentAgain.close();
 		const childAgain = await openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "child", log: () => {} });
 		assert.deepEqual(await readBlock(childAgain.disk, 3), fill(8));
 		assert.deepEqual(await readBlock(childAgain.disk, 4), fill(9));
+		await childAgain.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -144,6 +154,7 @@ test("snapshot mode keeps a run's writes in memory without changing the catalog 
 		await writeBlock(first.disk, 3, fill(7));
 		await first.disk.flush();
 		const chunksBefore = await chunkCount(dir);
+		await first.close();
 
 		const snapshot = await openFileGenerationDataDisk({ dir, template: templateBytes(), snapshot: true, log: () => {} });
 		assert.equal(snapshot.chain.head.id, "snapshot");
@@ -155,12 +166,14 @@ test("snapshot mode keeps a run's writes in memory without changing the catalog 
 		assert.equal(await chunkCount(dir), chunksBefore, "snapshot writes create no catalog chunks");
 		assert.equal(snapshot.disk.persistent, false, "process-local writes must not satisfy a machine snapshot");
 		assert.throws(() => snapshot.disk.snapshotState(), /memory only/);
+		await snapshot.close();
 
 		const persistent = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
 		assert.equal(persistent.chain.head.id, "main");
 		assert.equal(persistent.chain.sealed, false, "the persistent head was only sealed in the snapshot run's memory");
 		assert.deepEqual(await readBlock(persistent.disk, 3), fill(7));
 		assert.deepEqual(await readBlock(persistent.disk, 4), new Uint8Array(BLOCK));
+		await persistent.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -169,7 +182,8 @@ test("snapshot mode keeps a run's writes in memory without changing the catalog 
 test("a missing generation in a nonempty catalog is refused explicitly", async () => {
 	const dir = await tempdir();
 	try {
-		await openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "main", log: () => {} });
+		const opened = await openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "main", log: () => {} });
+		await opened.close();
 		await assert.rejects(openFileGenerationDataDisk({ dir, template: templateBytes(), generation: "other", log: () => {} }), /choose an existing generation or fork one explicitly/);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
@@ -183,8 +197,10 @@ test("a blank template seeds as an explicit zero marker without changing the dis
 		const opened = await openFileGenerationDataDisk({ dir, template: blank, log: () => {} });
 		assert.equal(opened.seeded, true);
 		assert.deepEqual(await readBlock(opened.disk, 0), new Uint8Array(BLOCK));
+		await opened.close();
 		const again = await openFileGenerationDataDisk({ dir, template: blank, log: () => {} });
 		assert.equal(again.seeded, false, "the zero marker is enough to avoid reseeding");
+		await again.close();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -208,6 +224,9 @@ test("the worker-crossing file-generations spec builds the same disk shape", asy
 		await disk.flush();
 		assert.deepEqual(errors, []);
 		assert.deepEqual(await readBlock(disk, 4), fill(8));
+		const close = (disk as CowDisk & { close?: () => Promise<void> }).close;
+		assert.equal(typeof close, "function", "a spec-built disk releases its catalog lock with the kernel's owned disks");
+		await close!();
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

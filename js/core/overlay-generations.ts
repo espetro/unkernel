@@ -57,6 +57,9 @@ export interface OverlayGenerationUsage {
 	layers: Array<{ id: string; chunks: number; bytes: number; measured: boolean }>;
 }
 
+/** Serialize or authorize one generation write; the write is the callback's whole body. */
+export type OverlayGenerationWriteSerializer = <T>(write: () => Promise<T>) => Promise<T>;
+
 export function validGenerationId(id: string): boolean {
 	return GENERATION_ID_RE.test(id);
 }
@@ -81,8 +84,9 @@ export class LayeredOverlayStore implements OverlayStore {
 	readonly name?: string;
 	readonly layers: OverlayGenerationLayer[];
 	#index: StoreIndex | undefined;
+	#withWrite?: OverlayGenerationWriteSerializer;
 
-	constructor(layers: readonly OverlayGenerationLayer[], opts: { name?: string } = {}) {
+	constructor(layers: readonly OverlayGenerationLayer[], opts: { name?: string; withWrite?: OverlayGenerationWriteSerializer } = {}) {
 		if (!layers.length) throw new OverlayGenerationError("an overlay generation needs at least one layer");
 		const ids = new Set<string>();
 		for (let i = 0; i < layers.length; i++) {
@@ -96,6 +100,7 @@ export class LayeredOverlayStore implements OverlayStore {
 		}
 		this.layers = layers.map((layer) => ({ ...layer, keys: layer.keys ? new Set(layer.keys) : undefined }));
 		this.name = opts.name ?? `overlay-generation:${this.head.id}`;
+		this.#withWrite = opts.withWrite;
 	}
 
 	get head(): OverlayGenerationLayer {
@@ -155,21 +160,24 @@ export class LayeredOverlayStore implements OverlayStore {
 	}
 
 	async save(puts: Array<[number, Uint8Array]>, dels: number[], meta?: { gen: number }): Promise<void> {
-		const head = this.head;
-		if (head.sealed) throw new OverlayGenerationSealedError(head.id);
-		// On a zero base CowDisk deletes zeroed blocks. In a generation chain
-		// deletion must shadow a positive parent record, so persist it as the
-		// empty record CowDisk already uses for a zero block.
-		const shadows: Array<[number, Uint8Array]> = dels.map((block) => [block, new Uint8Array(0)]);
-		await head.store.save([...puts, ...shadows], [], meta);
-		if (!head.keys) head.keys = new Set();
-		for (const [block] of puts) head.keys.add(block);
-		for (const block of dels) head.keys.add(block);
-		if (this.#index) {
-			for (const [block] of puts) this.#index.keys.add(block);
-			for (const block of dels) this.#index.keys.add(block);
-			if (meta) this.#index.gen = meta.gen;
-		}
+		const write = async () => {
+			const head = this.head;
+			if (head.sealed) throw new OverlayGenerationSealedError(head.id);
+			// On a zero base CowDisk deletes zeroed blocks. In a generation chain
+			// deletion must shadow a positive parent record, so persist it as the
+			// empty record CowDisk already uses for a zero block.
+			const shadows: Array<[number, Uint8Array]> = dels.map((block) => [block, new Uint8Array(0)]);
+			await head.store.save([...puts, ...shadows], [], meta);
+			if (!head.keys) head.keys = new Set();
+			for (const [block] of puts) head.keys.add(block);
+			for (const block of dels) head.keys.add(block);
+			if (this.#index) {
+				for (const [block] of puts) this.#index.keys.add(block);
+				for (const block of dels) this.#index.keys.add(block);
+				if (meta) this.#index.gen = meta.gen;
+			}
+		};
+		return this.#withWrite ? this.#withWrite(write) : write();
 	}
 
 	/** Seal the head. It remains readable and can be forked, but never written again. */
@@ -187,7 +195,7 @@ export class LayeredOverlayStore implements OverlayStore {
 		if (this.layers.some((layer) => layer.id === id)) throw new OverlayGenerationError(`duplicate overlay generation id ${id}`);
 		this.seal();
 		const store = await createLayer(id, this.head.id);
-		return new LayeredOverlayStore([...this.layers, { id, parent: this.head.id, store, sealed: false }], { name: this.name });
+		return new LayeredOverlayStore([...this.layers, { id, parent: this.head.id, store, sealed: false }], { name: this.name, ...(this.#withWrite ? { withWrite: this.#withWrite } : {}) });
 	}
 
 	generation(): OverlayGenerationInfo {

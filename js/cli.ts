@@ -131,8 +131,9 @@ one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.g
 file-backed copy-on-write generation catalog instead of a plain image: the
 template is seeded into the catalog once, guest writes become records in
 --data-generation ID (default "main"), and a format mismatch is refused
-rather than clearing history. The catalog is created on first use; fork,
-rewind, flatten and collect generations with the SDK's file-overlay functions.
+rather than clearing history. The catalog is created on first use and one
+writer holds its advisory lock until close/exit; fork, rewind, flatten and
+collect generations with the SDK's file-overlay functions.
 --snapshot keeps this boot's writes in memory without writing a generation.
 It cannot be combined with --data.
 
@@ -559,7 +560,16 @@ if (dataGenerationsDir) {
 	if (worker) {
 		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot") });
 	} else {
-		const opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`) });
+		let opened;
+		try {
+			opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`) });
+		} catch (e) {
+			if (typeof e === "object" && e !== null && "code" in e && e.code === "ELOCKED") {
+				process.stderr.write(`[host] data disk: ${(e as unknown as Error).message}\n`);
+				process.exit(1);
+			}
+			throw e;
+		}
 		disks.push(opened.disk);
 		if (opened.created) process.stderr.write(`[host] data disk: created generation catalog ${dataGenerationsDir} with generation ${dataGeneration}\n`);
 	}
