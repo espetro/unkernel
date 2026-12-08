@@ -237,7 +237,8 @@ export function parseByteSize(text: string): number {
 export async function createImageFromKwsparse(path: string, bytes: Uint8Array | ArrayBuffer, opts: { size?: number } = {}): Promise<{ size: number; blocks: number }> {
 	const img = await readKwsparse(bytes);
 	const size = opts.size ?? img.size;
-	if (!Number.isSafeInteger(size) || size < img.size) throw new Error(`disk image size ${size} is smaller than the template's ${img.size}`);
+	if (!Number.isSafeInteger(size) || size <= 0) throw new Error(`invalid disk image size ${size}`);
+	if (size < img.size) throw new Error(`disk image size ${size} is smaller than the template's ${img.size}`);
 	if (size % 512) throw new Error(`disk image size ${size} is not a multiple of 512 bytes`);
 	const tmp = `${path}.tmp-${process.pid}`;
 	const fd = fs.openSync(tmp, "wx");
