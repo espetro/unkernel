@@ -54,7 +54,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
-       [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
+       [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N] [--smp-bringup MODE]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE]
 
@@ -178,6 +178,10 @@ JIT counters per CPU. A UP kernel runs on one CPU (a log line says so). An SMP k
 (their host side and their I/O stay with CPU 0) and snapshots. More CPUs than
 the host has threads (os.availableParallelism()) boot with a warning: the CPUs
 take turns, and waits for another CPU (IPIs, TLB shootdowns) get slow.
+--smp-bringup chooses when CPUs 1..N come up: deferred (the kernel default;
+after init, when CPU 0 first idles long enough), boot (kw.smp=boot; before
+init, so a host-started first program does not wait for deferred bring-up),
+or first-idle (kw.smp=0; at CPU 0's first idle after init).
 
 --display gives the guest a display: /dev/fb0 (kwfb, 32 bpp XRGB8888), whose
 memory exists while a program has it open; 640x480, or --display=WxH (the
@@ -369,6 +373,11 @@ if (profile && (!profileFile || profileFile.startsWith("--") || !(profile.hz! >=
 const smpCpus = Number(opt("cpus", String(restore?.cpus ?? 1)));
 if (!Number.isInteger(smpCpus) || smpCpus < 1 || smpCpus > 32) {
 	process.stderr.write("[host] --cpus N: 1 to 32 CPUs\n");
+	process.exit(1);
+}
+const smpBringupArg = opt("smp-bringup", "deferred");
+if (smpBringupArg !== "deferred" && smpBringupArg !== "boot" && smpBringupArg !== "first-idle") {
+	process.stderr.write("[host] --smp-bringup deferred|boot|first-idle\n");
 	process.exit(1);
 }
 // More CPUs than host threads (--cpus, or a snapshot's count) still boots, but
@@ -700,7 +709,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, smpBringup: smpBringupArg as "deferred" | "boot" | "first-idle", onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),

@@ -56,6 +56,8 @@ export interface WorkerBootSpec {
 	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
+	/** CreateKernelOptions.smpBringup: secondary-CPU bring-up timing. */
+	smpBringup?: "deferred" | "boot" | "first-idle";
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
 	disks?: DiskSpec[];
