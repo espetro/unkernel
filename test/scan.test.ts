@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Fixture tests for the static migration scanner. The scanner must report
+// evidence and uncertainty, never claim runtime compatibility it has not
+// measured.
+//
+//   node --test test/scan.test.ts
+
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { scanReportMarkdown, scanWorkload, type ScanReport, type ScanRoute } from "../js/node/scan.ts";
+
+function tempdir(): string {
+	return mkdtempSync(path.join(tmpdir(), "unkernel-scan-"));
+}
+
+function elf(machine: number, dynamic = false): Buffer {
+	const b = Buffer.alloc(120);
+	b.writeUInt32BE(0x7f454c46, 0);
+	b[4] = 2; // 64-bit
+	b[5] = 1; // little-endian
+	b[6] = 1;
+	b.writeUInt16LE(2, 16);
+	b.writeUInt16LE(machine, 18);
+	b.writeUInt32LE(1, 20);
+	b.writeBigUInt64LE(64n, 32);
+	b.writeUInt16LE(64, 52);
+	b.writeUInt16LE(56, 54);
+	b.writeUInt16LE(1, 56);
+	b.writeUInt32LE(dynamic ? 3 : 1, 64);
+	return b;
+}
+
+function route(report: ScanReport, name: ScanRoute) {
+	const r = report.routes.find((x) => x.route === name);
+	assert.ok(r, `missing ${name} route`);
+	return r;
+}
+
+function codes(report: ScanReport): string[] {
+	return report.diagnostics.map((d) => d.code);
+}
+
+test("an aarch64 Linux ELF routes to unkernel", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "tool");
+		writeFileSync(file, elf(183));
+		const report = await scanWorkload(file);
+		assert.equal(report.target.architecture, "aarch64");
+		assert.equal(route(report, "unkernel").fit, "recommended");
+		assert.ok(codes(report).includes("UKSCAN002"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an x86-64 Linux ELF routes remote-native first and keeps unkernel a fallback", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "tool");
+		writeFileSync(file, elf(62, true));
+		const report = await scanWorkload(file);
+		assert.equal(report.target.architecture, "x86_64");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+		assert.equal(route(report, "unkernel").fit, "fallback");
+		assert.ok(codes(report).includes("UKSCAN001"));
+		assert.ok(codes(report).includes("UKSCAN003"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a WASI module routes to host-side WASI acceleration", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "tool.wasm");
+		writeFileSync(file, Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), Buffer.from("wasi_snapshot_preview1")]));
+		const report = await scanWorkload(file);
+		assert.equal(report.target.format, "wasm");
+		assert.equal(report.target.runtime, "wasi-preview1");
+		assert.equal(route(report, "host-wasi").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a pure TypeScript Node package routes to Bolo and evaluates scriptc", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", type: "module", scripts: { start: "node dist/index.js" }, dependencies: {} }));
+		writeFileSync(path.join(dir, "tsconfig.json"), "{}");
+		writeFileSync(path.join(dir, "index.ts"), "export function add(a: number, b: number): number { return a + b; }\n");
+		const report = await scanWorkload(dir);
+		assert.ok(report.input.forms.includes("node-package"));
+		assert.equal(route(report, "bolo").fit, "feasible");
+		assert.equal(route(report, "scriptc").fit, "feasible");
+		assert.ok(codes(report).includes("UKSCAN104"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("native dependencies and install scripts demote Bolo and explain the risk", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({
+			name: "native-app",
+			scripts: { postinstall: "node-gyp rebuild" },
+			dependencies: { sharp: "latest" },
+		}));
+		mkdirSync(path.join(dir, "src"));
+		writeFileSync(path.join(dir, "src", "server.ts"), "import { createServer } from 'node:http';\nconsole.log(createServer);\n");
+		const report = await scanWorkload(dir);
+		assert.equal(route(report, "bolo").fit, "fallback");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+		for (const code of ["UKSCAN102", "UKSCAN103", "UKSCAN105"]) assert.ok(codes(report).includes(code), code);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\npydantic\nuvicorn\n");
+		writeFileSync(path.join(dir, "main.py"), "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\nclass Item(BaseModel):\n    name: str\n\ndef read_root() -> dict[str, str]:\n    return {'ok': 'yes'}\n");
+		const report = await scanWorkload(dir);
+		assert.ok(report.input.forms.includes("python-project"));
+		assert.equal(route(report, "pyscriptc").fit, "fallback");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+		assert.equal(route(report, "unkernel").fit, "feasible");
+		assert.ok(codes(report).includes("UKSCAN202"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an explicit linux/arm64 Dockerfile routes toward unkernel with architecture evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "Dockerfile"), "FROM --platform=linux/arm64 alpine:3.21\nRUN echo ok\n");
+		const report = await scanWorkload(dir);
+		assert.equal(report.target.architecture, "aarch64");
+		assert.equal(route(report, "unkernel").fit, "recommended");
+		assert.ok(codes(report).includes("UKSCAN301"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function tarEntry(name: string, data: Buffer): Buffer {
+	const header = Buffer.alloc(512);
+	header.write(name, 0, "utf8");
+	header.write(data.byteLength.toString(8).padStart(11, "0"), 124, "ascii");
+	header[156] = 48;
+	header.write("ustar", 257, "ascii");
+	const pad = Buffer.alloc((512 - data.byteLength % 512) % 512);
+	return Buffer.concat([header, data, pad]);
+}
+
+test("a docker image archive exposes config architecture", async () => {
+	const dir = tempdir();
+	try {
+		const config = Buffer.from(JSON.stringify({ architecture: "amd64", os: "linux" }));
+		const manifest = Buffer.from(JSON.stringify([{ Config: "config.json", RepoTags: ["x:latest"], Layers: [] }]));
+		const tar = Buffer.concat([
+			tarEntry("manifest.json", manifest),
+			tarEntry("config.json", config),
+			Buffer.alloc(1024),
+		]);
+		const file = path.join(dir, "image.tar");
+		writeFileSync(file, tar);
+		const report = await scanWorkload(file);
+		assert.equal(report.target.format, "container-archive");
+		assert.equal(report.target.architecture, "x86_64");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+
+test("a gzipped OCI image archive follows index, manifest and config digests", async () => {
+	const dir = tempdir();
+	try {
+		const config = Buffer.from(JSON.stringify({ architecture: "arm64", os: "linux" }));
+		const manifest = Buffer.from(JSON.stringify({ config: { digest: "sha256:cccc" } }));
+		const index = Buffer.from(JSON.stringify({ manifests: [{ digest: "sha256:mmmm" }] }));
+		const tar = Buffer.concat([
+			tarEntry("oci-layout", Buffer.from(JSON.stringify({ imageLayoutVersion: "1.0.0" }))),
+			tarEntry("index.json", index),
+			tarEntry("blobs/sha256/mmmm", manifest),
+			tarEntry("blobs/sha256/cccc", config),
+			Buffer.alloc(1024),
+		]);
+		const file = path.join(dir, "image.tar.gz");
+		writeFileSync(file, gzipSync(tar));
+		const report = await scanWorkload(file);
+		assert.equal(report.target.format, "container-archive");
+		assert.equal(report.target.architecture, "aarch64");
+		assert.equal(route(report, "unkernel").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+test("an ordinary tar archive is not misclassified as a container image", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "files.tar");
+		writeFileSync(file, Buffer.concat([tarEntry("hello.txt", Buffer.from("hello\n")), Buffer.alloc(1024)]));
+		const report = await scanWorkload(file);
+		assert.ok(!report.input.forms.includes("container-archive"));
+		assert.ok(report.input.forms.includes("unknown"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("pyproject dependency arrays and existing scriptc evidence are recognized", async () => {
+	const nodeDir = path.join(tempdir(), "node");
+	const pyDir = path.join(tempdir(), "py");
+	try {
+		mkdirSync(nodeDir, { recursive: true });
+		writeFileSync(path.join(nodeDir, "package.json"), JSON.stringify({ name: "compiled", devDependencies: { scriptc: "latest" }, scripts: { check: "scriptc coverage" } }));
+		writeFileSync(path.join(nodeDir, "index.ts"), "export const answer: number = 42;\n");
+		const nodeReport = await scanWorkload(nodeDir);
+		assert.equal(route(nodeReport, "scriptc").fit, "recommended");
+
+		mkdirSync(pyDir, { recursive: true });
+		writeFileSync(path.join(pyDir, "pyproject.toml"), `[project]\nname = "api"\nversion = "0.1.0"\ndependencies = [\n  "fastapi>=0.100",\n  "pydantic>=2",\n]\n`);
+		writeFileSync(path.join(pyDir, "app.py"), "from fastapi import FastAPI\n");
+		const pyReport = await scanWorkload(pyDir);
+		assert.ok(codes(pyReport).includes("UKSCAN202"), JSON.stringify(pyReport.diagnostics));
+		assert.equal(route(pyReport, "pyscriptc").fit, "fallback");
+	} finally {
+		rmSync(path.dirname(nodeDir), { recursive: true, force: true });
+		rmSync(path.dirname(pyDir), { recursive: true, force: true });
+	}
+});
+
+test("unrecognized input is honest rather than routed as compatible", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "README"), "plain text\n");
+		const report = await scanWorkload(dir);
+		assert.ok(report.input.forms.includes("unknown"));
+		assert.equal(route(report, "unkernel").fit, "fallback");
+		assert.ok(codes(report).includes("UKSCAN401"));
+		assert.match(scanReportMarkdown(report), /## Routes/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the CLI emits schema-versioned JSON, markdown and strict failures", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), "{");
+		const json = spawnSync(process.execPath, ["js/cli.ts", "scan", dir], { encoding: "utf8" });
+		assert.equal(json.status, 0, json.stderr);
+		const parsed = JSON.parse(json.stdout) as ScanReport;
+		assert.equal(parsed.schemaVersion, 1);
+		assert.equal(parsed.diagnostics[0]?.severity, "blocker");
+		const strict = spawnSync(process.execPath, ["js/cli.ts", "scan", "--strict", dir], { encoding: "utf8" });
+		assert.equal(strict.status, 1);
+		const markdown = spawnSync(process.execPath, ["js/cli.ts", "scan", "--markdown", dir], { encoding: "utf8" });
+		assert.equal(markdown.status, 0);
+		assert.match(markdown.stdout, /unkernel migration scan/);
+		const missing = spawnSync(process.execPath, ["js/cli.ts", "scan", path.join(dir, "missing")], { encoding: "utf8" });
+		assert.equal(missing.status, 2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
