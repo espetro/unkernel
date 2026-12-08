@@ -14,7 +14,7 @@ import test from "node:test";
 import { ZeroBase, CowDisk } from "../js/core/block.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "../js/node/chunk-store-file.ts";
 import { FileOverlayStore } from "../js/node/file-overlay-store.ts";
-import { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, deleteFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
+import { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, deleteFileOverlayGeneration, flattenFileOverlayGenerationChain, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
 
 const B = 4096;
 const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
@@ -174,6 +174,78 @@ test("file-backed generation chains persist fork layering and deletion shadows",
 		const usage = await reopenedChild.usage();
 		assert.equal(usage.measured, true);
 		assert.ok(usage.bytes >= B);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("flattening materializes a chain as a fresh root while sharing chunks and preserving logical state", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(8)], [2, fill(7)]], [], { gen: 1 });
+		await root.save([[3, fill(6)]], [], { gen: 1 });
+		const child = await forkFileOverlayGeneration(dir, root, "gen-b");
+		await child.open("base");
+		await child.save([[2, fill(9)], [4, fill(5)]], [1], { gen: 2 });
+
+		const before = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+		assert.equal(before.entries.length, 3, "separate saves produce distinct packed chunks");
+		const flattened = await flattenFileOverlayGenerationChain(dir, child, "flat");
+		assert.equal(flattened.depthBefore, 2);
+		assert.equal(flattened.records, 4);
+		assert.equal(flattened.zeroRecords, 1);
+		assert.equal(flattened.chunkReferences, 2);
+		assert.equal(flattened.logicalBytes, 3 * B, "zero deletion shadows carry no chunk bytes");
+		assert.ok(flattened.checkpointBytes > 0);
+		const afterFlatten = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+		assert.deepEqual(afterFlatten.entries.map((entry) => [entry.key, entry.bytes]), before.entries.map((entry) => [entry.key, entry.bytes]), "flattening copies manifest references, not chunk bytes");
+
+		const flat = flattened.chain;
+		assert.equal(flat.layers.length, 1);
+		const meta = await readFileOverlayGeneration(dir, "flat");
+		assert.equal(meta.parent, undefined);
+		assert.equal(meta.sealed, false);
+		const index = await flat.open("base");
+		assert.deepEqual([...index.keys].sort((a, b) => a - b), [1, 2, 3, 4]);
+		assert.equal(index.gen, 2);
+		const got = await flat.getBlocks([1, 2, 3, 4]);
+		assert.equal(got.get(1)?.byteLength, 0, "the deletion shadow is part of the materialized key set");
+		assert.deepEqual(got.get(2), fill(9));
+		assert.deepEqual(got.get(3), fill(6));
+		assert.deepEqual(got.get(4), fill(5));
+
+		await flat.save([[3, fill(1)]], [], { gen: 3 });
+		assert.deepEqual((await child.getBlocks([3])).get(3), fill(6), "flattening does not rewrite or seal the source chain");
+		await assert.rejects(flattenFileOverlayGenerationChain(dir, child, "flat"), /already exists/);
+
+		await deleteFileOverlayGeneration(dir, "gen-b");
+		await deleteFileOverlayGeneration(dir, "gen-a");
+		const gc = await collectFileOverlayGenerationGarbage(dir);
+		assert.equal(gc.deletedChunks, 2, "the deleted source-only chunk and the flattened block overwritten after materialization are reclaimed");
+		const reread = await openFileOverlayGenerationChain(dir, "flat");
+		await reread.open("base");
+		assert.deepEqual((await reread.getBlocks([2, 3])).get(2), fill(9));
+		assert.deepEqual((await reread.getBlocks([2, 3])).get(3), fill(1));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("flattening refuses missing chunk bytes before publishing a truncated generation", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(8)]], []);
+		const key = (await scanFileChunkStoreEntries(join(dir, ".chunks"))).entries[0]!.key;
+		const hex = key.slice("sha256:".length);
+		await rm(join(dir, ".chunks", hex.slice(0, 2), hex.slice(2)));
+		await assert.rejects(flattenFileOverlayGenerationChain(dir, root, "flat"), /missing chunk/);
+		await assert.rejects(readFileOverlayGeneration(dir, "flat"), /missing/);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
