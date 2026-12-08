@@ -26,7 +26,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Fixes a pre-existing Node 26 race reproduced on unmodified `main`; full block suite 36/36 locally |
 | [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 3.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
-| [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 16/16 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown migration evidence included |
+| [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 18/18 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown evidence and exact-token Node/Python lockfile transitive native dependency evidence included |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
 | [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 13/13 memory/file conformance tests; write/read/dedup and fsync-mode measurements in PR |
 | [PR #19 — disk: add copy-on-write overlay generation chains](https://github.com/espetro/unkernel/pull/19) | New disk-generations issue (draft 4.3) | Universal immutable-chain semantics. 11/11 focused tests; root/web typechecks and packaging-validated build pass |
@@ -330,7 +330,7 @@ Static scan of package/binary/container inputs producing architecture/syscall/ne
 - machine-readable schema version.
 ```
 
-Status: alpha implemented in fork PR #16. Remaining work: broader lockfile/package-manager/transitive dependency evidence, workload corpora precision measurements, and optional import into the remote-fallback SPI.
+Status: alpha implemented in fork PR #16, including conservative exact-token lockfile evidence for transitive native Node/Python dependencies. Remaining work: full package-manager reachability semantics, workload corpora precision measurements, and optional import into the remote-fallback SPI.
 
 ### 4.12 Remote-execution fallback SPI
 
