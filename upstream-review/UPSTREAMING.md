@@ -37,6 +37,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #24 — cli: size newly created data disks](https://github.com/espetro/unkernel/pull/24) | [#119](https://github.com/pithings/unkernel/issues/119), `--disk-size` for new data images | Implementation-ready. 53/53 block tests; sparse-file and existing-file warning smoke measurements in PR; stacked on PR #13 |
 | [PR #25 — ws: add a browser-shaped guest client facade](https://github.com/espetro/unkernel/pull/25) | [#169](https://github.com/pithings/unkernel/issues/169), browser-compatible guest WebSocket client | Implementation-ready. 19/19 WebSocket tests; root/web typechecks and packaging-validated build pass; loopback facade-overhead measurement in PR |
 | [PR #26 — snapshot: add CLI provenance trust policy](https://github.com/espetro/unkernel/pull/26) | New snapshot-provenance issue (draft 4.6) | CLI trust-policy slice stacked on PR #21. 11/11 snapshot tests; wrong digests fail before kernel loading; digest/verification overhead measurements in PR |
+| [PR #27 — wasi: measure module cache reuse](https://github.com/espetro/unkernel/pull/27) | New WASI-productization issue (draft 4.7) | Observability slice. 3/3 focused cache tests; direct-compile versus cache-hit measurements in PR; no behavior/cache-policy change |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
