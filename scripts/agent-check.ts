@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Machine-readable check router for agent-driven changes. It maps changed
+// files to the smallest useful host-side checks and separates checks that
+// need the kernel/toolchain/browser matrix instead of pretending they ran.
+
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+export interface AgentCheckRule {
+	id: string;
+	patterns: RegExp[];
+	command?: string;
+	manual?: string;
+	reason: string;
+}
+
+export interface AgentCheckPlanItem {
+	id: string;
+	reason: string;
+	files: string[];
+	command?: string;
+	manual?: string;
+}
+
+export interface AgentCheckPlan {
+	schema: 1;
+	files: string[];
+	checks: AgentCheckPlanItem[];
+	manual: AgentCheckPlanItem[];
+	unrouted: string[];
+}
+
+const tsLike = (file: string): boolean => /\.(?:[cm]?[tj]s|tsx?|mtsx?|cts?|mjs|cjs)$/.test(file);
+const norm = (file: string): string => file.replace(/\\/g, "/").replace(/^\.\//, "");
+
+const RULES: AgentCheckRule[] = [
+	{ id: "ci", patterns: [/^\.github\/workflows\//], manual: "inspect the workflow diff and let this PR run it; no local kernel/toolchain validation is assumed", reason: "CI workflow change" },
+	{ id: "agent-check", patterns: [/^scripts\/agent-check\.ts$/, /^test\/agent-check\.test\.ts$/], command: "pnpm test:agent-check", reason: "check-router change" },
+	{ id: "kernel", patterns: [/^kernel\//, /^guest\//, /^include\//, /^src\//, /^build\.zig$/], manual: "kernel/emulator areas need the toolchain matrix (.agents/testing.md); no kernel bundle is assumed here", reason: "kernel, guest image, emulator or ABI input" },
+	{ id: "web", patterns: [/^web\//], command: "pnpm typecheck:web", manual: "browser/page tests are manual unless explicitly requested", reason: "browser page change" },
+	{ id: "net", patterns: [/^js\/core\/net/, /^test\/net/, /^js\/node\/net\.ts$/], command: "pnpm test:net", reason: "network stack or backend change" },
+	{ id: "block", patterns: [/^js\/core\/(?:block|kwsparse|opfs-disk)\.ts$/, /^test\/(?:block|opfs-disk)\.test\.ts$/], command: "pnpm test:block", reason: "block or disk format change" },
+	{ id: "tty", patterns: [/^js\/core\/tty\.ts$/, /^test\/tty\.test\.ts$/], command: "pnpm test:tty", reason: "terminal or guest exec protocol change" },
+	{ id: "http", patterns: [/^js\/core\/http\.ts$/, /^test\/http\.test\.ts$/], command: "pnpm test:http", reason: "inbound HTTP/connect change" },
+	{ id: "ws", patterns: [/^js\/core\/ws\.ts$/, /^test\/ws\.test\.ts$/], command: "pnpm test:ws", reason: "WebSocket bridge change" },
+	{ id: "fs", patterns: [/^js\/core\/(?:9p|fs|memfs|mounts)\.ts$/, /^js\/node\/nodefs\.ts$/, /^test\/9p\.test\.ts$/], command: "pnpm test:9p", reason: "host filesystem or 9p change" },
+	{ id: "distro-fetch", patterns: [/^js\/node\/distro-fetch\.ts$/, /^guest\/tools\/distros-json\.mjs$/, /^test\/distro-fetch\.test\.ts$/], command: "pnpm test:distro-fetch", reason: "distro downloader or index change" },
+	{ id: "simd", patterns: [/^js\/core\/simd\.(?:ts|zig)$/, /^test\/simd\.test\.ts$/], command: "pnpm test:simd", reason: "embedded SIMD helper change" },
+	{ id: "gl", patterns: [/^js\/core\/gl/, /^test\/gl-gpu\.test\.ts$/, /^gl\//], command: "pnpm test:gl-gpu", reason: "guest GL host path change" },
+	{ id: "vk", patterns: [/^js\/core\/vk/, /^test\/vk\.test\.ts$/, /^vk\//], command: "pnpm test:vk", reason: "guest Vulkan host path change" },
+	{ id: "va", patterns: [/^js\/core\/va/, /^test\/va/, /^va\//], command: "pnpm test:va", reason: "guest video acceleration host path change" },
+	{ id: "audio", patterns: [/^js\/core\/sound/, /^js\/web\/audio/, /^test\/audio/], command: "pnpm test:audio", reason: "audio host path change" },
+	{ id: "display", patterns: [/^js\/core\/display\.ts$/, /^test\/display\.test\.ts$/], command: "pnpm test:display", reason: "display/frame conversion change" },
+	{ id: "camera", patterns: [/^js\/core\/camera/, /^js\/web\/camera/, /^test\/camera/], command: "pnpm test:camera", reason: "camera host path change" },
+	{ id: "serial", patterns: [/^js\/core\/serial/, /^js\/web\/serial/, /^js\/node\/serial/, /^test\/serial/], command: "pnpm test:serial-host", reason: "serial host path change" },
+	{ id: "bluetooth", patterns: [/^js\/core\/bluetooth/, /^js\/web\/bluetooth/, /^test\/bluetooth/], command: "pnpm test:bluetooth-host", reason: "Bluetooth host path change" },
+	{ id: "usb", patterns: [/^js\/core\/usb/, /^js\/web\/usb/, /^test\/usb/], command: "pnpm test:usb-host", reason: "USB host path change" },
+	{ id: "sdk", patterns: [/^js\//, /^test\//, /^scripts\//, /^package\.json$/, /^tsconfig\.json$/, /^build\.config\.ts$/], command: "pnpm typecheck", manual: "run pnpm test:api on a kernel-enabled checkout for API/kernel-integration changes", reason: "TypeScript SDK input" },
+];
+
+const docLike = (file: string): boolean => /(^|\/)(README|AGENTS|CONTRIBUTING|LICENSE|THIRD-PARTY)(\.[^/]+)?$/i.test(file) || file.startsWith(".agents/") || file.endsWith(".md");
+
+function matchRule(rule: AgentCheckRule, file: string): boolean {
+	return rule.patterns.some((p) => p.test(file));
+}
+
+/** Map changed files to executable host checks and explicit manual validation gaps. */
+export function planAgentChecks(inputFiles: readonly string[]): AgentCheckPlan {
+	const files = [...new Set(inputFiles.map(norm).filter(Boolean))].sort();
+	const byId = new Map<string, AgentCheckPlanItem & { sort: number }>();
+	const unrouted: string[] = [];
+	for (const file of files) {
+		let matched = false;
+		for (const [sort, rule] of RULES.entries()) {
+			if (!matchRule(rule, file)) continue;
+			matched = true;
+			let item = byId.get(rule.id);
+			if (!item) {
+				item = { id: rule.id, reason: rule.reason, files: [], ...(rule.command ? { command: rule.command } : {}), ...(rule.manual ? { manual: rule.manual } : {}), sort };
+				byId.set(rule.id, item);
+			}
+			item.files.push(file);
+		}
+		if (!matched && !docLike(file) && tsLike(file)) {
+			let item = byId.get("sdk");
+			if (!item) {
+				const rule = RULES.find((r) => r.id === "sdk")!;
+				item = { id: rule.id, reason: rule.reason, files: [], command: rule.command, ...(rule.manual ? { manual: rule.manual } : {}), sort: RULES.indexOf(rule) };
+				byId.set("sdk", item);
+			}
+			item.files.push(file);
+		} else if (!matched && !docLike(file)) unrouted.push(file);
+	}
+	const ordered = [...byId.values()].sort((a, b) => a.sort - b.sort).map(({ sort: _sort, ...item }) => item);
+	return {
+		schema: 1,
+		files,
+		checks: ordered.filter((x) => x.command !== undefined),
+		manual: ordered.filter((x) => x.manual !== undefined),
+		unrouted,
+	};
+}
+
+interface RunResult extends AgentCheckPlan {
+	results: { id: string; command: string; ok: boolean; exitCode: number | null; durationMs: number; outputTail: string }[];
+	ok: boolean;
+	durationMs: number;
+}
+
+function runGit(args: string[]): string[] {
+	const r = spawnSync("git", args, { encoding: "utf8" });
+	if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${(r.stderr || r.stdout).trim()}`);
+	return r.stdout.split("\n").map((x) => x.trim()).filter(Boolean);
+}
+
+function changedFiles(base: string): string[] {
+	return [...new Set([
+		...runGit(["diff", "--name-only", `${base}...HEAD`]),
+		...runGit(["diff", "--name-only"]),
+		...runGit(["diff", "--cached", "--name-only"]),
+		...runGit(["ls-files", "--others", "--exclude-standard"]),
+	])].sort();
+}
+
+function usage(): never {
+	throw new Error("usage: node scripts/agent-check.ts [--git [BASE] | files...] [--json] [--run]");
+}
+
+function parse(argv: string[]): { files: string[]; json: boolean; run: boolean } {
+	let files: string[] = [];
+	let json = false;
+	let run = false;
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i]!;
+		if (a === "--json") json = true;
+		else if (a === "--run") run = true;
+		else if (a === "--git") {
+			const base = argv[i + 1] && !argv[i + 1]!.startsWith("--") ? argv[++i]! : "origin/main";
+			files = [...files, ...changedFiles(base)];
+		} else if (a.startsWith("--git=")) files = [...files, ...changedFiles(a.slice(6))];
+		else if (a.startsWith("--")) usage();
+		else files.push(a);
+	}
+	return { files: [...new Set(files)].sort(), json, run };
+}
+
+function runnableCommand(command: string): string {
+	if (!command.startsWith("pnpm ")) return command;
+	const probe = spawnSync("pnpm", ["--version"], { stdio: "ignore" });
+	if (!probe.error) return command;
+	const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { packageManager?: string };
+	const spec = pkg.packageManager?.startsWith("pnpm@") ? pkg.packageManager : "pnpm";
+	return `npx --yes ${spec} ${command.slice(5)}`;
+}
+
+function execute(plan: AgentCheckPlan): RunResult {
+	const started = performance.now();
+	const results: RunResult["results"] = [];
+	for (const check of plan.checks) {
+		const command = runnableCommand(check.command!);
+		process.stderr.write(`[agent-check] ${command}\n`);
+		const one = performance.now();
+		const r = spawnSync(command, { shell: true, encoding: "utf8", env: { ...process.env, CI: process.env.CI ?? "1" } });
+		const output = `${r.stdout ?? ""}\n${r.stderr ?? ""}`.trim();
+		const outputTail = output.split("\n").slice(-24).join("\n");
+		const ok = r.status === 0;
+		if (!ok) process.stderr.write(`${outputTail}\n`);
+		results.push({ id: check.id, command, ok, exitCode: r.status, durationMs: Math.round(performance.now() - one), outputTail });
+		if (!ok) break;
+	}
+	return { ...plan, results, ok: results.every((r) => r.ok), durationMs: Math.round(performance.now() - started) };
+}
+
+const main = pathToFileURL(resolve(process.argv[1] ?? "")).href === import.meta.url;
+if (main) {
+	try {
+		const opts = parse(process.argv.slice(2));
+		if (!opts.files.length) usage();
+		const plan = planAgentChecks(opts.files);
+		if (opts.run) {
+			const result = execute(plan);
+			process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+			process.exitCode = result.ok ? 0 : 1;
+		} else if (opts.json) {
+			process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+		} else {
+			for (const check of plan.checks) process.stdout.write(`${check.command}\t${check.id}: ${check.reason}\n`);
+			for (const manual of plan.manual) process.stdout.write(`manual\t${manual.id}: ${manual.manual}\n`);
+			for (const unrouted of plan.unrouted) process.stdout.write(`unrouted\t${unrouted}\n`);
+		}
+	} catch (e) {
+		process.stderr.write(`agent-check: ${(e as Error).message}\n`);
+		process.exitCode = 2;
+	}
+}
