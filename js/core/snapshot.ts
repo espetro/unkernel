@@ -459,63 +459,305 @@ export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedE
 }
 
 /**
- * Encode a snapshot: MAGIC, a u32 header length, the JSON header (everything
- * but the memory and the input), the input, then each non-zero 64 KiB chunk
- * of the memory as a u32 chunk index and its bytes. Little-endian. A header
- * without `cpus` (files from before SMP snapshots) decodes as one CPU.
+ * The memory chunks a snapshot encoding stores: the non-zero 64 KiB chunks,
+ * using the snapshot's used-chunk map when copySnapshotMemory() made one.
  */
-export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
-	const mem = s.memory;
+function snapshotMemoryChunks(mem: Uint8Array): number[] {
 	if (mem.byteLength % CHUNK || mem.byteOffset % 4) throw new Error("snapshot memory must be whole 64 KiB pages");
 	const chunks: number[] = [];
 	const known = usedOf(mem);
 	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	for (let off = 0, c = 0; off < mem.byteLength; off += CHUNK, c++) if ((!known || known[c]) && !isZero(mem, off)) chunks.push(c);
+	return chunks;
+}
+
+function snapshotEncoding(s: KernelSnapshot): { header: Uint8Array; chunks: number[] } {
+	const chunks = snapshotMemoryChunks(s.memory);
 	const header = encoder.encode(JSON.stringify({
-		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,
+		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: s.memory.byteLength,
 		freeBytes: s.freeBytes ?? 0, monotonicMs: s.monotonicMs, consoleSize: s.consoleSize, inputBytes: s.input.length, chunks: chunks.length,
 		disks: s.disks, devices: s.devices, ...(s.ttys?.length ? { ttys: s.ttys } : {}),
 	}));
-	const out = new Uint8Array(MAGIC.length + 4 + header.length + s.input.length + chunks.length * (4 + CHUNK));
-	const dv = new DataView(out.buffer);
-	let p = 0;
-	out.set(encoder.encode(MAGIC), p);
-	p += MAGIC.length;
-	dv.setUint32(p, header.length, true);
-	p += 4;
-	out.set(header, p);
-	p += header.length;
-	out.set(s.input, p);
-	p += s.input.length;
+	return { header, chunks };
+}
+
+/**
+ * Encode a snapshot as ordered byte parts: MAGIC, a u32 header length, the
+ * JSON header (everything but the memory and the input), the input, then
+ * each non-zero 64 KiB chunk of the memory as a u32 chunk index and its
+ * bytes. Little-endian. Concatenating the parts is exactly encodeSnapshot()'s
+ * bytes, but nothing larger than a small header or one memory chunk view is
+ * made here. Memory parts are zero-copy subarrays of the snapshot; snapshot
+ * memories are not written after they are made.
+ */
+export function* encodeSnapshotParts(s: KernelSnapshot): Generator<Uint8Array, void, undefined> {
+	const mem = s.memory;
+	const { header, chunks } = snapshotEncoding(s);
+	const head = new Uint8Array(MAGIC.length + 4 + header.length);
+	const dv = new DataView(head.buffer);
+	head.set(encoder.encode(MAGIC), 0);
+	dv.setUint32(MAGIC.length, header.length, true);
+	head.set(header, MAGIC.length + 4);
+	yield head;
+	if (s.input.length) yield s.input.slice();
 	for (const c of chunks) {
-		dv.setUint32(p, c, true);
-		out.set(mem.subarray(c * CHUNK, (c + 1) * CHUNK), p + 4);
-		p += 4 + CHUNK;
+		const index = new Uint8Array(4);
+		new DataView(index.buffer).setUint32(0, c, true);
+		yield index;
+		yield mem.subarray(c * CHUNK, (c + 1) * CHUNK);
+	}
+}
+
+/**
+ * Encode a snapshot into one contiguous array (encodeSnapshotParts()
+ * concatenated). Prefer encodeSnapshotParts() when writing to a file, OPFS,
+ * IndexedDB or a socket: the contiguous form needs a second output allocation
+ * as large as the encoded snapshot.
+ */
+export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
+	const parts = [...encodeSnapshotParts(s)];
+	let bytes = 0;
+	for (const part of parts) bytes += part.length;
+	const out = new Uint8Array(bytes);
+	let p = 0;
+	for (const part of parts) {
+		out.set(part, p);
+		p += part.length;
 	}
 	return out;
 }
 
+const SNAPSHOT_HEADER_MAX = 4 * 1024 * 1024;
+
+interface SnapshotHeader {
+	fingerprint: string;
+	cpus: number;
+	memory64: boolean;
+	memoryBytes: number;
+	freeBytes: number;
+	monotonicMs: number;
+	consoleSize: number;
+	inputBytes: number;
+	chunks: number;
+	disks: DiskSnapshotState[];
+	devices: DeviceSnapshots;
+	ttys?: TtySessionSnapshot[];
+}
+
+function badSnapshot(msg: string): Error {
+	return new Error(`invalid unkernel snapshot: ${msg}`);
+}
+
+function safeInt(v: unknown): v is number {
+	return typeof v === "number" && Number.isSafeInteger(v);
+}
+
+function parseSnapshotHeader(bytes: Uint8Array): SnapshotHeader {
+	let h: unknown;
+	try {
+		h = JSON.parse(decoder.decode(bytes));
+	} catch {
+		throw badSnapshot("the header is not valid JSON");
+	}
+	if (!h || typeof h !== "object" || Array.isArray(h)) throw badSnapshot("the header is not an object");
+	const o = h as Record<string, unknown>;
+	if (o.version !== 1) throw new Error(`unsupported snapshot version ${typeof o.version === "number" ? o.version : "unknown"}`);
+	if (typeof o.fingerprint !== "string") throw badSnapshot("fingerprint is not a string");
+	if (typeof o.memory64 !== "boolean") throw badSnapshot("memory64 is not a boolean");
+	if (!safeInt(o.memoryBytes) || o.memoryBytes <= 0 || o.memoryBytes % CHUNK) throw badSnapshot("memoryBytes is not a positive whole number of 64 KiB chunks");
+	if (!safeInt(o.inputBytes) || o.inputBytes < 0) throw badSnapshot("inputBytes is not a non-negative integer");
+	const memoryChunks = o.memoryBytes / CHUNK;
+	if (!safeInt(o.chunks) || o.chunks < 0 || o.chunks > memoryChunks) throw badSnapshot("chunks is not a valid memory chunk count");
+	if (o.cpus !== undefined && (!safeInt(o.cpus) || o.cpus < 1)) throw badSnapshot("cpus is not a positive integer");
+	if (o.freeBytes !== undefined && (!safeInt(o.freeBytes) || o.freeBytes < 0 || o.freeBytes > o.memoryBytes)) throw badSnapshot("freeBytes is not valid");
+	if (typeof o.monotonicMs !== "number" || !Number.isFinite(o.monotonicMs) || o.monotonicMs < 0) throw badSnapshot("monotonicMs is not valid");
+	if (!safeInt(o.consoleSize) || o.consoleSize < 0) throw badSnapshot("consoleSize is not valid");
+	if (o.disks !== undefined && !Array.isArray(o.disks)) throw badSnapshot("disks is not an array");
+	if (o.devices !== undefined && (!o.devices || typeof o.devices !== "object" || Array.isArray(o.devices))) throw badSnapshot("devices is not an object");
+	if (o.ttys !== undefined && !Array.isArray(o.ttys)) throw badSnapshot("ttys is not an array");
+	const ttys = Array.isArray(o.ttys) ? (o.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
+	return {
+		fingerprint: o.fingerprint,
+		cpus: safeInt(o.cpus) && o.cpus > 1 ? o.cpus : 1,
+		memory64: o.memory64,
+		memoryBytes: o.memoryBytes,
+		freeBytes: safeInt(o.freeBytes) ? o.freeBytes : 0,
+		monotonicMs: o.monotonicMs,
+		consoleSize: o.consoleSize,
+		inputBytes: o.inputBytes,
+		chunks: o.chunks,
+		disks: (o.disks ?? []) as DiskSnapshotState[],
+		devices: (o.devices ?? {}) as DeviceSnapshots,
+		...(ttys.length ? { ttys } : {}),
+	};
+}
+
+function snapshotFromParts(h: SnapshotHeader, memory: Uint8Array, used: Uint8Array, input: Uint8Array): KernelSnapshot {
+	usedChunks.set(memory, used);
+	return { version: 1, fingerprint: h.fingerprint, cpus: h.cpus, memory64: h.memory64, memory, freeBytes: h.freeBytes, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
+		disks: h.disks, devices: h.devices, ...(h.ttys?.length ? { ttys: h.ttys } : {}) };
+}
+
+function readChunkIndex(dv: DataView, bytes: Uint8Array, p: number, totalChunks: number, previous: number): number {
+	const c = dv.getUint32(p, true);
+	if (c >= totalChunks) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
+	if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
+	if (p + 4 + CHUNK > bytes.byteLength) throw badSnapshot("truncated memory chunk");
+	return c;
+}
+
+/**
+ * Decode a contiguous snapshot encoding, strictly rejecting malformed,
+ * truncated or trailing bytes. A header without `cpus` (files from before
+ * SMP snapshots) decodes as one CPU; without `devices`, as no devices.
+ */
 export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
-	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (bytes.byteLength < MAGIC.length + 4) throw badSnapshot("truncated header");
 	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	let p = MAGIC.length;
 	const hlen = dv.getUint32(p, true);
 	p += 4;
-	const h = JSON.parse(decoder.decode(bytes.subarray(p, p + hlen)));
+	if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
+	if (p + hlen > bytes.byteLength) throw badSnapshot("truncated JSON header");
+	const h = parseSnapshotHeader(bytes.subarray(p, p + hlen));
 	p += hlen;
-	if (h.version !== 1) throw new Error(`unsupported snapshot version ${h.version}`);
+	if (p + h.inputBytes > bytes.byteLength) throw badSnapshot("truncated console input");
 	const input = bytes.slice(p, p + h.inputBytes);
 	p += h.inputBytes;
+	const need = h.chunks * (4 + CHUNK);
+	if (bytes.byteLength - p < need) throw badSnapshot("truncated memory chunks");
+	if (bytes.byteLength - p > need) throw badSnapshot("trailing bytes");
 	const memory = newSnapshotMemory(h.memoryBytes);
 	const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
+	let previous = -1;
 	for (let i = 0; i < h.chunks; i++) {
-		const c = dv.getUint32(p, true);
+		const c = readChunkIndex(dv, bytes, p, h.memoryBytes / CHUNK, previous);
 		memory.set(bytes.subarray(p + 4, p + 4 + CHUNK), c * CHUNK);
 		used[c] = 1;
+		previous = c;
 		p += 4 + CHUNK;
 	}
-	usedChunks.set(memory, used);
-	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
-	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
-		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+	return snapshotFromParts(h, memory, used, input);
+}
+
+/** A byte part source for decodeSnapshotParts(): sync or async iteration, with arbitrary part boundaries. */
+export type SnapshotPartSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+
+class PartQueue {
+	parts: Uint8Array[] = [];
+	head = 0;
+	offset = 0;
+	bytes = 0;
+
+	push(part: Uint8Array): void {
+		if (!part.length) return;
+		this.parts.push(part);
+		this.bytes += part.length;
+	}
+
+	#first(): Uint8Array {
+		return this.parts[this.head]!;
+	}
+
+	#consume(n: number): void {
+		this.bytes -= n;
+		while (n) {
+			const first = this.#first();
+			const use = Math.min(n, first.length - this.offset);
+			this.offset += use;
+			n -= use;
+			if (this.offset === first.length) {
+				this.head++;
+				this.offset = 0;
+			}
+		}
+		if (this.head === this.parts.length) {
+			this.parts = [];
+			this.head = 0;
+		} else if (this.head >= 64) {
+			this.parts = this.parts.slice(this.head);
+			this.head = 0;
+		}
+	}
+
+	take(n: number): Uint8Array {
+		if (!n) return new Uint8Array(0);
+		const first = this.#first();
+		if (first.length - this.offset >= n) {
+			const out = first.subarray(this.offset, this.offset + n);
+			this.#consume(n);
+			return out;
+		}
+		const out = new Uint8Array(n);
+		let at = 0;
+		while (at < n) {
+			const part = this.#first();
+			const use = Math.min(n - at, part.length - this.offset);
+			out.set(part.subarray(this.offset, this.offset + use), at);
+			at += use;
+			this.#consume(use);
+		}
+		return out;
+	}
+}
+
+function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
+	const asyncIterable = parts as AsyncIterable<Uint8Array>;
+	if (typeof asyncIterable[Symbol.asyncIterator] === "function") return asyncIterable[Symbol.asyncIterator]();
+	const sync = (parts as Iterable<Uint8Array>)[Symbol.iterator]();
+	return {
+		next: async () => sync.next(),
+	};
+}
+
+/**
+ * Decode a snapshot from ordered byte parts without first concatenating them.
+ * Part boundaries are arbitrary (one-byte parts included); malformed,
+ * truncated, out-of-order, duplicate or trailing input is rejected strictly.
+ */
+export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<KernelSnapshot> {
+	const it = partIterator(parts);
+	const queue = new PartQueue();
+	const fill = async (n: number, what: string): Promise<void> => {
+		while (queue.bytes < n) {
+			const next = await it.next();
+			if (next.done) throw badSnapshot(`truncated ${what}`);
+			if (!(next.value instanceof Uint8Array)) throw badSnapshot("a byte part is not a Uint8Array");
+			queue.push(next.value);
+		}
+	};
+	const take = async (n: number, what: string): Promise<Uint8Array> => {
+		await fill(n, what);
+		return queue.take(n);
+	};
+	const magic = await take(MAGIC.length, "header");
+	if (decoder.decode(magic) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const hlenBytes = await take(4, "header length");
+	const hlen = new DataView(hlenBytes.buffer, hlenBytes.byteOffset, hlenBytes.byteLength).getUint32(0, true);
+	if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
+	const h = parseSnapshotHeader(await take(hlen, "JSON header"));
+	const inputPart = await take(h.inputBytes, "console input");
+	const input = new Uint8Array(inputPart.byteLength);
+	input.set(inputPart);
+	const memory = newSnapshotMemory(h.memoryBytes);
+	const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
+	let previous = -1;
+	for (let i = 0; i < h.chunks; i++) {
+		const raw = await take(4 + CHUNK, "memory chunks");
+		const c = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
+		if (c >= h.memoryBytes / CHUNK) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
+		if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
+		memory.set(raw.subarray(4), c * CHUNK);
+		used[c] = 1;
+		previous = c;
+	}
+	if (queue.bytes) throw badSnapshot("trailing bytes");
+	for (;;) {
+		const end = await it.next();
+		if (end.done) break;
+		if (end.value instanceof Uint8Array && !end.value.length) continue;
+		throw badSnapshot("trailing byte parts");
+	}
+	return snapshotFromParts(h, memory, used, input);
 }

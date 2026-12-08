@@ -27,7 +27,7 @@
 // page suspends a hidden tab instead (autosuspend.ts). A snapshot taken
 // without stopping would not help: the guest keeps writing /data, which
 // makes it unrestorable within seconds.
-import { decodeSnapshot, encodeSnapshot, type DiskSnapshotState, type KernelSnapshot } from "./sdk.ts";
+import { decodeSnapshotParts, encodeSnapshotParts, type DiskSnapshotState, type KernelSnapshot } from "./sdk.ts";
 
 const DB_PREFIX = "kwsnap:session-v";
 const DB_VERSION = 2;
@@ -152,11 +152,20 @@ export async function sessionInfo(): Promise<SessionMeta | null> {
 	return m && typeof m === "object" && typeof (m as SessionMeta).saved === "number" ? m as SessionMeta : null;
 }
 
+async function* blobParts(blob: Blob): AsyncGenerator<Uint8Array> {
+	const reader = blob.stream().getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return;
+		if (value?.length) yield value;
+	}
+}
+
 /** The saved snapshot, decoded. */
 export async function loadSession(): Promise<KernelSnapshot> {
 	const b = await run("readonly", (s) => reqP(s.get("bytes")));
 	if (!(b instanceof Blob)) throw new Error("the suspended session has no snapshot data");
-	return decodeSnapshot(new Uint8Array(await b.arrayBuffer()));
+	return decodeSnapshotParts(blobParts(b));
 }
 
 /**
@@ -165,14 +174,15 @@ export async function loadSession(): Promise<KernelSnapshot> {
  * `signal` aborts it. Returns the encoded size.
  */
 export async function saveSession(snap: KernelSnapshot, meta: Omit<SessionMeta, "fingerprint" | "memoryMiB" | "cpus" | "disks" | "bytes">, signal?: AbortSignal): Promise<number> {
-	const bytes = encodeSnapshot(snap);
-	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>]);
-	const full: SessionMeta = { ...meta, fingerprint: snap.fingerprint, memoryMiB: snap.memory.byteLength / 1048576, cpus: snap.cpus ?? 1, disks: snap.disks, bytes: bytes.length };
+	const parts = [...encodeSnapshotParts(snap)];
+	const bytes = parts.reduce((n, part) => n + part.length, 0);
+	const blob = new Blob(parts as BlobPart[]);
+	const full: SessionMeta = { ...meta, fingerprint: snap.fingerprint, memoryMiB: snap.memory.byteLength / 1048576, cpus: snap.cpus ?? 1, disks: snap.disks, bytes };
 	await run("readwrite", (s) => {
 		s.put(blob, "bytes");
 		s.put(full, "meta");
 	}, signal);
-	return bytes.length;
+	return bytes;
 }
 
 /** Forget the saved session; with `saved`, only if it is still the one saved then (SessionMeta.saved). */

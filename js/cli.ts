@@ -5,8 +5,8 @@
 // Usage below (`unkernel --help`); exit codes: 0 power off, 1 halt (or boot
 // failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal.
 
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { chmodSync, createReadStream, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { availableParallelism } from "node:os";
@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
+	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -332,7 +332,7 @@ const restorePath = opt("restore");
 let restore: KernelSnapshot | undefined;
 if (restorePath) {
 	try {
-		restore = decodeSnapshot(new Uint8Array(readFileSync(restorePath)));
+		restore = await decodeSnapshotParts(createReadStream(restorePath, { highWaterMark: 4 * 1024 * 1024 }));
 	} catch (e) {
 		process.stderr.write(`[host] cannot load the snapshot ${path.relative(process.cwd(), restorePath) || restorePath}: ${(e as Error).message}\n`);
 		process.exit(1);
@@ -768,10 +768,10 @@ if (interactive) {
 }
 
 // {save=FILE}, {suspend=FILE}: snapshot the running machine into FILE
-// (encodeSnapshot), and with stop, stop it. The file is written next to FILE
-// and renamed over it once complete, so a failed write leaves FILE as it was.
-// {suspend} commits (snapshot({ commit })): the kernel stops only once the
-// file is in place, and runs on when it cannot be written. The exit waits
+// (encodeSnapshotParts), and with stop, stop it. The file is written next to
+// FILE and renamed over it once complete, so a failed write leaves FILE as it
+// was. {suspend} commits (snapshot({ commit })): the kernel stops only once
+// the file is in place, and runs on when it cannot be written. The exit waits
 // for the file.
 let snapshotWrite: Promise<void> | null = null;
 function saveSnapshot(file: string, stop: boolean): Promise<void> {
@@ -783,18 +783,38 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
 	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
-		const bytes = encodeSnapshot(snap);
+		const parts = encodeSnapshotParts(snap);
+		let next = parts.next(); // validation happens before the temporary file is truncated
+		if (next.done) throw new Error("snapshot encoding is empty");
 		const tmp = `${file}.${process.pid}.tmp`;
+		let bytes = 0;
+		let out: Awaited<ReturnType<typeof open>> | undefined;
 		try {
-			await writeFile(tmp, bytes, { flush: true, signal });
-			// Given up meanwhile (the commit timed out): the kernel runs on, so FILE must not change.
+			out = await open(tmp, "w");
+			do {
+				// Given up meanwhile (the commit timed out): the kernel runs on, so FILE must not change.
+				signal?.throwIfAborted();
+				const part = next.value;
+				let written = 0;
+				while (written < part.length) {
+					const { bytesWritten: n } = await out.write(part, written, part.length - written);
+					if (!n) throw new Error(`snapshot write made no progress at ${bytes + written}`);
+					written += n;
+				}
+				bytes += part.length;
+				next = parts.next();
+			} while (!next.done);
+			await out.sync();
+			await out.close();
+			out = undefined;
 			signal?.throwIfAborted();
 			renameSync(tmp, file);
 		} catch (e) {
+			if (out) await out.close().catch(() => {});
 			rmSync(tmp, { force: true });
 			throw e;
 		}
-		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
+		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
 	};
