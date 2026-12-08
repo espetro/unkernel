@@ -1159,6 +1159,12 @@ export interface HttpBaseOptions {
 	 */
 	readAhead?: number | false;
 	/**
+	 * Bytes of the opening Range request. Internal composite images use one
+	 * byte for shards after the first: their first chunk is fetched only if
+	 * the logical image reads there. Default `chunkSize`.
+	 */
+	probeBytes?: number;
+	/**
 	 * Every range must come from the image open() saw: the same total size
 	 * and, when open() got one, the same ETag (or Last-Modified). A range of
 	 * a changed image then fails (EIO in the guest) instead of mixing two
@@ -1251,10 +1257,11 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, log, probeBytes = chunkSize }: HttpBaseOptions = {}): Promise<HttpBase> {
+		if (!Number.isSafeInteger(probeBytes) || probeBytes <= 0 || probeBytes > chunkSize) throw new Error(`${url}: invalid probeBytes ${probeBytes}`);
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
-		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
+		const r = await fetch(url, { headers: { range: `bytes=0-${probeBytes - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
 		if (r.status !== 206) {
 			void r.body?.cancel().catch(() => {});
@@ -1638,7 +1645,12 @@ export class HttpPartsBase implements DiskBase {
 		// A part's own distro header cannot describe the composite image. Open
 		// without per-part automatic prefetch/background, then apply the
 		// composite prefetch sequentially across shard boundaries.
-		const parts = await Promise.all(urls.map((url) => HttpBase.open(url, { ...opts, prefetch: false, background: false })));
+		const parts = await Promise.all(urls.map((url, i) => HttpBase.open(url, {
+			...opts,
+			...(i > 0 ? { probeBytes: 1 } : {}),
+			prefetch: false,
+			background: false,
+		})));
 		for (let i = 0; i < parts.length - 1; i++) {
 			if (parts[i]!.size !== partSize) throw new Error(`multipart HTTP disk: part ${i} is ${parts[i]!.size} bytes, partSize is ${partSize}`);
 		}
