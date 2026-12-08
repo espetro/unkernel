@@ -11,7 +11,7 @@ import { ModuleCache, type WasiExecStats } from "../js/core/wasi-exec.ts";
 const EMPTY_WASM = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 
 function stats(): WasiExecStats {
-	return { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0 };
+	return { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0, busyMs: 0 };
 }
 
 test("compile() reuses identical module bytes and counts the hit", async () => {
