@@ -11,7 +11,7 @@
 
 import { randomUUID } from "node:crypto";
 import { link, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { OverlayStore, StoreIndex } from "../core/block.ts";
 import { ChunkStore, DEFAULT_CHUNK_SIZE, validChunkKey, type ChunkStoreBackend } from "../core/chunk-store.ts";
 import { FileChunkStoreBackend } from "./chunk-store-file.ts";
@@ -145,7 +145,10 @@ export class FileOverlayStore implements OverlayStore {
 		try {
 			await writeFileSyncing(tmp, `${JSON.stringify(meta)}\n`, this.sync);
 			await rename(tmp, this.#metaPath());
-			if (this.sync) await syncDirectory(this.dir);
+			if (this.sync) {
+				await syncDirectory(this.dir);
+				await syncDirectory(dirname(this.dir));
+			}
 		} finally {
 			await rm(tmp, { force: true });
 		}
