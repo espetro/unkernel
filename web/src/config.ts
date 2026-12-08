@@ -226,6 +226,9 @@
 //   ?showcase[=warm,<step>,...]        URL only: a fast scripted tour of the apps with captions;
 //                                      warm pre-installs them, step ids pick a subset
 //                                      (showcase.ts); read in launcher.ts
+//   ?try=gh:owner/repo[@ref] | URL    URL only: read an external unkernel.json, show every
+//                                      package, pinned download and command, and run it in the
+//                                      guest only once confirmed (try.ts, js/core/try-spec.ts)
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
 import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
