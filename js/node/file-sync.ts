@@ -9,8 +9,7 @@ import { open } from "node:fs/promises";
 export async function writeFileSyncing(path: string, data: Uint8Array | string, sync: boolean): Promise<void> {
 	const handle = await open(path, "w");
 	try {
-		if (typeof data === "string") await handle.write(data);
-		else await handle.write(data);
+		await handle.writeFile(data);
 		if (sync) await handle.sync();
 	} finally {
 		await handle.close();
