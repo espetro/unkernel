@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -50,6 +50,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
+       [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -125,6 +126,14 @@ created (sparse, 4 GiB) from the data disk template: --data-template, else the k
 one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.gz
 (kernel/build.sh datadisk). An existing FILE is used in place, like --disk
 (--snapshot applies too).
+
+--data-generations DIR attaches the same template-backed data disk through a
+file-backed copy-on-write generation catalog instead of a plain image: the
+template is seeded into the catalog once, guest writes become records in
+--data-generation ID (default "main"), and a format mismatch is refused
+rather than clearing history. The catalog is created on first use; fork,
+rewind, flatten and collect generations with the SDK's file-overlay functions.
+It cannot be combined with --data or --snapshot in this first slice.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -507,6 +516,20 @@ function downloadProgress(): (p: FetchDistroProgress) => void {
 }
 process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bundled" : initrdPath === "none" ? "none" : rel(initrdPath)}` +
 	`${distro ? `, distro ${/^https?:/.test(distro) ? distro : rel(distro)}` : ""}\n`);
+function resolveDataTemplate(what: string): { bytes: Uint8Array; from: string } {
+	const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
+	if (tplPath) {
+		if (!existsSync(tplPath)) {
+			process.stderr.write(`[host] ${what}: no template ${rel(tplPath)} (kernel/build.sh datadisk)\n`);
+			process.exit(1);
+		}
+		return { bytes: readFileSync(tplPath), from: rel(tplPath) };
+	}
+	if (bundled.datadisk) return { bytes: bundled.datadisk, from: "the bundled template" };
+	process.stderr.write(`[host] ${what}: no bundled template and no vendor/build/disk/kwdata.kwsparse.gz (kernel/build.sh datadisk)\n`);
+	process.exit(1);
+}
+
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
@@ -520,15 +543,36 @@ const addDisk = async (arg: string) => {
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
+const dataGenerationsDir = opt("data-generations");
+const dataGeneration = opt("data-generation", "main") ?? "main";
+if (dataPath && dataGenerationsDir) {
+	process.stderr.write("[host] --data and --data-generations are alternative data-disk formats; choose one\n");
+	process.exit(1);
+}
+if (!dataGenerationsDir && args.includes("--data-generation")) {
+	process.stderr.write("[host] --data-generation needs --data-generations DIR\n");
+	process.exit(1);
+}
+if (dataGenerationsDir && flag("snapshot")) {
+	process.stderr.write("[host] --snapshot is not implemented for --data-generations; fork a generation explicitly for a checkpoint\n");
+	process.exit(1);
+}
+if (dataGenerationsDir) {
+	const template = resolveDataTemplate("--data-generations").bytes;
+	if (worker) {
+		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template });
+	} else {
+		const opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, log: (m) => process.stderr.write(`${m}\n`) });
+		disks.push(opened.disk);
+		if (opened.created) process.stderr.write(`[host] data disk: created generation catalog ${dataGenerationsDir} with generation ${dataGeneration}\n`);
+	}
+	process.stderr.write(`[host] data disk: generation ${dataGeneration} in ${dataGenerationsDir} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
+}
 if (dataPath) {
 	if (!existsSync(dataPath)) {
-		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
-		if (tplPath && !existsSync(tplPath)) {
-			process.stderr.write(`[host] --data: no ${dataPath} and no template ${rel(tplPath)} (kernel/build.sh datadisk)\n`);
-			process.exit(1);
-		}
-		const r = await createImageFromKwsparse(dataPath, tplPath ? readFileSync(tplPath) : bundled.datadisk!);
-		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${tplPath ? rel(tplPath) : "the bundled template"}\n`);
+		const template = resolveDataTemplate("--data");
+		const r = await createImageFromKwsparse(dataPath, template.bytes);
+		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${template.from}\n`);
 	}
 	await addDisk(dataPath);
 	process.stderr.write(`[host] data disk: ${dataPath} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
