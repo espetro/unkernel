@@ -381,16 +381,19 @@ disk (labelled `kwdata`) is attached: then each distro keeps them in
 ### Add a network
 
 ```js
-import { createKernel, directBackend, wispBackend } from "unkernel";
+import { createKernel, directBackend, offlineBackend, wispBackend } from "unkernel";
 
 await createKernel({ net: directBackend() });                       // Node: host sockets
 await createKernel({ net: wispBackend("wss://wisp.example/") });    // anywhere: your Wisp proxy
+await createKernel({ net: offlineBackend() });                      // a network device that fails closed
 ```
 
 Networking is off unless you pass `net`. Any object with `connect` and
 `lookup` methods can carry the guest's TCP and DNS (and with a `udp`
 method its UDP), so you can write your own backend; `directBackend()` and
-`wispBackend()` carry UDP too (Wisp where the server does). Wisp carries no DNS and
+`wispBackend()` carry UDP too (Wisp where the server does).
+`offlineBackend()` keeps the device present but refuses TCP, UDP and DNS
+deterministically. Wisp carries no DNS and
 no half-close ([Known limits](#-known-limits)); `wispBackend(servers, {
 lookup })` takes a resolver of your own, such as DNS over HTTPS, for real
 addresses. With `hostLoopback` in the network spec, the guest reaches the
@@ -429,7 +432,7 @@ let state = load();                                     // the node's keys from 
 const vm = await createKernel({
   net: {
     kind: "net",
-    backend: { kind: "direct" },                        // or { kind: "wisp", servers: "wss://wisp.example/" }
+    backend: { kind: "direct" },                        // or { kind: "offline" }, or { kind: "wisp", servers: "wss://wisp.example/" }
     tailscale: { authKey: "tskey-auth-...", state, hostname: "box", exitNode: "my-server" },
   },
   onTailscale(e) {
@@ -941,8 +944,9 @@ const vm = await createKernel({
 The kernel runs in a worker thread or Web Worker, with the same API. Disks
 and the network are given as specs, which the worker builds: `{ kind:
 "file", path }` on Node, `{ kind: "http", url }` and `{ kind: "data",
-template: "bundled" }` in browsers. Input and frames go through shared
-memory when it is available (`vm.transport` says). This mode is
+template: "bundled" }` in browsers; network backends are `{ kind:
+"direct" }` on Node, `{ kind: "offline" }`, or `{ kind: "wisp", servers }`.
+Input and frames go through shared memory when it is available (`vm.transport` says). This mode is
 experimental. An inline kernel runs on your thread, so a busy guest and
 your code take turns; a kernel in a worker runs in parallel with them. On
 Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later

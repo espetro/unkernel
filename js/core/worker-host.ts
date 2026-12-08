@@ -51,7 +51,7 @@ import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, 
 /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
 const STOP_GRACE_MS = 12000;
 const SPEC_HINT = 'pass a spec instead: { kind: "file", path } on Node, { kind: "data", template: "bundled" } or { kind: "http", url } in browsers';
-const NET_HINT = 'pass a spec instead: { kind: "net", backend: { kind: "direct" } } on Node, or { kind: "net", backend: { kind: "wisp", servers } }';
+const NET_HINT = 'pass a spec instead: { kind: "net", backend: { kind: "direct" } } on Node, { kind: "net", backend: { kind: "offline" } }, or { kind: "net", backend: { kind: "wisp", servers } }';
 const STATS_INTERVAL_MS = 500;
 /** Packets for the guest whose connection a snapshot's commit can tell (more on the way than this fails it). */
 const VSOCK_SENT_RING = 8192;
