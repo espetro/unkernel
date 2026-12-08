@@ -29,6 +29,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 18/18 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown evidence and exact-token Node/Python lockfile transitive native dependency evidence included |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
 | [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 13/13 memory/file conformance tests; write/read/dedup and fsync-mode measurements in PR |
+| [PR #40 — storage: add an HTTP object chunk backend](https://github.com/espetro/unkernel/pull/40) | New chunk-store issue (draft 4.5) | Object-storage portability slice stacked on PR #18. 20/20 conformance tests against a real local HTTP object endpoint; redacted errors, object-key layout, missing-write refusal, custom headers/fetch coverage; loopback adapter measurements in PR (not cloud throughput) |
 | [PR #19 — disk: add copy-on-write overlay generation chains](https://github.com/espetro/unkernel/pull/19) | New disk-generations issue (draft 4.3) | Universal immutable-chain semantics. 11/11 focused tests; root/web typechecks and packaging-validated build pass |
 | [PR #20 — disk: add file-backed overlay generation catalogs](https://github.com/espetro/unkernel/pull/20) | New disk-generations issue (draft 4.3) | File-backed persistence/catalog implementation stacked on PR #19. 21/21 focused tests; synced/unsynced write, durable fork, read and dedup measurements in PR |
 | [PR #21 — snapshot: add verified restore provenance digests](https://github.com/espetro/unkernel/pull/21) | New snapshot-provenance issue (draft 4.6) | Foundation implementation stacked on PR #14. 14/14 snapshot tests; strict tamper rejection; digest and verification-overhead measurements in PR |
@@ -104,7 +105,7 @@ Fork synchronization note: fork `main` was fast-forwarded to upstream `e33fa0c` 
 | [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
 | [#231](https://github.com/pithings/unkernel/issues/231) whether current 3D frame rate is a ceiling | Open | Measurement/documentation question; needs browser/GPU profiling rather than speculative code |
 | [#232](https://github.com/pithings/unkernel/issues/232) control available storage per distro | Open | Useful persistence/product feature; web OPFS/IndexedDB design needed, browser validation required |
-| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
+| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic with strong reported kwnode/TabBench numbers, but the referenced upstream preview PRs were auto-closed under the repository's unattended-automation policy. Treat that branch as design evidence only; first useful owner-reviewed PR is a measurement harness/adapter contract, not transparent routing |
 | [#234](https://github.com/pithings/unkernel/issues/234) let JavaScript set kwnet MTU/netif capabilities | Open | Performance/correctness-relevant but crosses the kernel network interface; modified-kernel validation blocked here |
 | [#245](https://github.com/pithings/unkernel/issues/245) upstream KBuild changes | Open | Kernel-build upstreaming/maintenance topic, not near-term runtime ROI |
 | [#250](https://github.com/pithings/unkernel/issues/250) LayerFS integration | Open | Unclear integration/requirements; needs design evidence before code |
@@ -226,7 +227,7 @@ Define a minimal chunk-store interface plus conformance tests. Implement file/OP
 - storage bytes by generation/snapshot are observable.
 ```
 
-Status: foundation implemented in fork PR #18: the port contract, strict manifests, memory/file adapters, conformance tests and measurements. Remaining work: OPFS/object adapters, garbage collection/reference ownership, integration into streaming snapshots and disk generations.
+Status: foundation implemented in fork PR #18 and HTTP object portability in fork PR #40: the port contract, strict manifests, memory/file adapters, a real local HTTP object-endpoint adapter, conformance tests and measurements. Remaining work: OPFS adapters, catalog-owned external backend configuration, garbage collection/reference ownership for non-file stores, and integration into streaming snapshots and disk generations.
 
 ### 4.6 Snapshot integrity and provenance
 
@@ -411,7 +412,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30/#37 (#41), PR #36 (#43 host-side).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28, #29, #31, #32 and #34.
+4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18 and object-backend PR #40, then disk-generation PRs #19, #20, #28, #29, #31, #32 and #34.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
@@ -421,7 +422,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 
 ## 7. Explicitly blocked or pending rather than silently done
 
-- PR-specific real kernel boot/API validation: now possible for base-shell paths with the exact npm release bundle, but still has to be run and interpreted per PR; distro images are not yet available here.
+- PR-specific real kernel boot/API validation: now possible for base-shell paths with the exact npm release bundle, but still has to be run and interpreted per PR; the Alpine distro image is available here for distro-specific validation.
 - Modified-kernel validation: still blocked because this VM has the release binary but not the kernel/toolchain source build needed for changed kernels.
 - Browser validation: intentionally not run without being asked.
 - Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): missing modified-kernel toolchain/validation.
