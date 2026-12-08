@@ -159,6 +159,57 @@ test("FastAPI and Pydantic do not become a false pyscriptc native-compile promis
 	}
 });
 
+test("simple typed FastAPI routes and BaseModel-shaped models are migration-codegen evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\npydantic<2\n");
+		writeFileSync(path.join(dir, "main.py"), "from fastapi import FastAPI\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\nclass Item(BaseModel):\n    name: str\n    count: int\n\n@app.get('/items')\nasync def read_items() -> Item:\n    return Item(name='x', count=1)\n");
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN209"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN210"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN211"), JSON.stringify(report.diagnostics));
+		const migration = report.diagnostics.find((d) => d.code === "UKSCAN209");
+		assert.match(migration?.message ?? "", /typed route declarations/);
+		assert.match(migration?.message ?? "", /typed BaseModel-shaped models/);
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN202")?.hint ?? "", /even pydantic v1 remains dynamic Python/);
+		assert.doesNotMatch(report.diagnostics.find((d) => d.code === "UKSCAN202")?.hint ?? "", /pydantic v2 uses native pydantic-core/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("FastAPI runtime machinery and Pydantic dynamic validation stay explicit migration-review evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\npydantic>=2\n");
+		writeFileSync(path.join(dir, "main.py"), "from fastapi import Depends, FastAPI, WebSocket\nfrom pydantic import BaseModel, TypeAdapter, field_validator\n\napp = FastAPI()\n\ndef dep():\n    return 1\n\nclass Item(BaseModel):\n    name: str\n\n    @field_validator('name')\n    @classmethod\n    def check_name(cls, value):\n        return value\n\nadapter = TypeAdapter(Item)\n\n@app.websocket('/ws')\nasync def ws(socket: WebSocket, value=Depends(dep)):\n    pass\n");
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN210"), JSON.stringify(report.diagnostics));
+		assert.ok(codes(report).includes("UKSCAN211"), JSON.stringify(report.diagnostics));
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN210")?.message ?? "", /dependency injection/);
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN210")?.message ?? "", /websockets/);
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN211")?.message ?? "", /custom validators/);
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN211")?.message ?? "", /dynamic model construction/);
+		assert.match(route(report, "pyscriptc").reasons.join(" "), /migration-codegen evidence/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("framework-shaped names outside FastAPI/Pydantic imports do not become migration feature evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "uvicorn\n");
+		writeFileSync(path.join(dir, "events.py"), "class WebSocket:\n    pass\n\nclass TypeAdapter:\n    pass\n\nclass Middleware:\n    pass\n");
+		const report = await scanWorkload(dir);
+		assert.ok(!codes(report).includes("UKSCAN209"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN210"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN211"), JSON.stringify(report.diagnostics));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("Python lockfile pydantic-core evidence upgrades unknown Pydantic evidence conservatively", async () => {
 	const dir = tempdir();
 	try {
