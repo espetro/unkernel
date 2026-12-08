@@ -34,7 +34,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -56,6 +56,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE]
+       [--verify-net-audit FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -308,6 +309,27 @@ if (args.includes("--help") || args.includes("-h")) {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
 }
+const auditVerifyIndex = args.indexOf("--verify-net-audit");
+if (auditVerifyIndex >= 0) {
+	const file = args[auditVerifyIndex + 1];
+	if (!file || file.startsWith("--")) {
+		process.stderr.write("[host] --verify-net-audit FILE\n");
+		process.exit(1);
+	}
+	try {
+		const result = await verifyNetPolicyAuditExport(readFileSync(file, "utf8"));
+		if (!result.ok) {
+			for (const e of result.errors) process.stderr.write(`[host] audit verification failed at ${e.index}: ${e.reason}: ${e.message}\n`);
+			process.exit(1);
+		}
+		process.stdout.write(`audit chain ok: ${result.events} events, ${result.batches} batches, ${result.bytesOverhead} bytes of chain overhead\n`);
+		process.exit(0);
+	} catch (e) {
+		process.stderr.write(`[host] cannot verify the audit chain ${path.relative(process.cwd(), file) || file}: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
+
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
 	return i >= 0 ? args[i + 1] : def;
