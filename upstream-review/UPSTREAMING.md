@@ -41,6 +41,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #28 — disk: collect garbage from file overlay generations](https://github.com/espetro/unkernel/pull/28) | New disk-generations issue (draft 4.3) | Lifecycle/reclaim slice stacked on PR #20. 38/38 focused storage tests; strict corrupt-catalog refusal; scan/reclaim/delete measurements in PR |
 | [PR #29 — disk: compact file overlay batch checkpoints](https://github.com/espetro/unkernel/pull/29) | New disk-generations issue (draft 4.3) | Batch-checkpoint compaction slice stacked on PR #28. 41/41 focused storage tests; open median improved 3.66 ms to 0.12 ms in the PR benchmark; GC composition measured |
 | [PR #30 — sdk: add guest file transfer helpers](https://github.com/espetro/unkernel/pull/30) | [#41](https://github.com/pithings/unkernel/issues/41), upload/download files in the guest | Implementation-ready first slice. 7/7 focused tests; root/web typechecks and packaging-validated build pass; helper-layer overhead and memory-boundary measurements in PR |
+| [PR #31 — test: cover overlay generations with random differential IO](https://github.com/espetro/unkernel/pull/31) | New disk-generations issue (draft 4.3) | Validation hardening stacked on PR #29. 44/44 focused storage tests; 360 deterministic random saves, 27 forks, compaction/GC/reopen composition and validation-cost measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -138,7 +139,7 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 - storage bytes by generation are observable.
 ```
 
-Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, chain-depth flattening, OPFS/object adapters, random-I/O reference integration, wiring into the default data-disk/snapshot path, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28 and per-generation batch compaction in PR #29.
+Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, chain-depth flattening, OPFS/object adapters, wiring into the default data-disk/snapshot path, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, and random-I/O reference coverage in PR #31.
 
 ### 4.4 Streaming snapshot encode/decode
 
