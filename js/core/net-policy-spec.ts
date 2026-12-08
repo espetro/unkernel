@@ -111,6 +111,8 @@ export interface NetPolicyAuditEvent {
 	name?: string;
 	dnsName?: string;
 	protocol?: SniffProtocol;
+	/** The validated destination the backend connected to, when policy pinning changed it from `host`. */
+	targetHost?: string;
 	answers?: number;
 	filteredAnswers?: number;
 	error?: string;
