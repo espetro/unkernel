@@ -29,6 +29,8 @@ export { NET_POLICY_MAX_MATCHES, NET_POLICY_MAX_RULES, NET_POLICY_NAME_CACHE, NE
 export { declarativePolicyBackend, isDeclarativePolicyBackend } from "./net-policy-declarative.ts";
 export { credentialInjectBackend } from "./net-credentials.ts";
 export type { NetCredentialAuditEvent, NetCredentialBackendOptions, NetCredentialBinding, NetCredentialEndpointMatch, NetCredentialSecretSource } from "./net-credentials.ts";
+export { diffNetPolicySpecs, exportNetPolicySpec, riskCheckNetPolicySpec } from "./net-policy-diff.ts";
+export type { NetPolicyChange, NetPolicyDiffReport, NetPolicyExportFormat, NetPolicyExportResult, NetPolicyExportUnsupported, NetPolicyRisk, NetPolicyRiskSeverity } from "./net-policy-diff.ts";
 export { netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetPolicyAuditSink } from "./net-policy-ocsf.ts";
 export type { NetPolicyOcsfContext, NetPolicyOcsfEvent } from "./net-policy-ocsf.ts";
 export type { CompiledNetPolicyRule, CompiledNetPolicySpec, NetPolicyAuditEvent, NetPolicyAuditKind, NetPolicyAuditOutcome, NetPolicyAuditSink, NetPolicyCidr, NetPolicyConnectHandling, NetPolicyDecision, NetPolicyEnforcement, NetPolicyEvaluation, NetPolicyGuardDecision, NetPolicyRuleSpec, NetPolicySpec, NetPolicyTransport } from "./net-policy-spec.ts";
