@@ -4,6 +4,8 @@
 // networking over host sockets. Used by the Node platform on the caller's
 // thread and by the kernel worker (worker-entry.ts).
 
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { coreDevices, extendDevices, type DeviceContext, type DeviceRegistry, type FileDiskSpec, type FileGenerationChunkStoreSpec, type FileGenerationDiskSpec } from "../core/devices.ts";
 import { CowDisk } from "../core/block.ts";
 import { HttpChunkStoreBackend } from "../core/chunk-store-http.ts";
@@ -32,6 +34,47 @@ function headerRecord(input: Record<string, string> | undefined, what: string): 
 	return out;
 }
 
+function mergeHeaders(headers: Record<string, string>, additions: Record<string, string>): void {
+	for (const [name, value] of Object.entries(additions)) {
+		if (Object.keys(headers).some((existing) => existing.toLowerCase() === name.toLowerCase())) throw invalidChunkStore(`header ${name} is configured twice`);
+		headers[name] = value;
+	}
+}
+
+function parseHeadersFile(text: string): Record<string, string> {
+	let input: unknown;
+	try {
+		input = JSON.parse(text);
+	} catch {
+		throw invalidChunkStore("headersFile must contain JSON");
+	}
+	if (typeof input !== "object" || input === null || Array.isArray(input)) throw invalidChunkStore("headersFile must contain an object");
+	const file = input as Record<string, unknown>;
+	for (const key of Object.keys(file)) if (!["schemaVersion", "headers"].includes(key)) throw invalidChunkStore(`headersFile has unknown field ${key}`);
+	if (file.schemaVersion !== 1) throw invalidChunkStore("headersFile schemaVersion must be 1");
+	return headerRecord(file.headers as Record<string, string> | undefined, "headersFile headers");
+}
+
+async function readHeadersFile(path: string): Promise<Record<string, string>> {
+	let text: string;
+	try {
+		text = await readFile(path, "utf8");
+	} catch {
+		throw invalidChunkStore("headersFile cannot be read");
+	}
+	return parseHeadersFile(text);
+}
+
+function readHeadersFileSync(path: string): Record<string, string> {
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch {
+		throw invalidChunkStore("headersFile cannot be read");
+	}
+	return parseHeadersFile(text);
+}
+
 /** Build the external chunk-store options described by a worker-crossing file-generations spec. */
 export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSpec | undefined): { chunkStore?: HttpChunkStoreBackend; chunkStoreId?: string } {
 	if (spec === undefined) return {};
@@ -50,18 +93,33 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 	const headers = headerRecord(spec.headers, "headers");
 	const envHeaders = headerRecord(spec.headerEnv, "headerEnv");
 	for (const [name, envName] of Object.entries(envHeaders)) {
-		if (Object.keys(headers).some((existing) => existing.toLowerCase() === name.toLowerCase())) throw invalidChunkStore(`header ${name} is configured twice`);
 		if (!envName || envName.includes("=")) throw invalidChunkStore(`header ${name} has an invalid environment variable name`);
 		const value = process.env[envName];
 		if (value === undefined) throw invalidChunkStore(`header ${name} needs environment variable ${envName}`);
 		if (/[\r\n]/.test(value)) throw invalidChunkStore(`header ${name} has an invalid value`);
-		headers[name] = value;
+		mergeHeaders(headers, { [name]: value });
 	}
+	const headersFile = spec.headersFile;
+	let fileHeaders: Record<string, string> | undefined;
+	if (headersFile !== undefined) {
+		if (typeof headersFile !== "string" || !headersFile) throw invalidChunkStore("headersFile must be a non-empty path");
+		fileHeaders = readHeadersFileSync(headersFile);
+		mergeHeaders({ ...headers }, fileHeaders);
+	}
+	const headerProvider = headersFile === undefined
+		? (Object.keys(headers).length ? headers : undefined)
+		: async (refresh = false) => {
+			if (refresh) fileHeaders = await readHeadersFile(headersFile);
+			const out = { ...headers };
+			mergeHeaders(out, fileHeaders!);
+			return out;
+		};
 	return {
 		chunkStore: new HttpChunkStoreBackend({
 			baseUrl: spec.baseUrl,
 			...(spec.prefix === undefined ? {} : { prefix: spec.prefix }),
-			...(Object.keys(headers).length ? { headers } : {}),
+			...(headerProvider ? { headers: headerProvider } : {}),
+			...(headersFile === undefined ? {} : { retryUnauthorized: true }),
 			name: "file-generation-chunks-http",
 		}),
 		chunkStoreId: spec.id,

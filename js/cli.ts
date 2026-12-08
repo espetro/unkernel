@@ -52,7 +52,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--data FILE [--data-template FILE.kwsparse.gz]]
        [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
          [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
-         [--data-chunk-store-header HEADER=ENVVAR]...]]
+         [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -147,6 +147,10 @@ that makes reopening with another backend fail instead of splitting chunks.
 --data-chunk-store-header HEADER=ENVVAR (repeatable) reads a header value from
 ENVVAR when the disk opens, so the secret is not part of the command or the
 worker-crossing spec.
+--data-chunk-store-headers-file FILE (outside DIR) reads {"schemaVersion":1,"headers":{...}}
+when the disk opens and again if object credentials are rejected, allowing an
+external agent to rotate object-store credentials without reopening the disk.
+Replace FILE atomically when rotating it.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -562,6 +566,7 @@ const dataChunkStoreUrl = opt("data-chunk-store-url");
 const dataChunkStoreId = opt("data-chunk-store-id");
 const dataChunkStorePrefix = opt("data-chunk-store-prefix");
 const dataChunkStoreHeaderArgs = args.flatMap((a, i) => (a === "--data-chunk-store-header" ? [args[i + 1] ?? ""] : []));
+const dataChunkStoreHeadersFile = opt("data-chunk-store-headers-file");
 const usesDataChunkStore = args.some((a) => a.startsWith("--data-chunk-store"));
 if (usesDataChunkStore && !dataGenerationsDir) {
 	process.stderr.write("[host] --data-chunk-store-* needs --data-generations DIR\n");
@@ -588,7 +593,16 @@ const dataChunkStore: FileGenerationDiskSpec["chunkStore"] | undefined = dataChu
 	baseUrl: dataChunkStoreUrl,
 	...(dataChunkStorePrefix === undefined ? {} : { prefix: dataChunkStorePrefix }),
 	...(Object.keys(dataChunkStoreHeaderEnv).length ? { headerEnv: dataChunkStoreHeaderEnv } : {}),
+	...(dataChunkStoreHeadersFile === undefined ? {} : { headersFile: dataChunkStoreHeadersFile }),
 } : undefined;
+if (dataChunkStore) {
+	try {
+		fileGenerationChunkStoreOptions(dataChunkStore);
+	} catch (e) {
+		process.stderr.write(`[host] data disk: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
 if (dataPath && dataGenerationsDir) {
 	process.stderr.write("[host] --data and --data-generations are alternative data-disk formats; choose one\n");
 	process.exit(1);

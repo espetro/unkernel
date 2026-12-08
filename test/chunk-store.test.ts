@@ -234,6 +234,36 @@ test("http object backend errors carry status without endpoint or response secre
 	}
 });
 
+test("http object backend retries unauthorized once with refreshed headers", async () => {
+	let token = "Bearer stale";
+	const seen: string[] = [];
+	const server = await startServer(async (req, res) => {
+		seen.push(String(req.headers.authorization));
+		if (req.headers.authorization !== "Bearer fresh") {
+			token = "Bearer fresh";
+			res.statusCode = 401;
+			res.end();
+			return;
+		}
+		res.statusCode = 200;
+		res.end("ok");
+	});
+	try {
+		const port = (server.address() as AddressInfo).port;
+		const key = `sha256:${"0".repeat(64)}`;
+		const retrying = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/`, headers: () => ({ authorization: token }), retryUnauthorized: true });
+		assert.equal((await retrying.get(key))?.byteLength, 2);
+		assert.deepEqual(seen, ["Bearer stale", "Bearer fresh"]);
+		seen.length = 0;
+		token = "Bearer stale";
+		const plain = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/`, headers: () => ({ authorization: token }) });
+		await assert.rejects(plain.get(key), (error: unknown) => error instanceof HttpChunkStoreError && error.status === 401);
+		assert.deepEqual(seen, ["Bearer stale"]);
+	} finally {
+		await closeServer(server);
+	}
+});
+
 test("http object backend refuses a write returned as missing", async () => {
 	const server = await startServer(async (_req, res) => {
 		res.statusCode = 404;
@@ -304,8 +334,6 @@ test("readChunkedParts rejects missing data before yielding later chunks", async
 	assert.equal((await iterator.next()).value?.byteLength, 4);
 	await assert.rejects(iterator.next(), ChunkStoreMissingError);
 });
-
-
 
 test("file backend accepts synchronous durability mode", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "unkernel-chunks-sync-"));

@@ -7,7 +7,7 @@
 //   node --test test/generation-chunk-store-spec.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -47,11 +47,18 @@ async function closeServer(server: Server): Promise<void> {
 	await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-async function startObjects(): Promise<{ server: Server; objects: Map<string, Buffer>; authorizations: string[]; close: () => Promise<void> }> {
+async function startObjects(opts: { authorize?: (authorization: string | undefined) => boolean; onUnauthorized?: () => unknown | Promise<unknown> } = {}): Promise<{ server: Server; objects: Map<string, Buffer>; authorizations: string[]; close: () => Promise<void> }> {
 	const objects = new Map<string, Buffer>();
 	const authorizations: string[] = [];
-	const server = createServer((req, res) => {
+	const server = createServer(async (req, res) => {
 		const key = new URL(req.url ?? "/", "http://objects.invalid").pathname;
+		if (opts.authorize && !opts.authorize(req.headers.authorization)) {
+			if (typeof req.headers.authorization === "string") authorizations.push(req.headers.authorization);
+			await opts.onUnauthorized?.();
+			res.statusCode = 401;
+			res.end();
+			return;
+		}
 		if (typeof req.headers.authorization === "string") authorizations.push(req.headers.authorization);
 		if (req.method === "PUT") {
 			const parts: Buffer[] = [];
@@ -192,12 +199,130 @@ test("chunk-store specs reject invalid URLs, duplicate headers and header inject
 	}
 });
 
+function headersFileText(token: string): string {
+	return `${JSON.stringify({ schemaVersion: 1, headers: { authorization: token } })}\n`;
+}
+
+test("a rotating headers file is read when a disk reopens", async () => {
+	const dir = await tempdir();
+	const credsDir = await tempdir();
+	const creds = join(credsDir, "object-headers.json");
+	let accepted = "Bearer rotating-one";
+	const objects = await startObjects({ authorize: (authorization) => authorization === accepted });
+	try {
+		await writeFile(creds, headersFileText(accepted));
+		const port = (objects.server.address() as AddressInfo).port;
+		const spec: FileGenerationDiskSpec = {
+			kind: "file-generations",
+			dir,
+			generation: "rotating-objects",
+			template: templateBytes(),
+			chunkStore: {
+				kind: "http",
+				id: "rotating-objects-v1",
+				baseUrl: `http://127.0.0.1:${port}/bucket/`,
+				prefix: "tenant-a/chunks",
+				headersFile: creds,
+			},
+		};
+		const first = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
+		const disk = first.disks[0]!;
+		assert.ok(disk instanceof CowDisk);
+		await disk.write(3 * BLOCK, [fill(8)]);
+		await disk.flush();
+		await closeBuilt(disk);
+		assert.equal(objects.authorizations.includes("Bearer rotating-one"), true);
+
+		accepted = "Bearer rotating-two";
+		await writeFile(creds, headersFileText(accepted));
+		const second = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
+		const reopened = second.disks[0]!;
+		assert.ok(reopened instanceof CowDisk);
+		const out = new Uint8Array(BLOCK);
+		await reopened.read(3 * BLOCK, [out]);
+		assert.deepEqual(out, fill(8));
+		await closeBuilt(reopened);
+		assert.equal(objects.authorizations.includes("Bearer rotating-two"), true);
+	} finally {
+		await objects.close();
+		await rm(credsDir, { recursive: true, force: true });
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a 401 retries once after the headers file rotates", async () => {
+	const dir = await tempdir();
+	const credsDir = await tempdir();
+	const creds = join(credsDir, "object-headers.json");
+	let rotated = false;
+	const objects = await startObjects({
+		authorize: (authorization) => authorization === "Bearer rotated-token",
+		onUnauthorized: async () => {
+			if (!rotated) {
+				rotated = true;
+				await writeFile(creds, headersFileText("Bearer rotated-token"));
+			}
+		},
+	});
+	try {
+		await writeFile(creds, headersFileText("Bearer stale-token"));
+		const port = (objects.server.address() as AddressInfo).port;
+		const spec: FileGenerationDiskSpec = {
+			kind: "file-generations",
+			dir,
+			generation: "retry-objects",
+			template: templateBytes(),
+			chunkStore: { kind: "http", id: "retry-objects-v1", baseUrl: `http://127.0.0.1:${port}/`, headersFile: creds },
+		};
+		const built = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
+		const disk = built.disks[0]!;
+		assert.ok(disk instanceof CowDisk);
+		await disk.write(3 * BLOCK, [fill(9)]);
+		await disk.flush();
+		await closeBuilt(disk);
+		assert.equal(rotated, true);
+		const stale = objects.authorizations.indexOf("Bearer stale-token");
+		const fresh = objects.authorizations.indexOf("Bearer rotated-token");
+		assert.equal(stale >= 0 && fresh > stale, true);
+	} finally {
+		await objects.close();
+		await rm(credsDir, { recursive: true, force: true });
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("headers files are strict and do not expose secret values in errors", async () => {
+	const credsDir = await tempdir();
+	try {
+		const missing = join(credsDir, "missing.json");
+		assert.throws(
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", headersFile: missing }),
+			(error: unknown) => error instanceof Error && error.message.includes("headersFile cannot be read") && !error.message.includes("secret"),
+		);
+		const malformed = join(credsDir, "malformed.json");
+		await writeFile(malformed, `${JSON.stringify({ schemaVersion: 1, headers: { authorization: "secret-file-token" }, extra: true })}\n`);
+		assert.throws(
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", headersFile: malformed }),
+			(error: unknown) => error instanceof Error && error.message.includes("unknown field extra") && !error.message.includes("secret-file-token"),
+		);
+		const collision = join(credsDir, "collision.json");
+		await writeFile(collision, headersFileText("Bearer file-token"));
+		assert.throws(
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", headers: { Authorization: "Bearer direct" }, headersFile: collision }),
+			/configured twice/,
+		);
+	} finally {
+		await rm(credsDir, { recursive: true, force: true });
+	}
+});
+
 test("the CLI rejects incomplete chunk-store configuration before booting", () => {
 	const cli = fileURLToPath(new URL("../js/cli.ts", import.meta.url));
 	const cases: Array<[string[], RegExp]> = [
 		[["--distro", "none", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects"], /needs --data-generations/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/"], /required together/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-header"], /HEADER=ENVVAR/],
+		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-headers-file", join(tmpdir(), `unkernel-missing-headers-${process.pid}.json`)], /headersFile cannot be read/],
 	];
 	for (const [args, message] of cases) {
 		const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });

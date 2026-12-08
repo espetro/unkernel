@@ -113,6 +113,8 @@ export interface FileGenerationChunkStoreSpec {
 	headers?: Record<string, string>;
 	/** Node: header name to environment variable name. Missing variables fail the open without exposing values. */
 	headerEnv?: Record<string, string>;
+	/** Node: JSON credential file {"schemaVersion":1,"headers":{...}}, read when the disk opens and reread if the object endpoint rejects credentials, so rotated secrets can be picked up without reopening the disk; rotation agents should replace it atomically; keep it outside the catalog directory. */
+	headersFile?: string;
 }
 
 /** A Node data disk seeded once from a template, whose writes persist in a file-backed overlay generation catalog. */
