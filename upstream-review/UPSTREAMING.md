@@ -27,6 +27,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 3.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 13/13 fixture tests; streaming archive and package-scan measurements in PR |
+| [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -330,7 +331,7 @@ Define the adapter interface for remote native sandboxes/microVMs. First impleme
 - no hidden fallback or silent workload movement.
 ```
 
-Status: not implemented; high business-integration ROI, but should follow the scanner so placement diagnostics have a concrete producer.
+Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement, deterministic capability failures and audit events with a local/manual/memory implementation. Remaining work: real remote vendor adapters, scanner-to-placement evidence helpers, durable execution/session lifecycle integration and conformance corpora.
 
 ## 5. Not worth opening upstream now
 
@@ -353,7 +354,7 @@ Status: not implemented; high business-integration ROI, but should follow the sc
 4. Durable-execution storage: PR #14, then disk generations and chunk-store implementations once ready.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
-7. Scanner PR #16, then the remote-fallback SPI once implemented.
+7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
 8. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
 
 ## 7. Explicitly blocked rather than silently done
