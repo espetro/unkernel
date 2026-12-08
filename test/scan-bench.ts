@@ -25,6 +25,10 @@ function tarEntry(name: string, data: Buffer): Buffer {
 const dir = mkdtempSync(path.join(tmpdir(), "unkernel-scan-bench-"));
 try {
 	writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "bench", type: "module", dependencies: { fastify: "latest" } }));
+	const lockEntries: Record<string, object> = {};
+	for (let i = 0; i < 5000; i++) lockEntries[`node_modules/pkg-${i}`] = { version: "1.0.0" };
+	lockEntries["node_modules/sharp-cli"] = { version: "1.0.0" };
+	writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: lockEntries }));
 	writeFileSync(path.join(dir, "tsconfig.json"), "{}");
 	mkdirSync(path.join(dir, "src"));
 	for (let i = 0; i < 500; i++) {
