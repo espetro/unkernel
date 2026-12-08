@@ -22,6 +22,7 @@ export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 				dir: spec.dir,
 				generation: spec.generation,
 				template,
+				snapshot: spec.snapshot,
 				log: ctx.log,
 				onError: (e) => ctx.onDiskError(ctx.index, e),
 			})).disk;

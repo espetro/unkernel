@@ -472,6 +472,8 @@ export interface OverlayStore {
 	getBlocks(blocks: number[]): Promise<Map<number, Uint8Array>>;
 	/** One atomic transaction: put these records, delete those, and record `meta.gen` (the disk's write generation) if given. */
 	save(puts: Array<[number, Uint8Array]>, dels: number[], meta?: { gen: number }): Promise<void>;
+	/** Process-local content: usable for transactional reads/writes, but not durable enough to satisfy a machine snapshot. */
+	readonly ephemeral?: boolean;
 	/** Delete everything. */
 	clear(): Promise<void>;
 	close?(): Promise<void>;
@@ -659,7 +661,7 @@ export class CowDisk implements BlockDevice {
 
 	/** Is every flush saved somewhere that outlives the page (a store that is attached)? */
 	get persistent(): boolean {
-		return !!this.store && !this.saveDisabled;
+		return !!this.store && !this.saveDisabled && !this.store.ephemeral;
 	}
 
 	get flushSeq(): number {
