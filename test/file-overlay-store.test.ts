@@ -14,7 +14,7 @@ import test from "node:test";
 import { ZeroBase, CowDisk } from "../js/core/block.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "../js/node/chunk-store-file.ts";
 import { FileOverlayStore } from "../js/node/file-overlay-store.ts";
-import { collectFileOverlayGenerationGarbage, createFileOverlayGeneration, deleteFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
+import { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, deleteFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
 
 const B = 4096;
 const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
@@ -243,6 +243,9 @@ test("generation garbage collection removes chunks overwritten within one genera
 		await root.open("base");
 		await root.save([[1, fill(1)]], []);
 		await root.save([[1, fill(2)]], []);
+		const compacted = await compactFileOverlayGenerationHead(root);
+		assert.equal(compacted.batchesBefore, 2);
+		assert.equal(compacted.batchesAfter, 0);
 		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 2, bytes: 2 * B });
 
 		const dry = await collectFileOverlayGenerationGarbage(dir, { dryRun: true });
@@ -340,6 +343,87 @@ test("generation garbage collection refuses corrupt catalogs before deleting any
 		await new FileChunkStoreBackend(join(dir, ".chunks")).delete(live!.key);
 		await assert.rejects(collectFileOverlayGenerationGarbage(dir), /missing chunk/);
 		assert.equal((await scanFileChunkStoreEntries(join(dir, ".chunks"))).entries.length, 1);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+
+test("file overlay compaction checkpoints final records and survives stale pre-commit batches", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		const want = new Map<number, Uint8Array>();
+		for (let i = 0; i < 20; i++) {
+			const block = i % 3;
+			const data = fill(i + 1);
+			await store.save([[block, data]], [], { gen: i + 1 });
+			want.set(block, data);
+		}
+		const stale = await readFile(join(dir, "batches", "000000000001.json"));
+		const result = await store.compact();
+		assert.equal(result.seq, 20);
+		assert.equal(result.records, 3);
+		assert.equal(result.batchesBefore, 20);
+		assert.equal(result.batchesAfter, 0);
+		assert.ok(result.checkpointBytes > 0);
+		assert.deepEqual((await readdir(join(dir, "batches"))).filter((name) => name.endsWith(".json")), ["checkpoint.json"]);
+
+		// A crash after the checkpoint commit may leave pre-commit batches behind;
+		// replay ignores them even if their bytes disagree with the checkpoint.
+		await writeFile(join(dir, "batches", "000000000001.json"), stale);
+		const reopened = new FileOverlayStore(dir);
+		const index = await reopened.open("base");
+		assert.equal(index.gen, 20);
+		assert.deepEqual([...index.keys].sort((a, b) => a - b), [0, 1, 2]);
+		for (const [block, data] of want) assert.deepEqual((await reopened.getBlocks([block])).get(block), data);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay compaction chains later batches after the checkpoint sequence", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		await store.save([[1, fill(1)]], [], { gen: 1 });
+		await store.save([[1, fill(2)]], [], { gen: 2 });
+		await store.save([[3, new Uint8Array(0)]], [], { gen: 3 });
+		await store.compact();
+		await store.save([[2, fill(3)]], [], { gen: 4 });
+		assert.deepEqual((await readdir(join(dir, "batches"))).filter((name) => /^\d+\.json$/.test(name)), ["000000000004.json"]);
+		const reopened = new FileOverlayStore(dir);
+		const index = await reopened.open("base");
+		assert.equal(index.gen, 4);
+		assert.deepEqual((await reopened.getBlocks([1, 2])).get(1), fill(2));
+		assert.deepEqual((await reopened.getBlocks([1, 2])).get(2), fill(3));
+		assert.equal((await reopened.getBlocks([3])).get(3)?.byteLength, 0);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay rejects malformed checkpoints and post-checkpoint sequence gaps", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		await store.save([[1, fill(1)]], [], { gen: 1 });
+		await store.save([[1, fill(2)]], [], { gen: 2 });
+		await store.compact();
+		await store.save([[2, fill(3)]], [], { gen: 3 });
+		await rm(join(dir, "batches", "000000000003.json"));
+		await writeFile(join(dir, "batches", "000000000005.json"), `${JSON.stringify({ schemaVersion: 1, writeGen: 5, puts: [], dels: [] })}\n`);
+		await assert.rejects(new FileOverlayStore(dir).open("base"), /sequence jumps/);
+		await rm(join(dir, "batches", "000000000005.json"), { force: true });
+
+		const path = join(dir, "batches", "checkpoint.json");
+		const checkpoint = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+		checkpoint.extra = true;
+		await writeFile(path, `${JSON.stringify(checkpoint)}\n`);
+		await assert.rejects(new FileOverlayStore(dir).open("base"), /unknown checkpoint field/);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
