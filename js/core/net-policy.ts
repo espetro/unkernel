@@ -41,7 +41,19 @@ export interface NetPolicyInfo {
  */
 export type NetPolicyVerdict = boolean | void | { host?: string; port?: number };
 
-export type NetPolicy = (info: NetPolicyInfo) => NetPolicyVerdict | Promise<NetPolicyVerdict>;
+/**
+ * The flow a policy decision belongs to. `close()` drops it from the host
+ * side (the guest sees a reset/refusal); `closed` settles when it ends for
+ * any reason. Existing one-argument policies are unchanged.
+ */
+export interface NetPolicyFlow {
+	readonly info: NetPolicyInfo;
+	readonly closed: Promise<void>;
+	close(): void;
+	isClosed(): boolean;
+}
+
+export type NetPolicy = (info: NetPolicyInfo, flow?: NetPolicyFlow) => NetPolicyVerdict | Promise<NetPolicyVerdict>;
 
 export interface PolicyBackendOptions {
 	/** The ports whose first bytes are sniffed, and as what; default `{ 443: "tls", 80: "http" }`. `{}` sniffs none. */
@@ -222,8 +234,8 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 	const describe = (i: NetPolicyInfo) => `${i.transport} ${i.host}:${i.port}${i.name ? ` (${i.name})` : ""}`;
 
 	/** The policy's verdict; a throw or a rejection refuses. Always asynchronous. */
-	function ask(info: NetPolicyInfo): Promise<NetPolicyVerdict> {
-		return new Promise<NetPolicyVerdict>((res) => res(policy({ ...info }))).catch((e: unknown) => {
+	function ask(info: NetPolicyInfo, flow: NetPolicyFlow): Promise<NetPolicyVerdict> {
+		return new Promise<NetPolicyVerdict>((res) => res(policy({ ...info }, flow))).catch((e: unknown) => {
 			log?.(`[net] policy for ${describe(info)} failed: ${(e as Error)?.message ?? e}`);
 			return false;
 		});
@@ -251,6 +263,14 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 		let ended = false, paused = false;
 		let conn: NetConnection | null = null;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		let resolveClosed!: () => void;
+		const closed = new Promise<void>((res) => { resolveClosed = res; });
+		let closedDone = false;
+		const markClosed = () => {
+			if (closedDone) return;
+			closedDone = true;
+			resolveClosed();
+		};
 
 		const kill = () => {
 			state = "dead";
@@ -258,6 +278,14 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 			waiting.delete(abort);
 			held = [];
 			heldBytes = 0;
+			markClosed();
+		};
+		const terminate = () => {
+			if (state === "dead") return;
+			const c = conn;
+			kill();
+			c?.destroy();
+			ev.onClose(Object.assign(new Error("connection closed by policy"), { code: "ECONNRESET" }));
 		};
 		const abort = () => {
 			if (state === "dead") return;
@@ -281,7 +309,8 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 			clearTimeout(timer);
 			if (s.protocol) info.protocol = s.protocol;
 			if (s.name) info.name = s.name;
-			void ask(info).then((v) => {
+			const flow: NetPolicyFlow = { info: { ...info }, closed, close: terminate, isClosed: () => state === "dead" };
+			void ask(info, flow).then((v) => {
 				if (state === "dead") return;
 				const t = target(info, v);
 				if (!t) {
@@ -384,15 +413,30 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 				if (dnsName) info.dnsName = dnsName;
 				let sock: NetDatagramSocket | null = null, dead = false;
 				const queue: Uint8Array[] = [];
+				let resolveClosed!: () => void;
+				const closed = new Promise<void>((res) => { resolveClosed = res; });
+				let closedDone = false;
+				const markClosed = () => {
+					if (closedDone) return;
+					closedDone = true;
+					resolveClosed();
+				};
 				const finish = (err: Error | null) => {
 					if (dead) return;
 					dead = true;
 					waiting.delete(abort);
+					markClosed();
 					ev.onClose(err);
+				};
+				const terminate = () => {
+					if (dead) return;
+					sock?.close();
+					finish(Object.assign(new Error("connection closed by policy"), { code: "ECONNRESET" }));
 				};
 				const abort = () => finish(new Error("backend closed"));
 				waiting.add(abort);
-				void ask(info).then((v) => {
+				const flow: NetPolicyFlow = { info: { ...info }, closed, close: terminate, isClosed: () => dead };
+				void ask(info, flow).then((v) => {
 					if (dead) return;
 					const t = target(info, v);
 					if (!t) return finish(refusedError());
@@ -412,6 +456,7 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 						if (dead) return;
 						dead = true;
 						waiting.delete(abort);
+						markClosed();
 						sock?.close();
 					},
 				};

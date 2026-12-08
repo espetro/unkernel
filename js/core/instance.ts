@@ -31,7 +31,8 @@ import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
-import type { NetPolicyAuditEvent } from "./net-policy-spec.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
+import { isDeclarativePolicyBackend, type NetPolicyUpdateOptions, type NetPolicyUpdateResult } from "./net-policy-declarative.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
@@ -582,6 +583,8 @@ export interface KernelHandle {
 	stats(): InstanceStats;
 	/** With the profile option: the samples so far (after the exit: all of them), else undefined. In a worker, a round trip. */
 	profile(): Promise<ProfileReport | undefined>;
+	/** Replace the network's declarative policy (NetSpec.policy) with a new generation. Rejects if the network has none. */
+	updateNetPolicy(spec: NetPolicySpec, opts?: NetPolicyUpdateOptions): Promise<NetPolicyUpdateResult>;
 	/** Memory actually allocated, in MiB. */
 	readonly memoryMiB: number;
 	readonly memory64: boolean;
@@ -1145,6 +1148,12 @@ export class KernelInstance implements KernelHandle {
 	/** With the profile option: the samples so far (profile.ts), else undefined. */
 	profile(): Promise<ProfileReport | undefined> {
 		return Promise.resolve(this.kernel.profiler?.report());
+	}
+
+	async updateNetPolicy(spec: NetPolicySpec, opts?: NetPolicyUpdateOptions): Promise<NetPolicyUpdateResult> {
+		const backend = this.net instanceof NetStack ? this.net.backend : undefined;
+		if (!isDeclarativePolicyBackend(backend)) throw new Error("updateNetPolicy: the network has no declarative policy");
+		return backend.update(spec, opts);
 	}
 
 	/** The kernel runs on this thread. */
