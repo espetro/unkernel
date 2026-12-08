@@ -44,6 +44,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #30 — sdk: add guest file transfer helpers](https://github.com/espetro/unkernel/pull/30) | [#41](https://github.com/pithings/unkernel/issues/41), upload/download files in the guest | Implementation-ready first slice. 7/7 focused tests; root/web typechecks and packaging-validated build pass; helper-layer overhead and memory-boundary measurements in PR |
 | [PR #31 — test: cover overlay generations with random differential IO](https://github.com/espetro/unkernel/pull/31) | New disk-generations issue (draft 4.3) | Validation hardening stacked on PR #29. 44/44 focused storage tests; 360 deterministic random saves, 27 forks, compaction/GC/reopen composition and validation-cost measurements in PR |
 | [PR #32 — disk: flatten file overlay generation chains](https://github.com/espetro/unkernel/pull/32) | New disk-generations issue (draft 4.3) | Chain-depth flattening slice stacked on PR #31. 46/46 focused storage tests; 32-generation reopen median improved 5.10 ms to 0.14 ms with zero copied chunk objects in the PR benchmark |
+| [PR #34 — disk: open data disks from file generation catalogs](https://github.com/espetro/unkernel/pull/34) | New disk-generations issue (draft 4.3) | Node data-disk/CLI integration slice stacked on PR #32. 37/37 focused storage tests; self-contained template seeding, worker-crossing spec and CLI smoke; seed/reopen/write-flush measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -141,7 +142,7 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 - storage bytes by generation are observable.
 ```
 
-Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, OPFS/object adapters, wiring into the default data-disk/snapshot path, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, and chain-depth flattening in PR #32.
+Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, OPFS/object adapters, snapshot-path composition, disk growth/custom sizing, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, chain-depth flattening in PR #32, and the opt-in Node data-disk/CLI path in PR #34.
 
 ### 4.4 Streaming snapshot encode/decode
 
@@ -372,7 +373,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30 (#41).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28, #29, #31 and #32.
+4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28, #29, #31, #32 and #34.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
