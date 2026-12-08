@@ -50,6 +50,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #37 — sdk: stream large guest file transfers](https://github.com/espetro/unkernel/pull/37) | [#41](https://github.com/pithings/unkernel/issues/41), large-file/atomic guest transfer | Streaming/atomic follow-up stacked on PR #30. 13/13 focused tests; root/web typechecks and packaging-validated build pass; real base-shell 2 MiB round trip byte-verified. Fake-transport 64 MiB median peak RSS over baseline: 64.0 MiB buffered versus 0.1 MiB streaming upload, 64.0 MiB buffered versus 0.0 MiB streaming download |
 | [PR #38 — tty: make pipe sessions detachable](https://github.com/espetro/unkernel/pull/38) | [#102](https://github.com/pithings/unkernel/issues/102), detachable PIPES sessions | Implementation-ready userspace/SDK slice. `pnpm test:api` 177/0 with current bundle (new test skips there), tty 28/28, http 24/24, ws 16/16, typecheck/web typecheck/build pass. Real modified-base integration passes 2/2 inline+worker with detach/restore/attach, detached stdout/stderr preservation, stdin/EOF propagation and exit status. Residual kernel/vsock in-flight transport ambiguity is disclosed in the PR |
 | [PR #39 — disk: serialize file generation catalog writers](https://github.com/espetro/unkernel/pull/39) | New disk-generations issue (draft 4.3) | Concurrency/lifecycle slice stacked on PR #34. 45/45 focused storage tests, random differential IO 3/3, `pnpm test:api` 177/0, typecheck/web typecheck/build pass. Real-kernel inline and `--worker` concurrent CLI validation: second boot exits 1 with a concise lock error; first exits 0 and removes `.lock`. Parent/branch medians in PR: open 0.951 ms to 1.384 ms, flush 3.275 ms to 3.040 ms, lifetime lock acquire+release 0.785 ms; low-level operation-locked save 3.402 ms to 3.806 ms |
+| [PR #41 — disk: bind external generation chunk stores](https://github.com/espetro/unkernel/pull/41) | New disk-generations issue (draft 4.3) | External-backend binding slice stacked on PR #39. 41/41 focused storage tests; strict split-brain/malformed-binding refusal; temporary composition with PR #40 wrote 8 MiB through a real loopback HTTP object endpoint, reopened byte-exact, used 9 object chunks and 0 local `.chunks` objects (write+flush median 97.74 ms, post-reopen single-block read 6.546 ms); legacy-open binding-probe overhead measured +0.022–0.026 ms |
 | [PR #35 — snapshot: do not retain completed hold snapshots](https://github.com/espetro/unkernel/pull/35) | [#177](https://github.com/pithings/unkernel/issues/177) | Closed superseded: upstream already landed a more precise per-hold signal design; kept only as fork-local validation evidence |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
@@ -181,7 +182,7 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 - storage bytes by generation are observable.
 ```
 
-Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, OPFS/object adapters, snapshot-path composition, and disk growth/custom sizing. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, chain-depth flattening in PR #32, the opt-in Node data-disk/CLI path in PR #34, and advisory host-local writer locking/concurrency lifecycle in PR #39.
+Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, chain-depth flattening in PR #32, the opt-in Node data-disk/CLI path in PR #34, advisory host-local writer locking/concurrency lifecycle in PR #39, and fail-closed external chunk-backend binding in PR #41. Remaining work: broader platform/filesystem power-loss validation, OPFS adapters, serializable/worker-wired external backend configuration, list-capable external GC or catalog-owned reference indexing, snapshot-path composition, and disk growth/custom sizing.
 
 ### 4.4 Streaming snapshot encode/decode
 
@@ -227,7 +228,7 @@ Define a minimal chunk-store interface plus conformance tests. Implement file/OP
 - storage bytes by generation/snapshot are observable.
 ```
 
-Status: foundation implemented in fork PR #18 and HTTP object portability in fork PR #40: the port contract, strict manifests, memory/file adapters, a real local HTTP object-endpoint adapter, conformance tests and measurements. Remaining work: OPFS adapters, catalog-owned external backend configuration, garbage collection/reference ownership for non-file stores, and integration into streaming snapshots and disk generations.
+Status: foundation implemented in fork PR #18, HTTP object portability in fork PR #40, generation-catalog external-backend binding in fork PR #41, and real loopback HTTP-object/data-disk composition validation recorded in PR #41. Remaining work: OPFS adapters, serializable/worker-wired backend descriptors, garbage collection/reference ownership for non-file stores, and integration into streaming snapshots.
 
 ### 4.6 Snapshot integrity and provenance
 
@@ -412,7 +413,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30/#37 (#41), PR #36 (#43 host-side).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18 and object-backend PR #40, then disk-generation PRs #19, #20, #28, #29, #31, #32 and #34.
+4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18 and object-backend PR #40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39 and #41.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
