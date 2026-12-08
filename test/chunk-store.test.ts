@@ -8,7 +8,9 @@
 //   node --test test/chunk-store.test.ts
 
 import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -26,6 +28,7 @@ import {
 	writeChunkedParts,
 	type ChunkStoreBackend,
 } from "../js/core/chunk-store.ts";
+import { HttpChunkStoreBackend, HttpChunkStoreError } from "../js/core/chunk-store-http.ts";
 import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
 
 function patterned(bytes: number, seed = 0): Uint8Array {
@@ -83,7 +86,8 @@ async function conformance(name: string, make: () => Promise<{ backend: ChunkSto
 			assert.equal(first.manifest.chunks.length, 5);
 			assert.equal(first.stats.chunksWritten, 5);
 			assert.equal(first.stats.bytesWritten, data.byteLength);
-			assert.deepEqual(await backend.usage?.(), { chunks: 5, bytes: data.byteLength });
+			const usage = await backend.usage?.();
+			if (usage) assert.deepEqual(usage, { chunks: 5, bytes: data.byteLength });
 			assert.deepEqual(await readChunked(store, first.manifest), data);
 			const second = await writeChunkedParts(store, asyncParts(split(data, [999, 3, 128_000])), { chunkSize: 256 * 1024 });
 			assert.equal(second.stats.chunksReused, 5);
@@ -116,6 +120,147 @@ await conformance("memory backend", async () => ({ backend: new MemoryChunkStore
 await conformance("file backend", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "unkernel-chunks-"));
 	return { backend: new FileChunkStoreBackend(dir), cleanup: () => rm(dir, { recursive: true, force: true }) };
+});
+
+interface HttpObjectFixture {
+	backend: HttpChunkStoreBackend;
+	server: Server;
+	objects: Map<string, Buffer>;
+	requests: Array<{ method?: string; url?: string; authorization?: string | string[] }>;
+	cleanup: () => Promise<void>;
+}
+
+async function readBody(req: IncomingMessage): Promise<Buffer> {
+	const parts: Buffer[] = [];
+	for await (const part of req) parts.push(part as Buffer);
+	return Buffer.concat(parts);
+}
+
+async function startServer(listener: (req: IncomingMessage, res: ServerResponse) => Promise<void>): Promise<Server> {
+	const server = createServer((req, res) => {
+		listener(req, res).catch(() => {
+			if (!res.headersSent) res.statusCode = 500;
+			res.end();
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	return server;
+}
+
+async function closeServer(server: Server): Promise<void> {
+	server.closeAllConnections();
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+async function httpObjectFixture(): Promise<HttpObjectFixture> {
+	const objects = new Map<string, Buffer>();
+	const requests: HttpObjectFixture["requests"] = [];
+	const server = await startServer(async (req, res) => {
+		requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization });
+		const key = new URL(req.url ?? "/", "http://fixture.invalid").pathname;
+		if (req.method === "PUT") {
+			objects.set(key, await readBody(req));
+			res.statusCode = 200;
+			res.end();
+			return;
+		}
+		if (req.method === "DELETE") {
+			const existed = objects.delete(key);
+			res.statusCode = existed ? 204 : 404;
+			res.end();
+			return;
+		}
+		if (req.method === "HEAD") {
+			res.statusCode = objects.has(key) ? 200 : 404;
+			res.end();
+			return;
+		}
+		if (req.method === "GET") {
+			const data = objects.get(key);
+			res.statusCode = data ? 200 : 404;
+			res.end(data);
+			return;
+		}
+		res.statusCode = 405;
+		res.end();
+	});
+	const port = (server.address() as AddressInfo).port;
+	const backend = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/bucket`, prefix: "objects" });
+	return { backend, server, objects, requests, cleanup: () => closeServer(server) };
+}
+
+await conformance("http object backend", async () => {
+	const fixture = await httpObjectFixture();
+	return { backend: fixture.backend, cleanup: fixture.cleanup };
+});
+
+test("http object backend writes fanout object keys and caller headers", async () => {
+	const fixture = await httpObjectFixture();
+	try {
+		const port = (fixture.server.address() as AddressInfo).port;
+		const backend = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/bucket?ignored=1`, prefix: "objects", headers: { authorization: "Bearer fixture" } });
+		const store = new ChunkStore(backend);
+		const data = patterned(1024, 8);
+		const { key } = await store.put(data);
+		assert.deepEqual(await store.get(key), data);
+		const write = fixture.requests.find((request) => request.method === "PUT");
+		assert.ok(write);
+		assert.equal(write.authorization, "Bearer fixture");
+		assert.match(write.url ?? "", /^\/bucket\/objects\/[0-9a-f]{2}\/[0-9a-f]{64}$/);
+		assert.deepEqual([...fixture.objects.keys()], [new URL(write.url ?? "", "http://fixture.invalid").pathname]);
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("http object backend errors carry status without endpoint or response secrets", async () => {
+	const secret = "secret-signed-url-material";
+	const server = await startServer(async (_req, res) => {
+		res.statusCode = 500;
+		res.end(secret);
+	});
+	try {
+		const port = (server.address() as AddressInfo).port;
+		const backend = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/${secret}/` });
+		const key = `sha256:${"0".repeat(64)}`;
+		await assert.rejects(backend.get(key), (error: unknown) => error instanceof HttpChunkStoreError && error.status === 500 && !error.message.includes(secret));
+		const failing = new HttpChunkStoreBackend({ baseUrl: "http://localhost/", fetchFn: async () => { throw new Error(secret); } });
+		await assert.rejects(failing.get(key), (error: unknown) => error instanceof HttpChunkStoreError && error.status === 0 && !error.message.includes(secret));
+	} finally {
+		await closeServer(server);
+	}
+});
+
+test("http object backend refuses a write returned as missing", async () => {
+	const server = await startServer(async (_req, res) => {
+		res.statusCode = 404;
+		res.end();
+	});
+	try {
+		const port = (server.address() as AddressInfo).port;
+		const backend = new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/` });
+		await assert.rejects(backend.put(`sha256:${"0".repeat(64)}`, new Uint8Array(1)), (error: unknown) => error instanceof HttpChunkStoreError && error.status === 404);
+	} finally {
+		await closeServer(server);
+	}
+});
+
+test("http object backend validates prefixes and tolerates deleting a missing object", async () => {
+	for (const prefix of ["../x", "a//b", "/a", "a/../b", ".", ".."]) {
+		assert.throws(() => new HttpChunkStoreBackend({ baseUrl: "http://localhost/", prefix }), /invalid HTTP chunk store prefix/);
+	}
+	for (const prefix of ["-bad", "tenant one", "ümlaut"]) {
+		assert.doesNotThrow(() => new HttpChunkStoreBackend({ baseUrl: "http://localhost/", prefix }));
+	}
+	const fixture = await httpObjectFixture();
+	try {
+		await fixture.backend.delete(`sha256:${"0".repeat(64)}`);
+	} finally {
+		await fixture.cleanup();
+	}
 });
 
 test("the empty object has a valid empty manifest", async () => {
