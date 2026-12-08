@@ -448,6 +448,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					const e = err as Error | undefined;
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
 				},
+				onNetPolicyAudit: (event) => post({ t: "net-policy-audit", event }),
 				kernel: spec.kernel,
 				kernelFetch: spec.kernelFetch,
 				initrd: spec.initrd,

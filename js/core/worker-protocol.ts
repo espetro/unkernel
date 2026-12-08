@@ -28,6 +28,7 @@ import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
+import type { NetPolicyAuditEvent } from "./net-policy-spec.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -250,6 +251,8 @@ export type FromWorker =
 	| { t: "synced"; id: number; ok: boolean }
 	/** A disk failed to save a flush (CowDisk onError). */
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
+	/** A declarative network policy audit event (NetSpec.policy). */
+	| { t: "net-policy-audit"; event: NetPolicyAuditEvent }
 	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string }
 	/** A program opened the display or changed its mode, or the last one closed it (null). */
 	| { t: "display"; mode: DisplayMode | null }
