@@ -109,6 +109,8 @@ export interface FileGenerationDiskSpec extends SpecCommon {
 	generation?: string;
 	/** A kwsparse image (gzipped or not), or "bundled": the kernel module's unkernel.datadisk section. */
 	template: Uint8Array | "bundled";
+	/** Keep this run's writes in memory instead of a new catalog generation. */
+	snapshot?: boolean;
 }
 
 export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | FileGenerationDiskSpec;

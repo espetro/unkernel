@@ -133,7 +133,8 @@ template is seeded into the catalog once, guest writes become records in
 --data-generation ID (default "main"), and a format mismatch is refused
 rather than clearing history. The catalog is created on first use; fork,
 rewind, flatten and collect generations with the SDK's file-overlay functions.
-It cannot be combined with --data or --snapshot in this first slice.
+--snapshot keeps this boot's writes in memory without writing a generation.
+It cannot be combined with --data.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -553,16 +554,12 @@ if (!dataGenerationsDir && args.includes("--data-generation")) {
 	process.stderr.write("[host] --data-generation needs --data-generations DIR\n");
 	process.exit(1);
 }
-if (dataGenerationsDir && flag("snapshot")) {
-	process.stderr.write("[host] --snapshot is not implemented for --data-generations; fork a generation explicitly for a checkpoint\n");
-	process.exit(1);
-}
 if (dataGenerationsDir) {
 	const template = resolveDataTemplate("--data-generations").bytes;
 	if (worker) {
-		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template });
+		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot") });
 	} else {
-		const opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, log: (m) => process.stderr.write(`${m}\n`) });
+		const opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`) });
 		disks.push(opened.disk);
 		if (opened.created) process.stderr.write(`[host] data disk: created generation catalog ${dataGenerationsDir} with generation ${dataGeneration}\n`);
 	}
