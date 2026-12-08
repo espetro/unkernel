@@ -22,6 +22,7 @@ export type MaybeChunkPromise<T> = T | Promise<T>;
  */
 export interface ChunkStoreUsage {
 	chunks: number;
+	/** Logical stored chunk contents; backend metadata/framing overhead is not included. */
 	bytes: number;
 }
 
