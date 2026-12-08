@@ -43,3 +43,9 @@ try {
 } finally {
 	await rm(dir, { recursive: true, force: true });
 }
+const syncDir = await mkdtemp(join(tmpdir(), "unkernel-chunk-sync-bench-"));
+try {
+	await measure("file backend sync", new ChunkStore(new FileChunkStoreBackend(syncDir, "file-chunks", { sync: true })));
+} finally {
+	await rm(syncDir, { recursive: true, force: true });
+}
