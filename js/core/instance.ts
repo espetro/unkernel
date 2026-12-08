@@ -744,11 +744,11 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
 }
 
-/** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
+/** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk, a generation data disk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
-		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-		if (typeof c.close === "function") c.close();
+		const c = d as BlockDevice & { close?: () => void | Promise<void>; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") await c.close();
 		else await c.store?.close?.();
 	} catch {}
 }
@@ -772,6 +772,7 @@ export class KernelInstance implements KernelHandle {
 	skippedDisks: SkippedDisk[] = [];
 	/** Disks built from specs: the instance closes them at exit. */
 	#owned: BlockDevice[] = [];
+	#disksClosed: Promise<void> | undefined;
 	/** Settles when the kernel exits: halt (power off 0, halt 1, restart 2), panic 253, trap 254, fatal 255, or stop(). */
 	readonly exited: Promise<ExitResult>;
 	#out: ConsoleOutput;
@@ -815,7 +816,7 @@ export class KernelInstance implements KernelHandle {
 			this.#closeNet();
 			void this.#tailscale?.close();
 			this.#out.close();
-			void this.#closeDisks();
+			this.#disksClosed = this.#closeDisks();
 			return res;
 		});
 	}
@@ -1021,6 +1022,11 @@ export class KernelInstance implements KernelHandle {
 	async #closeDisks(): Promise<void> {
 		await this.settled();
 		for (const d of this.#owned) await closeDisk(d);
+	}
+
+	/** @internal Settles once exit-time owned-disk closing has finished (never before the kernel exits). */
+	get disksClosed(): Promise<void> {
+		return this.#disksClosed ?? this.exited.then(() => this.#disksClosed ?? Promise.resolve());
 	}
 
 	/** @internal Console output from the kernel. */

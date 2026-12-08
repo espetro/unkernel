@@ -36,12 +36,17 @@ try {
 	const first = await time(() => openFileGenerationDataDisk({ dir, template, log: () => {} }));
 	const scan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
 	const physicalSeedBytes = scan.entries.reduce((n, entry) => n + entry.bytes, 0);
+	await first.value.close();
 
 	const reopenMs: number[] = [];
 	for (let i = 0; i < ROUNDS; i++) {
 		reopenMs.push((await time(async () => {
 			const opened = await openFileGenerationDataDisk({ dir, template, log: () => {} });
-			if (opened.seeded) throw new Error("unexpected reseed");
+			try {
+				if (opened.seeded) throw new Error("unexpected reseed");
+			} finally {
+				await opened.close();
+			}
 		})).ms);
 	}
 
@@ -54,6 +59,7 @@ try {
 		})).ms);
 	}
 
+	await write.close();
 	const preSnapshotScan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
 	const snapshot = await openFileGenerationDataDisk({ dir, template, snapshot: true, log: () => {} });
 	const snapshotFlushMs: number[] = [];
@@ -64,6 +70,7 @@ try {
 		})).ms);
 	}
 	const snapshotScan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+	await snapshot.close();
 
 	console.log(JSON.stringify({
 		templateMiB: 1024,
