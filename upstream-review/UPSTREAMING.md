@@ -26,6 +26,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Fixes a pre-existing Node 26 race reproduced on unmodified `main`; full block suite 36/36 locally |
 | [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 3.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
+| [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 13/13 fixture tests; streaming archive and package-scan measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -306,7 +307,7 @@ Static scan of package/binary/container inputs producing architecture/syscall/ne
 - machine-readable schema version.
 ```
 
-Status: not implemented; high business-integration ROI and feasible without the kernel bundle.
+Status: alpha implemented in fork PR #16. Remaining work: broader lockfile/package-manager evidence, workload corpora precision measurements, and optional import into the remote-fallback SPI.
 
 ### 4.12 Remote-execution fallback SPI
 
@@ -352,7 +353,7 @@ Status: not implemented; high business-integration ROI, but should follow the sc
 4. Durable-execution storage: PR #14, then disk generations and chunk-store implementations once ready.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
-7. Scanner and remote-fallback SPI once implemented.
+7. Scanner PR #16, then the remote-fallback SPI once implemented.
 8. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
 
 ## 7. Explicitly blocked rather than silently done
