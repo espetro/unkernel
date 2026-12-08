@@ -985,6 +985,25 @@ test("HttpPartsBase reads one logical image across part boundaries", async () =>
 	}
 });
 
+
+test("HttpPartsBase prefetch continues across a part boundary without lazy reads", async () => {
+	const partSize = 384 * KiB;
+	const s = await partsServer(partSize, 3, 100 * KiB);
+	try {
+		const prefetch = partSize + 64 * KiB;
+		const base = await HttpPartsBase.open(s.urls, partSize, { prefetch, readAhead: false });
+		await until(() => base.stats.prefetchState === "done", "multipart prefetch");
+		const before = base.stats.lazyRequests;
+		for (let off = 0; off < prefetch; off += 128 * KiB)
+			assert.deepEqual(await base.read(off, Math.min(128 * KiB, prefetch - off)), s.img.subarray(off, Math.min(off + 128 * KiB, prefetch)));
+		assert.equal(base.stats.lazyRequests, before, "every prefetch byte is already cached");
+		assert.equal(base.stats.prefetchState, "done");
+		assert.ok(base.stats.prefetchBytes > 0);
+	} finally {
+		await s.close();
+	}
+});
+
 test("HttpPartsBase rejects inconsistent part sizes and malformed specs", async () => {
 	const partSize = 384 * KiB;
 	const s = await partsServer(partSize, 2, 100 * KiB);
