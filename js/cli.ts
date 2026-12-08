@@ -44,7 +44,8 @@ const {
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
-const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
+const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
+   or: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
@@ -307,6 +308,13 @@ generation when a snapshot first includes it.
 The guest console (hvc0) gets the window size of stdout when it is a TTY, and
 follows its resizes; --size COLSxROWS sets a fixed size instead.
 
+unkernel scan PATH statically reports migration evidence for an ELF binary,
+WASI module, Docker/OCI image archive, Dockerfile/Containerfile, Node package
+root or Python project root: architecture, dependency and routing risks for
+unkernel, host-side WASI, Bolo, scriptc/pyscriptc or remote-native fallback.
+It does not execute or rewrite the workload. JSON is the default output;
+--markdown writes a report and --strict exits 1 on a blocker diagnostic.
+
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
 
@@ -317,6 +325,33 @@ const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
+}
+if (args[0] === "scan") {
+	const scanArgs = args.slice(1);
+	let markdown = false, strict = false;
+	const paths: string[] = [];
+	let bad: string | undefined;
+	for (const arg of scanArgs) {
+		if (arg === "--json") markdown = false;
+		else if (arg === "--markdown") markdown = true;
+		else if (arg === "--strict") strict = true;
+		else if (arg.startsWith("-")) bad = `unknown scan option: ${arg}`;
+		else paths.push(arg);
+	}
+	if (!bad && paths.length !== 1) bad = "unkernel scan expects exactly one PATH";
+	if (bad) {
+		process.stderr.write(`[host] ${bad}\n`);
+		process.exit(2);
+	}
+	try {
+		const { scanReportMarkdown, scanWorkload } = await import("./node/scan.ts");
+		const report = await scanWorkload(paths[0]!);
+		process.stdout.write(markdown ? scanReportMarkdown(report) : `${JSON.stringify(report, null, 2)}\n`);
+		process.exit(strict && report.diagnostics.some((d) => d.severity === "blocker") ? 1 : 0);
+	} catch (e) {
+		process.stderr.write(`[host] scan: ${(e as Error).message}\n`);
+		process.exit(2);
+	}
 }
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
