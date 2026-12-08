@@ -6,31 +6,13 @@
 // one fanout directory by their first digest byte pair.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertChunkKey, type ChunkStoreBackend, type ChunkStoreUsage } from "../core/chunk-store.ts";
+import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 function notFound(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-}
-
-async function writeFileSyncing(path: string, data: Uint8Array, sync: boolean): Promise<void> {
-	const handle = await open(path, "w");
-	try {
-		await handle.write(data);
-		if (sync) await handle.sync();
-	} finally {
-		await handle.close();
-	}
-}
-
-async function syncDirectory(dir: string): Promise<void> {
-	const handle = await open(dir, "r");
-	try {
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
 }
 
 export class FileChunkStoreBackend implements ChunkStoreBackend {
