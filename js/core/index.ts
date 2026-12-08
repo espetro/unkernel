@@ -16,7 +16,9 @@ export type { ChunkManifest, ChunkManifestChunk, ChunkStoreBackend, ChunkStoreUs
 export { LayeredOverlayStore, MemoryOverlayStore, OverlayGenerationError, OverlayGenerationSealedError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId } from "./overlay-generations.ts";
 export type { OverlayGenerationInfo, OverlayGenerationLayer, OverlayGenerationUsage, OverlayGenerationWriteSerializer } from "./overlay-generations.ts";
 export { HttpChunkStoreBackend, HttpChunkStoreError } from "./chunk-store-http.ts";
+export { SigV4RequestSigner, sigV4Fetch } from "./sigv4.ts";
 export type { HttpChunkStoreBackendOptions, HttpChunkStoreFetch, HttpChunkStoreHeaders } from "./chunk-store-http.ts";
+export type { SigV4SignerOptions } from "./sigv4.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
@@ -107,4 +109,4 @@ export type { WasiExecOptions, WasiExecServer, WasiExecStats } from "./wasi-exec
 export { DistroDisk, probeDistro } from "./distro.ts";
 export type { DistroIndex, DistroIndexEntry, DistroInfo, DistroSource } from "./distro.ts";
 export { DEVICE_SPEC_VERSION, isDiskSpec, isNetSpec } from "./devices.ts";
-export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, FileGenerationChunkStoreSpec, FileGenerationDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";
+export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, FileGenerationChunkStoreSigV4Spec, FileGenerationChunkStoreSpec, FileGenerationDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";

@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { coreDevices, extendDevices, type DeviceContext, type DeviceRegistry, type FileDiskSpec, type FileGenerationChunkStoreSpec, type FileGenerationDiskSpec } from "../core/devices.ts";
 import { CowDisk } from "../core/block.ts";
 import { HttpChunkStoreBackend } from "../core/chunk-store-http.ts";
+import { sigV4Fetch, type SigV4SignerOptions } from "../core/sigv4.ts";
 import { FileBase, FileDisk } from "./disk.ts";
 import { openFileGenerationDataDisk } from "./generation-disk.ts";
 import { bundledBoot } from "../core/kernel.ts";
@@ -75,6 +76,37 @@ function readHeadersFileSync(path: string): Record<string, string> {
 	return parseHeadersFile(text);
 }
 
+function requiredEnv(envName: string, what: string): string {
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) throw invalidChunkStore(`${what} has an invalid environment variable name`);
+	const value = process.env[envName];
+	if (value === undefined) throw invalidChunkStore(`${what} needs environment variable ${envName}`);
+	if (/[\r\n]/.test(value)) throw invalidChunkStore(`${what} has an invalid value`);
+	return value;
+}
+
+function hasAuthorization(headers: Record<string, string>): boolean {
+	return Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
+}
+
+function sigV4Options(input: FileGenerationChunkStoreSpec["signing"]): SigV4SignerOptions | undefined {
+	if (input === undefined) return undefined;
+	if (typeof input !== "object" || input === null || Array.isArray(input)) throw invalidChunkStore("signing must be a plain object");
+	if (input.kind !== "sigv4") throw invalidChunkStore(`unsupported signing kind ${JSON.stringify(String(input.kind))}`);
+	for (const key of Object.keys(input)) if (!["kind", "region", "service", "accessKeyEnv", "secretKeyEnv", "sessionTokenEnv", "unsignedPayload"].includes(key)) throw invalidChunkStore(`signing has unknown field ${JSON.stringify(key)}`);
+	if (typeof input.region !== "string" || !input.region) throw invalidChunkStore("signing region must be non-empty");
+	if (input.service !== undefined && (typeof input.service !== "string" || !input.service)) throw invalidChunkStore("signing service must be non-empty");
+	if (input.unsignedPayload !== undefined && typeof input.unsignedPayload !== "boolean") throw invalidChunkStore("signing unsignedPayload must be boolean");
+	if (typeof input.accessKeyEnv !== "string" || typeof input.secretKeyEnv !== "string") throw invalidChunkStore("signing accessKeyEnv and secretKeyEnv must be environment variable names");
+	const accessKeyId = requiredEnv(input.accessKeyEnv, "signing access key");
+	const secretAccessKey = requiredEnv(input.secretKeyEnv, "signing secret key");
+	const out: SigV4SignerOptions = { accessKeyId, secretAccessKey, region: input.region, ...(input.service === undefined ? {} : { service: input.service }), ...(input.unsignedPayload === undefined ? {} : { unsignedPayload: input.unsignedPayload }) };
+	if (input.sessionTokenEnv !== undefined) {
+		if (typeof input.sessionTokenEnv !== "string") throw invalidChunkStore("signing sessionTokenEnv must be an environment variable name");
+		out.sessionToken = requiredEnv(input.sessionTokenEnv, "signing session token");
+	}
+	return out;
+}
+
 /** Build the external chunk-store options described by a worker-crossing file-generations spec. */
 export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSpec | undefined): { chunkStore?: HttpChunkStoreBackend; chunkStoreId?: string } {
 	if (spec === undefined) return {};
@@ -89,22 +121,20 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 		throw invalidChunkStore("baseUrl must be an absolute http(s) URL");
 	}
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw invalidChunkStore("baseUrl must be an absolute http(s) URL");
-	if (url.username || url.password) throw invalidChunkStore("baseUrl must not carry credentials; use headers or headerEnv");
+	if (url.username || url.password) throw invalidChunkStore("baseUrl must not carry credentials; use headers, headerEnv or signing");
 	const headers = headerRecord(spec.headers, "headers");
 	const envHeaders = headerRecord(spec.headerEnv, "headerEnv");
-	for (const [name, envName] of Object.entries(envHeaders)) {
-		if (!envName || envName.includes("=")) throw invalidChunkStore(`header ${name} has an invalid environment variable name`);
-		const value = process.env[envName];
-		if (value === undefined) throw invalidChunkStore(`header ${name} needs environment variable ${envName}`);
-		if (/[\r\n]/.test(value)) throw invalidChunkStore(`header ${name} has an invalid value`);
-		mergeHeaders(headers, { [name]: value });
-	}
+	for (const [name, envName] of Object.entries(envHeaders)) mergeHeaders(headers, { [name]: requiredEnv(envName, `header ${name}`) });
+	const signing = sigV4Options(spec.signing);
+	if (signing && hasAuthorization(headers)) throw invalidChunkStore("authorization is produced by SigV4 signing; remove the configured authorization header");
 	const headersFile = spec.headersFile;
 	let fileHeaders: Record<string, string> | undefined;
 	if (headersFile !== undefined) {
 		if (typeof headersFile !== "string" || !headersFile) throw invalidChunkStore("headersFile must be a non-empty path");
 		fileHeaders = readHeadersFileSync(headersFile);
-		mergeHeaders({ ...headers }, fileHeaders);
+		const initial = { ...headers };
+		mergeHeaders(initial, fileHeaders);
+		if (signing && hasAuthorization(initial)) throw invalidChunkStore("authorization is produced by SigV4 signing; remove the configured authorization header");
 	}
 	const headerProvider = headersFile === undefined
 		? (Object.keys(headers).length ? headers : undefined)
@@ -112,6 +142,7 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 			if (refresh) fileHeaders = await readHeadersFile(headersFile);
 			const out = { ...headers };
 			mergeHeaders(out, fileHeaders!);
+			if (signing && hasAuthorization(out)) throw invalidChunkStore("authorization is produced by SigV4 signing; remove the configured authorization header");
 			return out;
 		};
 	return {
@@ -120,6 +151,7 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 			...(spec.prefix === undefined ? {} : { prefix: spec.prefix }),
 			...(headerProvider ? { headers: headerProvider } : {}),
 			...(headersFile === undefined ? {} : { retryUnauthorized: true }),
+			...(signing === undefined ? {} : { fetchFn: sigV4Fetch(signing) }),
 			name: "file-generation-chunks-http",
 		}),
 		chunkStoreId: spec.id,

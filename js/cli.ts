@@ -13,7 +13,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
-import type { DiskSpec, FileGenerationDiskSpec, NetSpec } from "./core/devices.ts";
+import type { DiskSpec, FileGenerationChunkStoreSigV4Spec, FileGenerationDiskSpec, NetSpec } from "./core/devices.ts";
 import type { TailscaleEvent } from "./core/tailscale/client.ts";
 import type { DisplayMode } from "./core/display.ts";
 import type { InputState } from "./core/input.ts";
@@ -52,7 +52,8 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--data FILE [--data-template FILE.kwsparse.gz]]
        [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
          [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
-         [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]]]
+         [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
+         [--data-chunk-store-sigv4 REGION --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV]]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -151,6 +152,14 @@ worker-crossing spec.
 when the disk opens and again if object credentials are rejected, allowing an
 external agent to rotate object-store credentials without reopening the disk.
 Replace FILE atomically when rotating it.
+--data-chunk-store-sigv4 REGION signs object requests with AWS Signature
+Version 4. It needs --data-chunk-store-sigv4-access-key-env ENV and
+--data-chunk-store-sigv4-secret-key-env ENV; optional flags are
+--data-chunk-store-sigv4-session-token-env ENV and
+--data-chunk-store-sigv4-service SERVICE (default s3, also used for R2).
+--data-chunk-store-sigv4-unsigned-payload uses UNSIGNED-PAYLOAD over HTTPS,
+avoiding a second hash of large object bodies but removing them from the
+signature. Only environment variable names cross the worker boundary.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -567,6 +576,12 @@ const dataChunkStoreId = opt("data-chunk-store-id");
 const dataChunkStorePrefix = opt("data-chunk-store-prefix");
 const dataChunkStoreHeaderArgs = args.flatMap((a, i) => (a === "--data-chunk-store-header" ? [args[i + 1] ?? ""] : []));
 const dataChunkStoreHeadersFile = opt("data-chunk-store-headers-file");
+const dataChunkStoreSigv4Region = opt("data-chunk-store-sigv4");
+const dataChunkStoreSigv4AccessEnv = opt("data-chunk-store-sigv4-access-key-env");
+const dataChunkStoreSigv4SecretEnv = opt("data-chunk-store-sigv4-secret-key-env");
+const dataChunkStoreSigv4SessionEnv = opt("data-chunk-store-sigv4-session-token-env");
+const dataChunkStoreSigv4Service = opt("data-chunk-store-sigv4-service");
+const dataChunkStoreSigv4UnsignedPayload = flag("data-chunk-store-sigv4-unsigned-payload");
 const usesDataChunkStore = args.some((a) => a.startsWith("--data-chunk-store"));
 if (usesDataChunkStore && !dataGenerationsDir) {
 	process.stderr.write("[host] --data-chunk-store-* needs --data-generations DIR\n");
@@ -576,6 +591,20 @@ if (usesDataChunkStore && (!dataChunkStoreUrl || !dataChunkStoreId)) {
 	process.stderr.write("[host] --data-chunk-store-url URL and --data-chunk-store-id ID are required together\n");
 	process.exit(1);
 }
+const usesSigv4 = args.some((a) => a.startsWith("--data-chunk-store-sigv4"));
+if (usesSigv4 && (!dataChunkStoreSigv4Region || !dataChunkStoreSigv4AccessEnv || !dataChunkStoreSigv4SecretEnv)) {
+	process.stderr.write("[host] --data-chunk-store-sigv4 REGION, --data-chunk-store-sigv4-access-key-env ENV and --data-chunk-store-sigv4-secret-key-env ENV are required together\n");
+	process.exit(1);
+}
+const dataChunkStoreSigning: FileGenerationChunkStoreSigV4Spec | undefined = usesSigv4 ? {
+	kind: "sigv4",
+	region: dataChunkStoreSigv4Region!,
+	accessKeyEnv: dataChunkStoreSigv4AccessEnv!,
+	secretKeyEnv: dataChunkStoreSigv4SecretEnv!,
+	...(dataChunkStoreSigv4SessionEnv === undefined ? {} : { sessionTokenEnv: dataChunkStoreSigv4SessionEnv }),
+	...(dataChunkStoreSigv4Service === undefined ? {} : { service: dataChunkStoreSigv4Service }),
+	...(dataChunkStoreSigv4UnsignedPayload ? { unsignedPayload: true } : {}),
+} : undefined;
 const dataChunkStoreHeaderEnv: Record<string, string> = {};
 for (const raw of dataChunkStoreHeaderArgs) {
 	const eq = raw.indexOf("=");
@@ -594,6 +623,7 @@ const dataChunkStore: FileGenerationDiskSpec["chunkStore"] | undefined = dataChu
 	...(dataChunkStorePrefix === undefined ? {} : { prefix: dataChunkStorePrefix }),
 	...(Object.keys(dataChunkStoreHeaderEnv).length ? { headerEnv: dataChunkStoreHeaderEnv } : {}),
 	...(dataChunkStoreHeadersFile === undefined ? {} : { headersFile: dataChunkStoreHeadersFile }),
+	...(dataChunkStoreSigning === undefined ? {} : { signing: dataChunkStoreSigning }),
 } : undefined;
 if (dataChunkStore) {
 	try {
