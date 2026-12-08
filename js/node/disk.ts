@@ -39,6 +39,8 @@ function fileStamp(fd: number): string {
 
 /**
  * A disk image file, read and written in place (synchronous pread/pwrite).
+ * Flushes use Node's thread pool and complete asynchronously, so a slow
+ * fdatasync does not hold the vCPU thread that submitted it.
  *
  * Snapshots: a writable image's write generation lives in a sidecar file,
  * `<image>.kwsnap` ({"uid", "gen"}), created by the first snapshot that
@@ -60,6 +62,7 @@ export class FileDisk implements BlockDevice {
 	gen = 0;
 	uid?: string;
 	#sealed = true;
+	#pendingFlushes = new Set<Promise<void>>();
 
 	constructor(path: string, { readOnly = false }: { readOnly?: boolean } = {}) {
 		this.path = path;
@@ -100,15 +103,20 @@ export class FileDisk implements BlockDevice {
 		return { name: this.path, identity: `file uid=${this.uid ?? "-"} size=${this.size}`, gen: this.gen, stamp };
 	}
 
-	/** Sync the image, store the generation in the sidecar (created now if needed). */
+	/** Sync the image, then store the generation in the sidecar (created now if needed). */
 	snapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
+		let done: Promise<void> = Promise.resolve();
 		if (!this.readOnly) {
-			this.flush();
 			this.uid ??= randomBytes(16).toString("hex");
-			this.#writeSidecar(this.gen);
+			const gen = this.gen;
+			done = this.flush().then(() => {
+				// The kernel may have resumed and written meanwhile. That write has
+				// already stored its newer generation; never overwrite it backwards.
+				if (this.gen === gen) this.#writeSidecar(gen);
+			});
 			this.#sealed = true;
 		}
-		return { state: this.snapshotState(), done: Promise.resolve() };
+		return { state: this.snapshotState(), done };
 	}
 
 	get flushSeq(): number {
@@ -129,6 +137,12 @@ export class FileDisk implements BlockDevice {
 		return { kind: "fd", fd: this.fd };
 	}
 
+	/** Flush operations in flight, for KernelInstance.settled(). */
+	get saving(): Promise<void> | null {
+		if (!this.#pendingFlushes.size) return null;
+		return Promise.all([...this.#pendingFlushes]).then(() => undefined);
+	}
+
 	read(off: number, views: Uint8Array[]): void {
 		readFd(this.fd, off, views);
 	}
@@ -146,10 +160,19 @@ export class FileDisk implements BlockDevice {
 		}
 	}
 
-	flush(): void {
+	flush(): Promise<void> {
 		const seq = this.flushes.begin();
-		fs.fdatasyncSync(this.fd);
-		this.flushes.done(seq);
+		const pending = new Promise<void>((resolve, reject) => {
+			fs.fdatasync(this.fd, (err) => {
+				if (err) return reject(err);
+				this.flushes.done(seq);
+				resolve();
+			});
+		});
+		this.#pendingFlushes.add(pending);
+		const clear = () => { this.#pendingFlushes.delete(pending); };
+		pending.then(clear, clear);
+		return pending;
 	}
 
 	close(): void {

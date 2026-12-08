@@ -461,8 +461,12 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 			d.write(B, [fill(3)]);
 			const mark = d.flushSeq;
 			const synced = d.whenFlushed(mark);
-			d.flush();
+			const flushing = d.flush();
+			assert.ok(flushing instanceof Promise, "fdatasync is submitted to the host thread pool");
+			assert.ok(d.saving instanceof Promise, "settled() can wait for the flush");
+			await flushing;
 			await synced;
+			assert.equal(d.saving, null);
 			assert.equal(d.flushSeq, mark + 1);
 		} finally {
 			d.close();
@@ -637,7 +641,7 @@ test("snapshots: snapshotDiskMismatch names the disk that is missing, extra, ano
 	assert.match(snapshotDiskMismatch(saved, [{ size: B, read: () => {}, write: () => {} }, disk("b", 2)])!, /^disk wda cannot be checked/);
 });
 
-test("snapshots: FileDisk keeps its write generation in a sidecar file once a snapshot included it", () => {
+test("snapshots: FileDisk keeps its write generation in a sidecar file once a snapshot included it", async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
 	try {
 		const file = path.join(dir, "disk.img");
@@ -646,7 +650,9 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		d.write(0, [fill(1)]);
 		assert.equal(d.gen, 1);
 		assert.equal(fs.existsSync(`${file}.kwsnap`), false, "no sidecar before a snapshot");
-		const s1 = d.snapshotSeal().state;
+		const seal1 = d.snapshotSeal();
+		const s1 = seal1.state;
+		await seal1.done;
 		const side = () => JSON.parse(fs.readFileSync(`${file}.kwsnap`, "utf8")) as { uid: string; gen: number };
 		assert.deepEqual(side(), { uid: d.uid, gen: 1 });
 		// Fail the metadata write twice, then let the same write succeed.
@@ -674,7 +680,9 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		const d2 = new FileDisk(file);
 		assert.equal(d2.gen, 2);
 		assert.match(snapshotDiskMismatch([s1], [d2])!, /written after the snapshot \(generation 2, the snapshot has 1\)/);
-		const s2 = d2.snapshotSeal().state;
+		const seal2 = d2.snapshotSeal();
+		const s2 = seal2.state;
+		await seal2.done;
 		d2.close();
 		const d3 = new FileDisk(file);
 		assert.equal(snapshotDiskMismatch([s2], [d3]), null, "unchanged since the seal");
