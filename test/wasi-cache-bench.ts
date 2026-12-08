@@ -38,7 +38,7 @@ function moduleWithFunctions(count: number): Uint8Array {
 }
 
 function stats(): WasiExecStats {
-	return { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0, busyMs: 0 };
+	return { started: 0, running: 0, threads: 0, failed: 0, rejected: 0, failureCodes: {}, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0, busyMs: 0 };
 }
 
 function median(xs: number[]): number {
