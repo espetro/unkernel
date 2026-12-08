@@ -40,6 +40,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #27 — wasi: measure module cache reuse](https://github.com/espetro/unkernel/pull/27) | New WASI-productization issue (draft 4.7) | Observability slice. 3/3 focused cache tests; direct-compile versus cache-hit measurements in PR; no behavior/cache-policy change |
 | [PR #28 — disk: collect garbage from file overlay generations](https://github.com/espetro/unkernel/pull/28) | New disk-generations issue (draft 4.3) | Lifecycle/reclaim slice stacked on PR #20. 38/38 focused storage tests; strict corrupt-catalog refusal; scan/reclaim/delete measurements in PR |
 | [PR #29 — disk: compact file overlay batch checkpoints](https://github.com/espetro/unkernel/pull/29) | New disk-generations issue (draft 4.3) | Batch-checkpoint compaction slice stacked on PR #28. 41/41 focused storage tests; open median improved 3.66 ms to 0.12 ms in the PR benchmark; GC composition measured |
+| [PR #30 — sdk: add guest file transfer helpers](https://github.com/espetro/unkernel/pull/30) | [#41](https://github.com/pithings/unkernel/issues/41), upload/download files in the guest | Implementation-ready first slice. 7/7 focused tests; root/web typechecks and packaging-validated build pass; helper-layer overhead and memory-boundary measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -61,6 +62,7 @@ Common validation blocker: this VM lacks the gitignored `vendor/build/bundle/unk
 | [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open | Addressed by PR #23, pending owner review; stacked on PR #13 only for a clean Node 26 test baseline |
 | [#119](https://github.com/pithings/unkernel/issues/119) `--disk-size` for new data images | Open | Addressed by PR #24, pending owner review; guest growfs validation remains real-kernel blocked |
 | [#169](https://github.com/pithings/unkernel/issues/169) browser-compatible WebSocket client | Open | Addressed by PR #25, pending owner review; real-kernel end-to-end validation remains kernel-bundle blocked |
+| [#41](https://github.com/pithings/unkernel/issues/41) upload/download files in the guest | Open | Addressed as a buffered small-file SDK slice by PR #30, pending owner review; streaming/large-file transfer and real-kernel validation remain follow-up work |
 | [#132](https://github.com/pithings/unkernel/issues/132) official MCP server | Open | Alpha addressed by PR #15, pending owner review |
 | [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
 | [#100](https://github.com/pithings/unkernel/issues/100) native x86-64 frontend | Open | XXL; not recommended as a near-term ROI item |
@@ -365,7 +367,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 ## 6. Recommended review/publication order
 
 1. Test correctness prerequisite: PR #13.
-2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169).
+2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30 (#41).
 3. Agent validation infrastructure: PR #4.
 4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28 and #29.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
