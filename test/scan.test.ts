@@ -141,6 +141,53 @@ test("FastAPI and Pydantic do not become a false pyscriptc native-compile promis
 	}
 });
 
+test("Pydantic v2 constraints produce native-core evidence without promising compiler migration", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "pydantic>=2\n");
+		writeFileSync(path.join(dir, "models.py"), "from pydantic import BaseModel\n\nclass Item(BaseModel):\n    name: str\n");
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN206"), JSON.stringify(report.diagnostics));
+		assert.equal(route(report, "pyscriptc").fit, "fallback");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Pydantic v1 and open lower bounds stay distinct instead of becoming v2 evidence", async () => {
+	const v1Dir = tempdir();
+	const openDir = tempdir();
+	try {
+		writeFileSync(path.join(v1Dir, "requirements.txt"), "pydantic<2\n");
+		writeFileSync(path.join(v1Dir, "models.py"), "from pydantic import BaseModel\n");
+		const v1Report = await scanWorkload(v1Dir);
+		assert.ok(codes(v1Report).includes("UKSCAN207"), JSON.stringify(v1Report.diagnostics));
+		assert.ok(!codes(v1Report).includes("UKSCAN206"));
+
+		writeFileSync(path.join(openDir, "requirements.txt"), "pydantic>=1\n");
+		writeFileSync(path.join(openDir, "models.py"), "from pydantic import BaseModel\n");
+		const openReport = await scanWorkload(openDir);
+		assert.ok(!codes(openReport).includes("UKSCAN206"), JSON.stringify(openReport.diagnostics));
+		assert.ok(!codes(openReport).includes("UKSCAN207"));
+	} finally {
+		rmSync(v1Dir, { recursive: true, force: true });
+		rmSync(openDir, { recursive: true, force: true });
+	}
+});
+
+test("pyproject project metadata is not mistaken for a dependency", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "pyproject.toml"), `[project]\nname = "pydantic"\nversion = "0.1.0"\ndependencies = []\n`);
+		const report = await scanWorkload(dir);
+		assert.ok(!codes(report).includes("UKSCAN202"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN206"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("an explicit linux/arm64 Dockerfile routes toward unkernel with architecture evidence", async () => {
 	const dir = tempdir();
 	try {
