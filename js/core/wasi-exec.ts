@@ -120,6 +120,12 @@ export interface WasiExecStats {
 	/** Modules kwwasi sent (it sends none the host has), and compiled modules kept. */
 	received: number;
 	cached: number;
+	/** Settled module-identity lookups and hits (a hit needs no module bytes from kwwasi). */
+	moduleLookups: number;
+	moduleHits: number;
+	/** compile() calls after module bytes arrived, and hits of the same bytes already compiled. */
+	compileLookups: number;
+	compileHits: number;
 	/** Worker threads alive (running a program or idle), and the idle ones. */
 	workers: number;
 	idle: number;
@@ -228,7 +234,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const maxModule = opts.maxModuleBytes ?? 256 << 20;
 	const busy = new Busy();
 	const stats: WasiExecStats = {
-		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
+		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0,
 		get busyMs() { return busy.ms(); },
 	};
 	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
@@ -397,7 +403,8 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
  * Bounded by count and bytes, least recently used first; at most
  * ID_LIMIT identities.
  */
-class ModuleCache {
+/** @internal Exported for focused unit tests; not part of the package entrypoints. */
+export class ModuleCache {
 	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
 	#bytes = 0;
 	#ids = new Map<string, Promise<string | undefined>>();
@@ -421,6 +428,7 @@ class ModuleCache {
 	 * for that one.
 	 */
 	async acquire(id: string): Promise<{ module: Compiled } | { claim: (key: string | undefined) => void }> {
+		this.#stats.moduleLookups++;
 		for (;;) {
 			const p = this.#ids.get(id);
 			if (!p) {
@@ -443,7 +451,10 @@ class ModuleCache {
 			const key = await p;
 			const e = key ? this.#touch(key) : undefined;
 			const module = e && (await e.module.catch(() => undefined));
-			if (module) return { module };
+			if (module) {
+				this.#stats.moduleHits++;
+				return { module };
+			}
 			if (this.#ids.get(id) === p) this.#ids.delete(id);
 		}
 	}
@@ -459,12 +470,16 @@ class ModuleCache {
 
 	/** Compile `bytes`, or share the module compiled from the same bytes. */
 	async compile(bytes: Uint8Array): Promise<{ key: string; module: Promise<Compiled> }> {
+		this.#stats.compileLookups++;
 		const subtle = globalThis.crypto?.subtle;
 		const key = subtle
 			? Array.from(new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource)), (b) => b.toString(16).padStart(2, "0")).join("")
 			: `#${++this.#serial}`;
 		const had = this.#touch(key);
-		if (had) return { key, module: had.module };
+		if (had) {
+			this.#stats.compileHits++;
+			return { key, module: had.module };
+		}
 		let memory: MemoryImport | undefined;
 		try {
 			memory = importedMemory(bytes);
