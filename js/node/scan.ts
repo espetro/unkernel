@@ -67,6 +67,10 @@ interface Facts {
 		fastapi: boolean;
 		pydantic: boolean;
 		pydanticVersion: "v1" | "v2" | "unknown";
+		fastapiFeatures: string[];
+		pydanticFeatures: string[];
+		fastapiStaticRoutes: boolean;
+		pydanticStaticModels: boolean;
 		nativeDependencies: string[];
 	};
 	elf?: { machine: string; executableType: number; dynamic: boolean };
@@ -77,6 +81,23 @@ interface Facts {
 const ROUTE_ORDER: ScanRoute[] = ["unkernel", "host-wasi", "bolo", "scriptc", "pyscriptc", "remote-native"];
 const NATIVE_NODE_DEPS = new Set(["sharp", "sqlite3", "better-sqlite3", "bcrypt", "canvas", "node-gyp", "node-sass", "grpc", "sqlite", "lmdb", "level", "re2"]);
 const NATIVE_PYTHON_DEPS = new Set(["numpy", "scipy", "pandas", "cryptography", "psycopg", "psycopg2", "psycopg2-binary", "pillow", "lxml", "uvloop", "orjson", "pydantic-core", "pyarrow", "torch", "tensorflow"]);
+const FASTAPI_REVIEW_FEATURES: Array<[string, RegExp]> = [
+	["dependency injection", /\b(?:Depends|Security)\s*\(/],
+	["background tasks", /\bBackgroundTasks\b/],
+	["websockets", /\bWebSocket\b/],
+	["uploads or forms", /\b(?:UploadFile|Form)\s*(?:\(|,|\])/],
+	["middleware", /\.middleware\s*\(|\bMiddleware\b/],
+	["router composition", /\binclude_router\s*\(/],
+	["custom exception handlers", /\.exception_handler\s*\(|@\w+\.exception_handler\b/],
+	["custom route classes", /\bAPIRoute\b/],
+];
+const PYDANTIC_REVIEW_FEATURES: Array<[string, RegExp]> = [
+	["dynamic model construction", /\b(?:create_model|TypeAdapter)\s*\(/],
+	["custom validators", /\b(?:field_validator|model_validator|validator|root_validator)\s*\(/],
+	["computed fields", /\bcomputed_field\b/],
+	["model configuration", /\b(?:model_config|ConfigDict)\b/],
+	["generic models", /\b(?:GenericModel|BaseModel\s*\[)/],
+];
 const MACHINE_NAMES: Record<number, string> = {
 	3: "i386",
 	40: "arm",
@@ -339,13 +360,26 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const pyFiles = files.filter((f) => f.endsWith(".py"));
 	let annotatedLines = 0;
 	let importsFastapi = false, importsPydantic = false, networkEvidence = false;
+	let fastapiStaticRoutes = false, pydanticStaticModels = false;
+	const fastapiFeatures = new Set<string>();
+	const pydanticFeatures = new Set<string>();
 	for (const file of pyFiles) {
 		const srcBuf = await readLimited(file, facts, maxBytes);
 		if (!srcBuf) break;
 		const src = srcBuf.toString("utf8");
-		if (/^\s*(?:from\s+fastapi|import\s+fastapi)\b/m.test(src)) importsFastapi = true;
-		if (/^\s*(?:from\s+pydantic|import\s+pydantic)\b/m.test(src)) importsPydantic = true;
+		const importsFastapiHere = /^\s*(?:from\s+fastapi|import\s+fastapi)\b/m.test(src);
+		const importsPydanticHere = /^\s*(?:from\s+pydantic|import\s+pydantic)\b/m.test(src);
+		if (importsFastapiHere) importsFastapi = true;
+		if (importsPydanticHere) importsPydantic = true;
 		if (/^\s*(?:from\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette)|import\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette))\b/m.test(src)) networkEvidence = true;
+		if (/@\w+\.(?:get|post|put|delete|patch|options|head|trace)\s*\(/.test(src) && /(?:async\s+)?def\s+\w+\([^)]*\)\s*->/.test(src)) fastapiStaticRoutes = true;
+		if (/class\s+\w+\s*\(\s*BaseModel\s*\)/.test(src) && /^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/m.test(src)) pydanticStaticModels = true;
+		if (importsFastapiHere) {
+			for (const [feature, pattern] of FASTAPI_REVIEW_FEATURES) if (pattern.test(src)) fastapiFeatures.add(feature);
+		}
+		if (importsPydanticHere) {
+			for (const [feature, pattern] of PYDANTIC_REVIEW_FEATURES) if (pattern.test(src)) pydanticFeatures.add(feature);
+		}
 		for (const line of src.split(/\r?\n/)) {
 			if (/^\s*(?:async\s+)?def\s+\w+\([^)]*(?::|\)\s*->)|^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/.test(line)) annotatedLines++;
 		}
@@ -357,13 +391,23 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const directNativeDependencies = [...new Set(requirementsParsed.map((req) => req.name).filter((name) => NATIVE_PYTHON_DEPS.has(name)))].sort();
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !directNativeDependencies.includes(name));
 	const nativeDependencies = [...new Set([...directNativeDependencies, ...transitiveNativeDependencies])].sort();
-	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, pydanticVersion, nativeDependencies };
+	const fastapiFeatureList = [...fastapiFeatures].sort();
+	const pydanticFeatureList = [...pydanticFeatures].sort();
+	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, pydanticVersion, fastapiFeatures: fastapiFeatureList, pydanticFeatures: pydanticFeatureList, fastapiStaticRoutes, pydanticStaticModels, nativeDependencies };
 	diag(facts, "UKSCAN201", "info", "python", "Python project detected");
 	if (facts.pythonProject.typedEvidence) diag(facts, "UKSCAN203", "info", "python", "type-annotation evidence found; pyscriptc migration can be evaluated on a narrowed typed core");
 	if (fastapi || pydantic) {
-		const versionHint = pydanticVersion === "unknown" ? "resolve the exact versions: " : "";
-		diag(facts, "UKSCAN202", "warning", "python", "FastAPI/Pydantic usage detected", `${versionHint}pydantic v2 uses native pydantic-core, so do not expect wholesale pyscriptc native compilation. Prefer a narrow pyscriptc core plus a routing/validation compatibility layer, or run unmodified CPython under unkernel/remote-native`);
+		const versionHint = pydanticVersion === "v2" ? "pydantic v2 uses native pydantic-core" : pydanticVersion === "v1" ? "even pydantic v1 remains dynamic Python" : "resolve the exact versions first; pydantic v2 uses native pydantic-core";
+		diag(facts, "UKSCAN202", "warning", "python", "FastAPI/Pydantic usage detected", `${versionHint}, so do not expect wholesale pyscriptc native compilation. Prefer a narrow pyscriptc core plus generated routing/validation, or run unmodified CPython under unkernel/remote-native`);
 	}
+	if (fastapiStaticRoutes || pydanticStaticModels) {
+		const staticEvidence: string[] = [];
+		if (fastapiStaticRoutes) staticEvidence.push("typed route declarations");
+		if (pydanticStaticModels) staticEvidence.push("typed BaseModel-shaped models");
+		diag(facts, "UKSCAN209", "info", "python", `static FastAPI/Pydantic migration syntax evidence detected: ${staticEvidence.join(" and ")}`, "this is input evidence for a future generated router/validator migration path, not evidence that the framework itself compiles natively");
+	}
+	if (fastapiFeatureList.length) diag(facts, "UKSCAN210", "warning", "python", `FastAPI runtime feature evidence: ${fastapiFeatureList.join(", ")}`, "these features need explicit migration review or adapters; a source generator should cover simple typed route declarations before framework runtime machinery");
+	if (pydanticFeatureList.length) diag(facts, "UKSCAN211", "warning", "python", `Pydantic validation feature evidence: ${pydanticFeatureList.join(", ")}`, "these features need explicit migration review; generated validators should start with constrained dataclass-shaped models rather than promising full Pydantic semantics");
 	if (pydanticVersion === "v2") diag(facts, "UKSCAN206", "warning", "python", "Pydantic v2/native-core dependency evidence detected", "direct compiler migration must isolate or replace the validation layer; unkernel aarch64 Linux or remote-native preserves the existing dependency chain");
 	else if (pydanticVersion === "v1") diag(facts, "UKSCAN207", "info", "python", "Pydantic v1 constraint evidence detected", "v1 avoids pydantic-core but remains dynamic Python; evaluate a narrow typed pyscriptc core rather than assuming framework compilation");
 	if (directNativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${directNativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
@@ -624,7 +668,9 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 		let pyscriptcFit: ScanFit = "fallback";
 		let pyscriptcReason = "insufficient typed subset evidence";
 		if (py.fastapi || py.pydantic) {
-			pyscriptcReason = "FastAPI/Pydantic use native pydantic-core; compile a narrow typed core rather than the framework wholesale";
+			const pydanticBoundary = py.pydanticVersion === "v2" ? "native pydantic-core" : "dynamic framework/model machinery";
+			const migrationEvidence = py.fastapiStaticRoutes || py.pydanticStaticModels ? "; static route/model syntax is migration-codegen evidence" : "";
+			pyscriptcReason = `FastAPI/Pydantic imply ${pydanticBoundary}; compile a narrow typed core rather than the framework wholesale${migrationEvidence}`;
 		} else if (nativeRisk) {
 			pyscriptcReason = "native compiled dependencies block direct compilation";
 		} else if (py.typedEvidence) {
