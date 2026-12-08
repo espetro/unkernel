@@ -228,7 +228,7 @@ Add explicit opt-in CLI/API surface, browser/Node smoke matrix, module-cache met
 - browser support matrix.
 ```
 
-Status: not implemented; real kernel/browser validation is blocked here.
+Status: observability slice implemented in fork PR #27: module identity and compile-cache hit rates are counted and printed by `--wasi --stats`, with focused tests and compile-avoidance measurements. Remaining work: structured failure taxonomy, browser/Node smoke matrix, snapshot-behavior documentation/tests, and real-kernel validation.
 
 ### 4.8 Host-job pump/driver abstraction
 
@@ -369,7 +369,8 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
-8. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
+8. WASI observability PR #27 as a narrow productization slice.
+9. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
 
 ## 7. Explicitly blocked rather than silently done
 
