@@ -69,3 +69,21 @@ test("nudges: detached at once, except in SpiderMonkey (Firefox), whose collecti
 		else delete (globalThis as { navigator?: unknown }).navigator;
 	}
 });
+
+test("caps: an embedder that disallows synchronous wasm compilation gets no JIT", () => {
+	const realModule = WebAssembly.Module;
+	const logs: string[] = [];
+	Object.defineProperty(WebAssembly, "Module", {
+		value: function (): never { throw new Error("Wasm code generation disallowed by embedder"); },
+		configurable: true,
+	});
+	try {
+		const jit = new JitHost({ memory: () => new WebAssembly.Memory({ initial: 1 }), memory64: () => false, log: (m) => logs.push(m) });
+		jit.attach({ __indirect_function_table: new WebAssembly.Table({ element: "anyfunc", initial: 1 }) });
+		assert.equal(jit.stats.enabled, false);
+		assert.equal(jit.caps(), 0);
+		assert.equal(jit.stats.failed, 0, "the one probe failure is not a per-block compile failure");
+	} finally {
+		Object.defineProperty(WebAssembly, "Module", { value: realModule, configurable: true });
+	}
+});
