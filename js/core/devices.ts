@@ -100,6 +100,21 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
+/** Serializable external chunk storage for a file-generation catalog. */
+export interface FileGenerationChunkStoreSpec {
+	kind: "http";
+	/** Stable non-secret catalog binding id (chunkStoreId), required so reopening cannot silently use another backend. */
+	id: string;
+	/** Endpoint prefix under which chunk objects live; see HttpChunkStoreBackend. */
+	baseUrl: string;
+	/** Object key prefix inside the endpoint, default "unkernel/chunks". */
+	prefix?: string;
+	/** Static authorization/proxy headers. Prefer headerEnv for secrets in Node so values do not cross as spec data. */
+	headers?: Record<string, string>;
+	/** Node: header name to environment variable name. Missing variables fail the open without exposing values. */
+	headerEnv?: Record<string, string>;
+}
+
 /** A Node data disk seeded once from a template, whose writes persist in a file-backed overlay generation catalog. */
 export interface FileGenerationDiskSpec extends SpecCommon {
 	kind: "file-generations";
@@ -111,6 +126,8 @@ export interface FileGenerationDiskSpec extends SpecCommon {
 	template: Uint8Array | "bundled";
 	/** Keep this run's writes in memory instead of a new catalog generation. */
 	snapshot?: boolean;
+	/** External object storage for generation chunks. Metadata and batch manifests remain local files. */
+	chunkStore?: FileGenerationChunkStoreSpec;
 }
 
 export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | FileGenerationDiskSpec;

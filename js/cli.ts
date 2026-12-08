@@ -13,7 +13,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
-import type { DiskSpec, NetSpec } from "./core/devices.ts";
+import type { DiskSpec, FileGenerationDiskSpec, NetSpec } from "./core/devices.ts";
 import type { TailscaleEvent } from "./core/tailscale/client.ts";
 import type { DisplayMode } from "./core/display.ts";
 import type { InputState } from "./core/input.ts";
@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -50,7 +50,9 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]]
+       [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
+         [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
+         [--data-chunk-store-header HEADER=ENVVAR]...]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -136,6 +138,15 @@ writer holds its advisory lock until close/exit; fork, rewind, flatten and
 collect generations with the SDK's file-overlay functions.
 --snapshot keeps this boot's writes in memory without writing a generation.
 It cannot be combined with --data.
+
+--data-chunk-store-url URL stores the catalog's content-addressed chunk bytes
+in an HTTP object endpoint while catalog metadata and batch manifests stay in DIR.
+--data-chunk-store-id ID is required with it: a stable, non-secret binding id
+that makes reopening with another backend fail instead of splitting chunks.
+--data-chunk-store-prefix overrides the object key prefix.
+--data-chunk-store-header HEADER=ENVVAR (repeatable) reads a header value from
+ENVVAR when the disk opens, so the secret is not part of the command or the
+worker-crossing spec.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -547,6 +558,37 @@ for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
 const dataGenerationsDir = opt("data-generations");
 const dataGeneration = opt("data-generation", "main") ?? "main";
+const dataChunkStoreUrl = opt("data-chunk-store-url");
+const dataChunkStoreId = opt("data-chunk-store-id");
+const dataChunkStorePrefix = opt("data-chunk-store-prefix");
+const dataChunkStoreHeaderArgs = args.flatMap((a, i) => (a === "--data-chunk-store-header" ? [args[i + 1] ?? ""] : []));
+const usesDataChunkStore = args.some((a) => a.startsWith("--data-chunk-store"));
+if (usesDataChunkStore && !dataGenerationsDir) {
+	process.stderr.write("[host] --data-chunk-store-* needs --data-generations DIR\n");
+	process.exit(1);
+}
+if (usesDataChunkStore && (!dataChunkStoreUrl || !dataChunkStoreId)) {
+	process.stderr.write("[host] --data-chunk-store-url URL and --data-chunk-store-id ID are required together\n");
+	process.exit(1);
+}
+const dataChunkStoreHeaderEnv: Record<string, string> = {};
+for (const raw of dataChunkStoreHeaderArgs) {
+	const eq = raw.indexOf("=");
+	const header = raw.slice(0, eq);
+	const envName = raw.slice(eq + 1);
+	if (eq <= 0 || !envName || Object.prototype.hasOwnProperty.call(dataChunkStoreHeaderEnv, header)) {
+		process.stderr.write("[host] --data-chunk-store-header HEADER=ENVVAR (unique HEADER)\n");
+		process.exit(1);
+	}
+	dataChunkStoreHeaderEnv[header] = envName;
+}
+const dataChunkStore: FileGenerationDiskSpec["chunkStore"] | undefined = dataChunkStoreUrl && dataChunkStoreId ? {
+	kind: "http",
+	id: dataChunkStoreId,
+	baseUrl: dataChunkStoreUrl,
+	...(dataChunkStorePrefix === undefined ? {} : { prefix: dataChunkStorePrefix }),
+	...(Object.keys(dataChunkStoreHeaderEnv).length ? { headerEnv: dataChunkStoreHeaderEnv } : {}),
+} : undefined;
 if (dataPath && dataGenerationsDir) {
 	process.stderr.write("[host] --data and --data-generations are alternative data-disk formats; choose one\n");
 	process.exit(1);
@@ -558,11 +600,11 @@ if (!dataGenerationsDir && args.includes("--data-generation")) {
 if (dataGenerationsDir) {
 	const template = resolveDataTemplate("--data-generations").bytes;
 	if (worker) {
-		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot") });
+		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), ...(dataChunkStore === undefined ? {} : { chunkStore: dataChunkStore }) });
 	} else {
 		let opened;
 		try {
-			opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`) });
+			opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`), ...fileGenerationChunkStoreOptions(dataChunkStore) });
 		} catch (e) {
 			if (typeof e === "object" && e !== null && "code" in e && e.code === "ELOCKED") {
 				process.stderr.write(`[host] data disk: ${(e as unknown as Error).message}\n`);
@@ -574,6 +616,7 @@ if (dataGenerationsDir) {
 		if (opened.created) process.stderr.write(`[host] data disk: created generation catalog ${dataGenerationsDir} with generation ${dataGeneration}\n`);
 	}
 	process.stderr.write(`[host] data disk: generation ${dataGeneration} in ${dataGenerationsDir} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
+	if (dataChunkStore) process.stderr.write("[host] data disk: chunk bytes use the configured external HTTP object store\n");
 }
 if (dataPath) {
 	if (!existsSync(dataPath)) {
