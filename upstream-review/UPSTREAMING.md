@@ -311,7 +311,7 @@ Extract or specify the minimal host-job request/completion pattern, with a delay
 - delayed completion, error, cancellation, and close fixtures pass.
 ```
 
-Status: not implemented; overlaps the workerd wedge and needs runtime reproduction design first.
+Status: opt-in waitAsync guard implemented in PR #52; real workerd reproduction and any host-job pump abstraction remain open.
 
 ### 4.9 Slim distribution profiles
 
@@ -439,6 +439,6 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 - Modified-kernel validation: still blocked because this VM has the release binary but not the kernel/toolchain source build needed for changed kernels.
 - Browser validation: intentionally not run without being asked.
 - Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): missing modified-kernel toolchain/validation.
-- workerd wakeup reproduction: needs a credible workerd harness/environment.
+- workerd wakeup reproduction: PR #52 supplies the opt-in guard, but still needs a credible workerd harness/environment.
 - iPadOS and Android/GPU reproductions: need the affected browsers/devices.
 - x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
