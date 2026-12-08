@@ -24,10 +24,11 @@
 //                  from the kernel bundle's unkernel.datadisk template or
 //                  bytes; the page's /data, openDataDisk())
 //   net    a NetStack over a backend: "direct" (Node: host sockets, the
-//          CLI's default) or "wisp" (a Wisp server; everywhere, with
-//          `routes` answered by fetch(), net-fetch.ts), optionally with
-//          `tailscale`: a Tailscale node as a layer-3 tunnel beside the
-//          backend (tailscale/client.ts, imported only then, on the
+//          CLI's default), "wisp" (a Wisp server; everywhere, with `routes`
+//          answered by fetch(), net-fetch.ts) or, internal to worker mode,
+//          "owner" (a custom NetBackend proxied from the owner, net-proxy.ts).
+//          Optionally with `tailscale`: a Tailscale node as a layer-3
+//          tunnel beside the backend (tailscale/client.ts, imported only then, on the
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
@@ -109,7 +110,9 @@ export interface NetSpec extends SpecCommon {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
-		};
+		}
+		/** @internal Worker mode with a NetBackend object on the owner: which optional methods it has. */
+		| { kind: "owner"; udp?: boolean; ping?: boolean };
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
 	mtu?: number;

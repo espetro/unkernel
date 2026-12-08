@@ -394,7 +394,12 @@ method its UDP), so you can write your own backend; `directBackend()` and
 no half-close ([Known limits](#-known-limits)); `wispBackend(servers, {
 lookup })` takes a resolver of your own, such as DNS over HTTPS, for real
 addresses. With `hostLoopback` in the network spec, the guest reaches the
-host's 127.0.0.1 at the gateway, 10.0.2.2.
+host's 127.0.0.1 at the gateway, 10.0.2.2. A custom backend also works with
+`worker: true`: it stays on the calling thread and the worker proxies its
+connections, half-close, pause/resume, UDP, DNS and ping. The backend's
+`connect`/`udp` address carries the packet's `sourceHost` and `sourcePort`
+when NetStack knows them; those are guest-controlled routing hints, not a
+trusted process identity.
 
 ```js
 const net = fetchRoutes(wispBackend("wss://wisp.example/"), {
@@ -939,10 +944,11 @@ const vm = await createKernel({
 ```
 
 The kernel runs in a worker thread or Web Worker, with the same API. Disks
-and the network are given as specs, which the worker builds: `{ kind:
+and network specs are given as plain data, which the worker builds: `{ kind:
 "file", path }` on Node, `{ kind: "http", url }` and `{ kind: "data",
-template: "bundled" }` in browsers. Input and frames go through shared
-memory when it is available (`vm.transport` says). This mode is
+template: "bundled" }` in browsers. A custom NetBackend object works too: it
+stays on the calling thread and is proxied to the worker. Input and frames
+go through shared memory when it is available (`vm.transport` says). This mode is
 experimental. An inline kernel runs on your thread, so a busy guest and
 your code take turns; a kernel in a worker runs in parallel with them. On
 Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later

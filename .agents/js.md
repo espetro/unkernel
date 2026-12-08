@@ -2300,7 +2300,18 @@ parts that are easy to get wrong.
   scaling, flow control, go-back-N retransmit, FIN, RST) and UDP flows.
   Each TCP connection goes to a backend (any object with `connect` and
   `lookup`), each UDP flow to its optional `udp`. `net` may also be a spec
-  (Worker mode).
+  (Worker mode). The backend's address carries the packet's source address
+  and port (`sourceHost`, `sourcePort`) when NetStack knows them; the guest
+  controls them, so they are routing hints, not a trusted identity.
+- Worker mode accepts a NetBackend object too: it stays on the owner and
+  `net-proxy.ts` proxies connect/write/end/destroy/pause/resume, UDP, DNS,
+  ping and close over the kernel worker channel. Payloads are copied once
+  at the API boundary and transferred (the input frame cannot be detached).
+  Guest-to-owner flow control uses the real connection's buffered bytes
+  reported with the write sequence they cover; owner-to-guest data is
+  numbered, acknowledged after delivery, and the owner pauses the real
+  connection at 256 KiB outstanding (resuming below 128 KiB or when the
+  worker's own pause lifts). `end()` is forwarded, unlike Wisp v1/v2.
 - The stack answers pings to the gateway and DNS addresses itself; an echo
   request to another host (not one a tunnel routes: that goes to the
   tunnel, net-tunnel.ts) goes to the backend's optional `ping` (3 s, at
