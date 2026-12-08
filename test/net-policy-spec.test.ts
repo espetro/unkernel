@@ -24,13 +24,14 @@ import { mkStack, udp, until } from "./net-helpers.ts";
 
 function fakeInner(answers: Record<string, string[]> = {}) {
 	const lookups: string[] = [];
-	const conns: { host: string; port: number; ev: NetConnectionEvents }[] = [];
+	const conns: { host: string; port: number; ev: NetConnectionEvents; destroyed: boolean }[] = [];
 	const udps: { host: string; port: number; ev: NetDatagramEvents }[] = [];
 	const backend: NetBackend = {
 		connect({ host, port }, ev) {
-			conns.push({ host, port, ev });
+			const conn = { host, port, ev, destroyed: false };
+			conns.push(conn);
 			queueMicrotask(() => ev.onConnect());
-			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+			return { write() {}, end() {}, destroy() { conn.destroyed = true; }, pause() {}, resume() {}, buffered: 0 };
 		},
 		udp({ host, port }, ev) {
 			udps.push({ host, port, ev });
@@ -282,6 +283,39 @@ test("update replaces future decisions with a new generation/fingerprint and emi
 	assert.equal(pb.generation, 2, "a rejected replacement leaves the active policy unchanged");
 });
 
+
+
+test("update can pin existing flows or terminate ones the replacement denies", async () => {
+	const spec = baseSpec([{ name: "direct", decision: "allow", match: { cidrs: ["192.0.2.0/24"], ports: [22] } }]);
+	{
+		const inner = fakeInner();
+		const pb = declarativePolicyBackend(inner.backend, spec, { sniff: {} });
+		const flow = connect(pb, "192.0.2.20", 22);
+		await until(() => inner.conns.length === 1);
+		pb.update(baseSpec([]));
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(flow.closeErr(), undefined, "pin is the default");
+		assert.equal(inner.conns[0]!.destroyed, false);
+		flow.h.destroy();
+		pb.close();
+	}
+	{
+		const events: NetPolicyAuditEvent[] = [];
+		const inner = fakeInner();
+		const pb = declarativePolicyBackend(inner.backend, spec, { sniff: {}, audit: (e) => events.push(e) });
+		const flow = connect(pb, "192.0.2.20", 22);
+		await until(() => inner.conns.length === 1);
+		pb.update(baseSpec([]), { existing: "terminate-disallowed" });
+		await until(() => flow.closeErr() !== undefined);
+		assert.equal(inner.conns[0]!.destroyed, true);
+		const last = events.filter((e) => e.kind === "connect").at(-1)!;
+		assert.equal(last.outcome, "denied");
+		assert.equal(last.reason, "policy-update:default-deny");
+		assert.equal(last.policy.generation, 2);
+		assert.throws(() => pb.update(spec, { existing: "bad" as never }), /update.existing/);
+		pb.close();
+	}
+});
 
 test("buildNet applies a serializable policy from the worker-compatible spec and reports audit through the context", async () => {
 	const inner = fakeInner({ "api.example.com": ["93.184.216.34"] });
