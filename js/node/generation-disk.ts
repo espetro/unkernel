@@ -7,6 +7,7 @@
 
 import { CowDisk, ZeroBase } from "../core/block.ts";
 import { readKwsparse, type KwsparseImage } from "../core/kwsparse.ts";
+import type { ChunkStore, ChunkStoreBackend } from "../core/chunk-store.ts";
 import { MemoryOverlayStore, type LayeredOverlayStore, type OverlayGenerationWriteSerializer } from "../core/overlay-generations.ts";
 import { createFileOverlayGeneration, listFileOverlayGenerations, openFileOverlayGenerationChain } from "./file-overlay-generations.ts";
 import { lockFileOverlayGenerationCatalog, type FileOverlayGenerationCatalogLock } from "./file-overlay-generation-lock.ts";
@@ -22,6 +23,10 @@ export interface FileGenerationDataDiskOptions {
 	template: Uint8Array | ArrayBuffer | KwsparseImage;
 	/** Keep this run's writes in an ephemeral in-memory child generation, like --snapshot for a plain image. The catalog still creates/seeds the persistent generation on first use. */
 	snapshot?: boolean;
+	/** External content-addressed store for chunk bytes. Overlay metadata and batch manifests remain local files. */
+	chunkStore?: ChunkStore | ChunkStoreBackend;
+	/** Stable non-secret configuration identifier bound into catalog.json when a new external catalog is created. Required with chunkStore. */
+	chunkStoreId?: string;
 	/** How long to wait for another writer's catalog lock, default fail-fast. */
 	lockTimeoutMs?: number;
 	log?: (msg: string) => void;
@@ -69,18 +74,22 @@ export async function openFileGenerationDataDisk(opts: FileGenerationDataDiskOpt
 	const lock = await lockFileOverlayGenerationCatalog(opts.dir, { timeoutMs: opts.lockTimeoutMs ?? 0 });
 	let opened = false;
 	try {
+		const chunkOpts = {
+			...(opts.chunkStore === undefined ? {} : { chunkStore: opts.chunkStore }),
+			...(opts.chunkStoreId === undefined ? {} : { chunkStoreId: opts.chunkStoreId }),
+		};
 		const generations = await listFileOverlayGenerations(opts.dir);
 		let created = false;
 		if (!generations.some((meta) => meta.id === generation)) {
 			if (generations.length) throw new Error(`overlay generation ${generation} is missing in ${opts.dir}; choose an existing generation or fork one explicitly`);
-			await createFileOverlayGeneration(opts.dir, generation, { lock });
+			await createFileOverlayGeneration(opts.dir, generation, { lock, ...chunkOpts });
 			created = true;
 		}
 		const withWrite: OverlayGenerationWriteSerializer = async (write) => {
 			await lock.assertOwner();
 			return write();
 		};
-		let chain = await openFileOverlayGenerationChain(opts.dir, generation, { withWrite });
+		let chain = await openFileOverlayGenerationChain(opts.dir, generation, { withWrite, ...chunkOpts });
 		const st = await chain.open(identity, { write: true });
 		if (st.mismatch !== undefined) {
 			const e = new Error(`saved data belongs to "${st.mismatch}", expected "${identity}"`);
