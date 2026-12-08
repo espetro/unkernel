@@ -272,7 +272,7 @@ Add explicit opt-in CLI/API surface, browser/Node smoke matrix, module-cache met
 - browser support matrix.
 ```
 
-Status: observability slice implemented in fork PR #27 and failure taxonomy in fork PR #33: module identity/compile-cache hit rates, stable `KWASI_*` failure codes and structured rejection/failure counters are measured, with focused wire/worker tests. Remaining work: browser/Node smoke matrix, snapshot-behavior documentation/tests, and real-kernel validation.
+Status: observability slice implemented in fork PR #27 and failure taxonomy in fork PR #33: module identity/compile-cache hit rates, stable `KWASI_*` failure codes and structured rejection/failure counters are measured, with focused wire/worker tests. Real Alpine kernel validation is now recorded in PRs #27/#33 (`test/wasi-binfmt.ts` all passed, including module-cache and failure-code counters). Remaining work: browser/Node smoke matrix and snapshot-behavior documentation/tests.
 
 ### 4.8 Host-job pump/driver abstraction
 
