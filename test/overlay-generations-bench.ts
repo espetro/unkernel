@@ -18,9 +18,6 @@ import { createFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlay
 const B = 4096;
 const dir = await mkdtemp(join(tmpdir(), "unkernel-generation-bench-"));
 try {
-	const ioDir = join(dir, "io");
-	const io = new FileOverlayStore(ioDir);
-	await io.open("bench-io");
 	const ioBlocks: Array<[number, Uint8Array]> = [];
 	let state = 1;
 	for (let i = 0; i < 1024; i++) {
@@ -31,17 +28,25 @@ try {
 		}
 		ioBlocks.push([i, data]);
 	}
-	const writeStarted = performance.now();
-	await io.save(ioBlocks, [], { gen: 1 });
-	const writeMs = performance.now() - writeStarted;
-	const reopenIoStarted = performance.now();
-	const reopenedIo = new FileOverlayStore(ioDir);
-	await reopenedIo.open("bench-io");
-	const reopenIoMs = performance.now() - reopenIoStarted;
-	const readIoStarted = performance.now();
-	const ioRead = await reopenedIo.getBlocks(ioBlocks.filter((_, i) => i % 4 === 0).map(([block]) => block));
-	const readIoMs = performance.now() - readIoStarted;
-	if (ioRead.size !== 256) throw new Error(`benchmark read ${ioRead.size} blocks`);
+	const measureIo = async (sync: boolean): Promise<string> => {
+		const ioDir = join(dir, sync ? "io-sync" : "io-unsynced");
+		const io = new FileOverlayStore(ioDir, { sync });
+		await io.open("bench-io");
+		const writeStarted = performance.now();
+		await io.save(ioBlocks, [], { gen: 1 });
+		const writeMs = performance.now() - writeStarted;
+		const reopenIoStarted = performance.now();
+		const reopenedIo = new FileOverlayStore(ioDir, { sync });
+		await reopenedIo.open("bench-io");
+		const reopenIoMs = performance.now() - reopenIoStarted;
+		const readIoStarted = performance.now();
+		const ioRead = await reopenedIo.getBlocks(ioBlocks.filter((_, i) => i % 4 === 0).map(([block]) => block));
+		const readIoMs = performance.now() - readIoStarted;
+		if (ioRead.size !== 256) throw new Error(`benchmark read ${ioRead.size} blocks`);
+		return `${sync ? "synced" : "unsynced"} write ${writeMs.toFixed(2)} ms (${(4 * 1024 / writeMs).toFixed(1)} MiB/s), reopen ${reopenIoMs.toFixed(2)} ms, read ${readIoMs.toFixed(2)} ms (${(1024 / readIoMs).toFixed(1)} MiB/s)`;
+	};
+	const ioSync = await measureIo(true);
+	const ioUnsynced = await measureIo(false);
 
 	await createFileOverlayGeneration(dir, "gen-000");
 	let chain = await openFileOverlayGenerationChain(dir, "gen-000");
@@ -67,7 +72,7 @@ try {
 	const usage = await reopened.usage();
 	const physical = await new FileChunkStoreBackend(join(dir, ".chunks")).usage();
 	console.log(`32 file-backed overlay generation forks, 2026-12-08`);
-	console.log(`file overlay I/O: wrote 4 MiB as 1024 blocks in ${writeMs.toFixed(2)} ms (${(4 * 1024 / writeMs).toFixed(1)} MiB/s), reopened in ${reopenIoMs.toFixed(2)} ms, read 1 MiB as 256 blocks in ${readIoMs.toFixed(2)} ms (${(1024 / readIoMs).toFixed(1)} MiB/s)`);
+	console.log(`file overlay I/O, 4 MiB write as 1024 blocks and 1 MiB logical read: ${ioSync}; ${ioUnsynced}`);
 	console.log(`fork metadata time: median ${sorted[16]!.toFixed(2)} ms, min ${sorted[0]!.toFixed(2)} ms, max ${sorted.at(-1)!.toFixed(2)} ms; bytes copied per fork: 0`);
 	console.log(`reopen 33-layer chain: ${reopenMs.toFixed(2)} ms; resolved 3 blocks in ${readMs.toFixed(2)} ms (${[...got.keys()].join(",")})`);
 	console.log(`usage: ${usage.bytes} logical bytes in ${usage.chunks} overlay records across ${usage.layers.length} layers; shared physical chunks: ${physical.bytes} bytes in ${physical.chunks} chunk`);
