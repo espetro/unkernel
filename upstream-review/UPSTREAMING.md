@@ -38,6 +38,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #25 — ws: add a browser-shaped guest client facade](https://github.com/espetro/unkernel/pull/25) | [#169](https://github.com/pithings/unkernel/issues/169), browser-compatible guest WebSocket client | Implementation-ready. 19/19 WebSocket tests; root/web typechecks and packaging-validated build pass; loopback facade-overhead measurement in PR |
 | [PR #26 — snapshot: add CLI provenance trust policy](https://github.com/espetro/unkernel/pull/26) | New snapshot-provenance issue (draft 4.6) | CLI trust-policy slice stacked on PR #21. 11/11 snapshot tests; wrong digests fail before kernel loading; digest/verification overhead measurements in PR |
 | [PR #27 — wasi: measure module cache reuse](https://github.com/espetro/unkernel/pull/27) | New WASI-productization issue (draft 4.7) | Observability slice. 3/3 focused cache tests; direct-compile versus cache-hit measurements in PR; no behavior/cache-policy change |
+| [PR #33 — wasi: structure program failure taxonomy](https://github.com/espetro/unkernel/pull/33) | New WASI-productization issue (draft 4.7) | Failure-taxonomy slice stacked on PR #27. 10/10 focused WASI tests; stable `KWASI_*` stderr codes plus structured rejection/failure counters; packaging-validated build evidence in PR |
 | [PR #28 — disk: collect garbage from file overlay generations](https://github.com/espetro/unkernel/pull/28) | New disk-generations issue (draft 4.3) | Lifecycle/reclaim slice stacked on PR #20. 38/38 focused storage tests; strict corrupt-catalog refusal; scan/reclaim/delete measurements in PR |
 | [PR #29 — disk: compact file overlay batch checkpoints](https://github.com/espetro/unkernel/pull/29) | New disk-generations issue (draft 4.3) | Batch-checkpoint compaction slice stacked on PR #28. 41/41 focused storage tests; open median improved 3.66 ms to 0.12 ms in the PR benchmark; GC composition measured |
 | [PR #30 — sdk: add guest file transfer helpers](https://github.com/espetro/unkernel/pull/30) | [#41](https://github.com/pithings/unkernel/issues/41), upload/download files in the guest | Implementation-ready first slice. 7/7 focused tests; root/web typechecks and packaging-validated build pass; helper-layer overhead and memory-boundary measurements in PR |
@@ -234,7 +235,7 @@ Add explicit opt-in CLI/API surface, browser/Node smoke matrix, module-cache met
 - browser support matrix.
 ```
 
-Status: observability slice implemented in fork PR #27: module identity and compile-cache hit rates are counted and printed by `--wasi --stats`, with focused tests and compile-avoidance measurements. Remaining work: structured failure taxonomy, browser/Node smoke matrix, snapshot-behavior documentation/tests, and real-kernel validation.
+Status: observability slice implemented in fork PR #27 and failure taxonomy in fork PR #33: module identity/compile-cache hit rates, stable `KWASI_*` failure codes and structured rejection/failure counters are measured, with focused wire/worker tests. Remaining work: browser/Node smoke matrix, snapshot-behavior documentation/tests, and real-kernel validation.
 
 ### 4.8 Host-job pump/driver abstraction
 
@@ -375,7 +376,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
-8. WASI observability PR #27 as a narrow productization slice.
+8. WASI productization slices PR #27 and PR #33.
 9. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
 
 ## 7. Explicitly blocked rather than silently done
