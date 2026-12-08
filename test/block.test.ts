@@ -14,7 +14,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { openHttpDiskBase } from "../js/core/devices.ts";
 import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
@@ -967,6 +968,67 @@ test("readDistroHeader: a 136-byte header adds background; the 128-byte one has 
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 99 * MiB))?.background, 72 * MiB);   // capped at the size
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 2 * MiB))?.background, 0);   // not past the prefetch: none
 	assert.equal(readDistroHeader(head(136, 72 * MiB, 3 * MiB, 20 * MiB).subarray(0, 128))?.background, 0);
+});
+
+
+// Multipart HTTP images (HttpPartsBase), against a local server whose files
+// are fixed-size shards of one logical pattern image.
+async function partsServer(partSize: number, count: number, lastSize: number) {
+	const size = (count - 1) * partSize + lastSize;
+	const img = new Uint8Array(size);
+	for (let i = 0; i < size; i++) img[i] = (i * 7 + (i >> 12)) & 255;
+	const parts = Array.from({ length: count }, (_, i) => img.subarray(i * partSize, Math.min(size, (i + 1) * partSize)));
+	const ranges: Array<{ part: number; start: number; end: number }> = [];
+	const server = http.createServer((req, res) => {
+		const part = Number(req.url?.match(/^\/part(\d+)$/)?.[1]);
+		const data = parts[part];
+		if (!data) { res.writeHead(404); res.end(); return; }
+		const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+		if (!m) { res.writeHead(200, { "content-length": data.length, etag: `"part${part}"` }); res.end(data); return; }
+		const start = Number(m[1]), end = Math.min(data.length - 1, Number(m[2]));
+		ranges.push({ part, start, end: end + 1 });
+		res.writeHead(206, { "content-range": `bytes ${start}-${end}/${data.length}`, "content-length": end - start + 1, etag: `"part${part}"` });
+		res.end(data.subarray(start, end + 1));
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+	return {
+		img, ranges,
+		urls: parts.map((_, i) => `${base}/part${i}`),
+		close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
+	};
+}
+
+test("HttpPartsBase reads one logical image across part boundaries", async () => {
+	const partSize = 384 * KiB;
+	const s = await partsServer(partSize, 3, 100 * KiB);
+	try {
+		const base = await HttpPartsBase.open(s.urls, partSize, { prefetch: false, readAhead: false });
+		assert.equal(base.size, s.img.length);
+		assert.match(base.identity, /^multipart 3 /);
+		assert.equal(base.stats.requests, 3, "one Range probe per part at open");
+		const off = 320 * KiB, len = 128 * KiB;
+		assert.deepEqual(await base.read(off, len), s.img.subarray(off, off + len), "a read crossing part0 into part1");
+		assert.deepEqual(await base.read(partSize, 64 * KiB), s.img.subarray(partSize, partSize + 64 * KiB), "a read inside part1");
+		const lazy = s.ranges.slice(3);
+		assert.deepEqual(lazy, [{ part: 0, start: 256 * KiB, end: partSize }], "only the missing tail of part0 is fetched");
+		assert.equal(base.stats.lazyRequests, 1);
+	} finally {
+		await s.close();
+	}
+});
+
+test("HttpPartsBase rejects inconsistent part sizes and malformed specs", async () => {
+	const partSize = 384 * KiB;
+	const s = await partsServer(partSize, 2, 100 * KiB);
+	try {
+		await assert.rejects(HttpPartsBase.open(s.urls, 512 * KiB, { prefetch: false }), /part 0 is .*partSize is/);
+		await assert.rejects(HttpPartsBase.open([], partSize), /no parts/);
+		await assert.rejects(openHttpDiskBase({ kind: "http", url: s.urls[0], parts: s.urls, partSize }, {}), /exactly one/);
+		await assert.rejects(openHttpDiskBase({ kind: "http", parts: s.urls }, {}), /requires partSize/);
+	} finally {
+		await s.close();
+	}
 });
 
 test("HttpBase background: only once the guest reads in it, [prefetch, background) comes in sequential pieces; reads in it need no request", async () => {
