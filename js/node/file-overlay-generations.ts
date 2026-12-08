@@ -83,12 +83,14 @@ export async function readFileOverlayGeneration(rootDir: string, id: string): Pr
 
 async function writeFileOverlayGeneration(rootDir: string, meta: FileOverlayGenerationMeta): Promise<void> {
 	await writeJsonAtomic(generationMetaPath(rootDir, meta.id), meta);
+	await syncDirectory(rootDir);
 }
 
 /** Create the metadata for a root generation. The overlay store itself is initialized when the chain is opened. */
 export async function createFileOverlayGeneration(rootDir: string, id: string): Promise<void> {
 	assertId(id);
 	await mkdir(rootDir, { recursive: true });
+	await syncDirectory(dirname(rootDir));
 	await mkdir(generationDir(rootDir, id));
 	await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, createdAt: new Date().toISOString(), sealed: false });
 }
