@@ -146,6 +146,9 @@ in an HTTP object endpoint while catalog metadata and batch manifests stay in DI
 --data-chunk-store-id ID is required with it: a stable, non-secret binding id
 that makes reopening with another backend fail instead of splitting chunks.
 --data-chunk-store-prefix overrides the object key prefix.
+--data-chunk-store-list-objects enables S3 ListObjectsV2 enumeration for
+ownership-checked external garbage collection; use it only when the endpoint
+implements that API and the object namespace is dedicated to this catalog.
 --data-chunk-store-header HEADER=ENVVAR (repeatable) reads a header value from
 ENVVAR when the disk opens, so the secret is not part of the command or the
 worker-crossing spec.
@@ -580,6 +583,7 @@ const dataGeneration = opt("data-generation", "main") ?? "main";
 const dataChunkStoreUrl = opt("data-chunk-store-url");
 const dataChunkStoreId = opt("data-chunk-store-id");
 const dataChunkStorePrefix = opt("data-chunk-store-prefix");
+const dataChunkStoreListObjects = flag("data-chunk-store-list-objects");
 const dataChunkStoreHeaderArgs = args.flatMap((a, i) => (a === "--data-chunk-store-header" ? [args[i + 1] ?? ""] : []));
 const dataChunkStoreHeadersFile = opt("data-chunk-store-headers-file");
 const dataChunkStoreSigv4Region = opt("data-chunk-store-sigv4");
@@ -641,6 +645,7 @@ const dataChunkStore: FileGenerationDiskSpec["chunkStore"] | undefined = dataChu
 	id: dataChunkStoreId,
 	baseUrl: dataChunkStoreUrl,
 	...(dataChunkStorePrefix === undefined ? {} : { prefix: dataChunkStorePrefix }),
+	...(dataChunkStoreListObjects ? { listObjects: true as const } : {}),
 	...(Object.keys(dataChunkStoreHeaderEnv).length ? { headerEnv: dataChunkStoreHeaderEnv } : {}),
 	...(dataChunkStoreHeadersFile === undefined ? {} : { headersFile: dataChunkStoreHeadersFile }),
 	...(dataChunkStoreSigning === undefined ? {} : { signing: dataChunkStoreSigning }),

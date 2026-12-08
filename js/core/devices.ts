@@ -136,6 +136,8 @@ export interface FileGenerationChunkStoreSpec {
 	baseUrl: string;
 	/** Object key prefix inside the endpoint, default "unkernel/chunks". */
 	prefix?: string;
+	/** Enable S3 ListObjectsV2 enumeration at baseUrl for ownership-checked garbage collection. Enable only for endpoints implementing that API. */
+	listObjects?: boolean;
 	/** Static authorization/proxy headers. Prefer headerEnv for secrets in Node so values do not cross as spec data. */
 	headers?: Record<string, string>;
 	/** Node: header name to environment variable name. Missing variables fail the open without exposing values. */

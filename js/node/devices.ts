@@ -199,6 +199,7 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 	}
 	if (url.protocol !== "http:" && url.protocol !== "https:") throw invalidChunkStore("baseUrl must be an absolute http(s) URL");
 	if (url.username || url.password) throw invalidChunkStore("baseUrl must not carry credentials; use headers, headerEnv or signing");
+	if (spec.listObjects !== undefined && typeof spec.listObjects !== "boolean") throw invalidChunkStore("listObjects must be boolean");
 	const headers = headerRecord(spec.headers, "headers");
 	const envHeaders = headerRecord(spec.headerEnv, "headerEnv");
 	for (const [name, envName] of Object.entries(envHeaders)) mergeHeaders(headers, { [name]: requiredEnv(envName, `header ${name}`) });
@@ -232,6 +233,7 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 		chunkStore: new HttpChunkStoreBackend({
 			baseUrl: spec.baseUrl,
 			...(spec.prefix === undefined ? {} : { prefix: spec.prefix }),
+			...(spec.listObjects === undefined ? {} : { listObjects: spec.listObjects }),
 			...(headerProvider ? { headers: headerProvider } : {}),
 			...(headersFile === undefined && !rotatingSigning ? {} : { retryUnauthorized: true }),
 			...(signing === undefined ? {} : { fetchFn: signing.fetchFn }),
