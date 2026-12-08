@@ -5,8 +5,8 @@
 // The store is deliberately narrow: keys are SHA-256 digests, reads verify
 // bytes before returning them, and chunked manifests are strict trusted-input
 // data rather than executable metadata. Backend adapters live behind the same
-// conformance surface so memory, file and later OPFS/object stores behave the
-// same.
+// conformance surface so memory, file, HTTP object and later OPFS stores
+// behave the same.
 
 export const CHUNK_STORE_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024;
