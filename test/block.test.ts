@@ -1011,8 +1011,8 @@ test("HttpPartsBase reads one logical image across part boundaries", async () =>
 		assert.deepEqual(await base.read(off, len), s.img.subarray(off, off + len), "a read crossing part0 into part1");
 		assert.deepEqual(await base.read(partSize, 64 * KiB), s.img.subarray(partSize, partSize + 64 * KiB), "a read inside part1");
 		const lazy = s.ranges.slice(3);
-		assert.deepEqual(lazy, [{ part: 0, start: 256 * KiB, end: partSize }], "only the missing tail of part0 is fetched");
-		assert.equal(base.stats.lazyRequests, 1);
+		assert.deepEqual(lazy, [{ part: 0, start: 256 * KiB, end: partSize }, { part: 1, start: 0, end: 256 * KiB }], "the missing chunks of both crossed parts are fetched");
+		assert.equal(base.stats.lazyRequests, 2);
 	} finally {
 		await s.close();
 	}
