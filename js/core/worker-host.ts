@@ -14,6 +14,7 @@
 // web/worker.ts).
 
 import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+import type { NetPolicyAuditEvent } from "./net-policy-spec.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
@@ -151,6 +152,7 @@ export interface WorkerKernelOptions {
 	onProgress: (p: BootProgress) => void;
 	log: (msg: string) => void;
 	onDiskError?: (index: number, error: unknown) => void;
+	onNetPolicyAudit?: (event: NetPolicyAuditEvent) => void;
 	display?: DisplayOption;
 	onDisplay?: (mode: DisplayMode | null) => void;
 	onInput?: (state: InputState) => void;
@@ -229,6 +231,7 @@ export class WorkerKernel implements KernelHandle {
 	#skipped: SkippedDisk[] = [];
 	#diskOps = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 	#onDiskError: ((index: number, error: Error) => void) | undefined;
+	#onNetPolicyAudit: ((event: NetPolicyAuditEvent) => void) | undefined;
 	#stopTimer: ReturnType<typeof setTimeout> | undefined;
 	#displayOpt: DisplayOption | undefined;
 	#displaySize: string;
@@ -297,6 +300,7 @@ export class WorkerKernel implements KernelHandle {
 	constructor(endpoint: WorkerEndpoint, opts: WorkerKernelOptions) {
 		this.#endpoint = endpoint;
 		this.#onDiskError = opts.onDiskError;
+		this.#onNetPolicyAudit = opts.onNetPolicyAudit;
 		this.#onOutput = opts.onOutput;
 		this.#onProgress = opts.onProgress;
 		this.#log = opts.log;
@@ -460,6 +464,9 @@ export class WorkerKernel implements KernelHandle {
 			try { this.#onDiskError?.(m.index, e); } catch {}
 			break;
 		}
+		case "net-policy-audit":
+			try { this.#onNetPolicyAudit?.(m.event); } catch {}
+			break;
 		case "disk-result": {
 			const op = this.#diskOps.get(m.id);
 			this.#diskOps.delete(m.id);
@@ -1263,7 +1270,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const cameraChunks = shared && cameraCodecs.length ? createChunkRing() : undefined;
 	const endpoint = platform.spawnWorker!();
 	const vm = new WorkerKernel(endpoint, {
-		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
+		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError, onNetPolicyAudit: opts.onNetPolicyAudit,
 		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
