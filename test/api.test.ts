@@ -225,6 +225,19 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 			assert.match(user, /30 100/, "console size from consoleSize");
 			assert.match(user, /marker-42/);
 			assert.ok(userspace, "onUserspace fired");
+
+			at = s.text.length;
+			vm.write("echo KWHIST_A\n");
+			await waitFor(/^KWHIST_A\r?$/m, at);
+			vm.write("echo KWHIST_B\n");
+			await waitFor(/^KWHIST_B\r?$/m, at);
+			// Up, up, down, Enter must run the second command again. Command echoes
+			// do not match these anchored output-line counts.
+			vm.write("\x1b[A\x1b[A\x1b[B\r");
+			await waitFor(/^KWHIST_B\r?$/m, s.text.length);
+			const lines = (tag: string) => s.text.slice(at).match(new RegExp(`^${tag}\\r?$`, "gm"))?.length ?? 0;
+			assert.equal(lines("KWHIST_A"), 1);
+			assert.equal(lines("KWHIST_B"), 2);
 		});
 
 		// Four processes (spread over the CPUs of an SMP kernel at fork) print
