@@ -1323,6 +1323,16 @@ export class HttpBase implements DiskBase {
 		return b;
 	}
 
+	/** @internal Warm [start, end) into this base's chunk cache for a composite multipart prefetch or background tier. */
+	async warm(start: number, end: number, count: (n: number) => void): Promise<void> {
+		for (let a = start; a < end;) {
+			const block = Math.floor(a / this.chunkSize);
+			const e = Math.min(end, this.#blockEnd(block) * this.chunkSize);
+			await this.#stream(this.#blockUrl(block), a, e, this.#seen, "multipart prefetch", count);
+			a = e;
+		}
+	}
+
 	read(off: number, len: number): MaybePromise<Uint8Array> {
 		const cs = this.chunkSize;
 		const c0 = Math.floor(off / cs), c1 = Math.floor((off + len - 1) / cs);
@@ -1736,26 +1746,51 @@ export class HttpPartsBase implements DiskBase {
 	readonly partSize: number;
 	readonly size: number;
 	readonly identity: string;
+	/** The composite image's distro header, if its first bytes carry one. */
+	readonly header: DistroHeader | null;
 
 	private constructor(parts: HttpBase[], partSize: number) {
 		this.parts = parts;
 		this.partSize = partSize;
 		this.size = parts.reduce((n, part) => n + part.size, 0);
 		this.identity = `multipart ${parts.length} ${this.size}\n${parts.map((part) => part.identity).join("\n")}`;
+		const head = parts[0]?.chunks.get(0);
+		this.header = head ? readDistroHeader(head, this.size) : null;
 	}
 
 	static async open(urls: string[], partSize: number, opts: HttpBaseOptions = {}): Promise<HttpPartsBase> {
 		if (!urls.length) throw new Error("multipart HTTP disk: no parts");
 		if (!Number.isSafeInteger(partSize) || partSize <= 0) throw new Error(`multipart HTTP disk: invalid partSize ${partSize}`);
 		// A part's own distro header cannot describe the composite image. Open
-		// without automatic prefetch/background; composite prefetch policy is a
-		// deliberate follow-up rather than accidentally fetching every shard.
+		// without per-part automatic prefetch/background, then apply the
+		// composite prefetch sequentially across shard boundaries.
 		const parts = await Promise.all(urls.map((url) => HttpBase.open(url, { ...opts, prefetch: false, background: false })));
 		for (let i = 0; i < parts.length - 1; i++) {
 			if (parts[i]!.size !== partSize) throw new Error(`multipart HTTP disk: part ${i} is ${parts[i]!.size} bytes, partSize is ${partSize}`);
 		}
 		if (parts.at(-1)!.size > partSize) throw new Error(`multipart HTTP disk: last part is ${parts.at(-1)!.size} bytes, larger than partSize ${partSize}`);
-		return new HttpPartsBase(parts, partSize);
+		const base = new HttpPartsBase(parts, partSize);
+		const n = opts.prefetch === false ? 0 : Math.min(base.size, Math.max(0, opts.prefetch ?? base.header?.prefetch ?? 0));
+		if (n > 0) void base.#prefetchLogical(n);
+		return base;
+	}
+
+	async #prefetchLogical(n: number): Promise<void> {
+		for (let i = 0; i < this.parts.length; i++) {
+			const end = Math.min(this.parts[i]!.size, n - i * this.partSize);
+			if (end <= 0) break;
+			const part = this.parts[i]!;
+			part.stats.prefetch = Math.min(part.size, Math.ceil(end / part.chunkSize) * part.chunkSize);
+			part.stats.prefetchState = "running";
+			try {
+				await part.warm(0, end, (k) => { part.stats.prefetchBytes += k; });
+				part.stats.prefetchState = "done";
+			} catch (e) {
+				part.stats.prefetchState = "failed";
+				part.log(`[host] ${part.url}: multipart prefetch failed (${(e as Error)?.message ?? e}); reading lazily`);
+				break;
+			}
+		}
 	}
 
 	/** Aggregate fetch counters of the parts. */
@@ -1769,33 +1804,44 @@ export class HttpPartsBase implements DiskBase {
 			out.requests += s.requests;
 			out.bytes += s.bytes;
 			out.lazyRequests += s.lazyRequests;
+			out.prefetch += s.prefetch;
 			out.prefetchBytes += s.prefetchBytes;
+			out.background = Math.max(out.background, s.background);
 			out.backgroundBytes += s.backgroundBytes;
 			out.aheadRequests += s.aheadRequests;
 			out.aheadBytes += s.aheadBytes;
+			if (s.prefetchState === "failed") out.prefetchState = "failed";
+			else if (s.prefetchState === "running" && out.prefetchState !== "failed") out.prefetchState = "running";
+			else if (s.prefetchState === "done" && out.prefetchState === "none") out.prefetchState = "done";
+			if (s.backgroundState === "failed") out.backgroundState = "failed";
+			else if (s.backgroundState === "running" && out.backgroundState !== "failed") out.backgroundState = "running";
+			else if (s.backgroundState === "waiting" && out.backgroundState === "none") out.backgroundState = "waiting";
+			else if (s.backgroundState === "done" && out.backgroundState === "none") out.backgroundState = "done";
 		}
 		return out;
 	}
 
-	async read(off: number, len: number): Promise<Uint8Array> {
+	read(off: number, len: number): MaybePromise<Uint8Array> {
 		if (len <= 0) return new Uint8Array(0);
 		const first = Math.floor(off / this.partSize);
 		const last = Math.floor((off + len - 1) / this.partSize);
-		if (first === last) {
-			const partOff = off - first * this.partSize;
-			const r = this.parts[first]!.read(partOff, len);
-			return r instanceof Promise ? r : Promise.resolve(r);
-		}
-		const out = new Uint8Array(len);
+		if (first === last) return this.parts[first]!.read(off - first * this.partSize, len);
+		const reads: Array<Uint8Array | Promise<Uint8Array>> = [];
+		const spans: Array<{ at: number }> = [];
 		for (let p = first; p <= last; p++) {
 			const partStart = p * this.partSize;
 			const start = Math.max(off, partStart);
 			const end = Math.min(off + len, partStart + this.partSize);
-			const r = this.parts[p]!.read(start - partStart, end - start);
-			const data = r instanceof Promise ? await r : r;
-			out.set(data, start - off);
+			reads.push(this.parts[p]!.read(start - partStart, end - start));
+			spans.push({ at: start - off });
 		}
-		return out;
+		const assemble = (pieces: Uint8Array[]) => {
+			const out = new Uint8Array(len);
+			for (let i = 0; i < pieces.length; i++) out.set(pieces[i]!, spans[i]!.at);
+			return out;
+		};
+		if (reads.every((r) => !(r instanceof Promise))) return assemble(reads as Uint8Array[]);
+		return Promise.all(reads).then(assemble);
 	}
 }
 
