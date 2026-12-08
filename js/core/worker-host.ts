@@ -873,7 +873,7 @@ export class WorkerKernel implements KernelHandle {
 	}
 
 	/** Take over a detachable session, as inline (tty.ts attachPty(); the protocol runs on this thread). */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty> {
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess> {
 		return attachOn(this.#vsock, session, opts);
 	}
 
