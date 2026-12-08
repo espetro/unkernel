@@ -390,6 +390,103 @@ test("SigV4 specs fail closed for missing credentials and authorization conflict
 	}
 });
 
+test("a rotating SigV4 credentials file is reread once after object credentials are rejected", async () => {
+	const dir = await tempdir();
+	const credentialsPath = join(tmpdir(), `unkernel-sigv4-credentials-${process.pid}-${Date.now()}.json`);
+	const objects = await startObjects({
+		authorize: (authorization) => authorization?.includes("Credential=fresh-access/") === true,
+		onUnauthorized: async () => {
+			await writeFile(credentialsPath, JSON.stringify({ schemaVersion: 1, accessKeyId: "fresh-access", secretAccessKey: "fresh-secret", sessionToken: "fresh-session" }));
+		},
+	});
+	await writeFile(credentialsPath, JSON.stringify({ schemaVersion: 1, accessKeyId: "stale-access", secretAccessKey: "stale-secret", sessionToken: "stale-session" }));
+	try {
+		const port = (objects.server.address() as AddressInfo).port;
+		const spec: FileGenerationDiskSpec = {
+			kind: "file-generations",
+			dir,
+			generation: "sigv4-rotation",
+			template: templateBytes(),
+			chunkStore: {
+				kind: "http",
+				id: "sigv4-rotation-v1",
+				baseUrl: `http://127.0.0.1:${port}/bucket/`,
+				signing: { kind: "sigv4", region: "auto", credentialsFile: credentialsPath },
+			},
+		};
+		const built = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
+		const disk = built.disks[0]!;
+		assert.ok(disk instanceof CowDisk);
+		await disk.write(3 * BLOCK, [fill(11)]);
+		await disk.flush();
+		await closeBuilt(disk);
+		const credentialIds = objects.authorizations.map((value) => value.match(/Credential=([^/]+)/)?.[1]);
+		assert.deepEqual(credentialIds.slice(0, 2), ["stale-access", "fresh-access"]);
+		assert.ok(objects.authorizations.some((value) => value.includes("x-amz-security-token")));
+	} finally {
+		await rm(credentialsPath, { force: true });
+		await objects.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a malformed rotated SigV4 credentials file fails with its safe configuration error", async () => {
+	const dir = await tempdir();
+	const credentialsPath = join(tmpdir(), `unkernel-sigv4-malformed-${process.pid}-${Date.now()}.json`);
+	let accepting = true;
+	const objects = await startObjects({
+		authorize: () => accepting,
+		onUnauthorized: async () => {
+			await writeFile(credentialsPath, "not json");
+		},
+	});
+	await writeFile(credentialsPath, JSON.stringify({ schemaVersion: 1, accessKeyId: "stale-access", secretAccessKey: "stale-secret" }));
+	try {
+		const port = (objects.server.address() as AddressInfo).port;
+		const spec: FileGenerationDiskSpec = {
+			kind: "file-generations",
+			dir,
+			generation: "sigv4-bad-rotation",
+			template: templateBytes(),
+			chunkStore: {
+				kind: "http",
+				id: "sigv4-bad-rotation-v1",
+				baseUrl: `http://127.0.0.1:${port}/`,
+				signing: { kind: "sigv4", region: "auto", credentialsFile: credentialsPath },
+			},
+		};
+		const built = await buildDisks([spec], nodeDevices, deviceCtx());
+		const disk = built.disks[0]!;
+		assert.ok(disk instanceof CowDisk);
+		accepting = false;
+		await disk.write(3 * BLOCK, [fill(12)]);
+		await assert.rejects(async () => { await disk.flush(); }, /signing credentialsFile must contain JSON/);
+		await assert.rejects(async () => { await closeBuilt(disk); }, /signing credentialsFile must contain JSON/);
+	} finally {
+		await rm(credentialsPath, { force: true });
+		await objects.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("SigV4 credentials files are strict and cannot be mixed with credential environment variables", async () => {
+	const credentialsPath = join(tmpdir(), `unkernel-sigv4-bad-credentials-${process.pid}.json`);
+	await writeFile(credentialsPath, JSON.stringify({ schemaVersion: 1, accessKeyId: "file-access", secretAccessKey: "file-secret-value", unexpected: true }));
+	try {
+		const signing = { kind: "sigv4" as const, region: "auto", credentialsFile: credentialsPath };
+		assert.throws(
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", signing }),
+			(error: unknown) => error instanceof Error && error.message.includes("unknown field") && !error.message.includes("file-secret-value"),
+		);
+		assert.throws(
+			// The union rejects this at compile time; the runtime validator must still fail closed.
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", signing: { ...signing, accessKeyEnv: SIGV4_ACCESS_ENV } as never }),
+			/cannot be combined/,
+		);
+	} finally {
+		await rm(credentialsPath, { force: true });
+	}
+});
 
 test("the CLI rejects incomplete chunk-store configuration before booting", () => {
 	const cli = fileURLToPath(new URL("../js/cli.ts", import.meta.url));
@@ -398,8 +495,9 @@ test("the CLI rejects incomplete chunk-store configuration before booting", () =
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/"], /required together/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-header"], /HEADER=ENVVAR/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-headers-file", join(tmpdir(), `unkernel-missing-headers-${process.pid}.json`)], /headersFile cannot be read/],
-		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto"], /required together/],
+		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto"], /needs --data-chunk-store-sigv4-credentials-file FILE or both/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto", "--data-chunk-store-sigv4-access-key-env", `UNKERNEL_MISSING_ACCESS_${process.pid}`, "--data-chunk-store-sigv4-secret-key-env", `UNKERNEL_MISSING_SECRET_${process.pid}`], /signing access key needs environment variable/],
+		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto", "--data-chunk-store-sigv4-credentials-file", join(tmpdir(), `unkernel-missing-sigv4-${process.pid}.json`)], /signing credentialsFile cannot be read/],
 	];
 	for (const [args, message] of cases) {
 		const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
