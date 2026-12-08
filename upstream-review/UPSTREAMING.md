@@ -33,6 +33,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #20 — disk: add file-backed overlay generation catalogs](https://github.com/espetro/unkernel/pull/20) | New disk-generations issue (draft 4.3) | File-backed persistence/catalog implementation stacked on PR #19. 21/21 focused tests; synced/unsynced write, durable fork, read and dedup measurements in PR |
 | [PR #21 — snapshot: add verified restore provenance digests](https://github.com/espetro/unkernel/pull/21) | New snapshot-provenance issue (draft 4.6) | Foundation implementation stacked on PR #14. 14/14 snapshot tests; strict tamper rejection; digest and verification-overhead measurements in PR |
 | [PR #22 — kernel: make bundled kernel fetch caching configurable](https://github.com/espetro/unkernel/pull/22) | [#272](https://github.com/pithings/unkernel/issues/272), bundled-kernel cache revalidation | Implementation-ready. Typechecks, packaging-validated build and cache-mode plumbing tests pass; reproduced unpkg revalidation returns 200 with 12,926,432 bytes despite immutable caching headers |
+| [PR #23 — disk: serve multipart HTTP images](https://github.com/espetro/unkernel/pull/23) | [#228](https://github.com/pithings/unkernel/issues/228), one HTTP disk as several files | Implementation-ready. 58/58 block tests; distro-spec, prefetch/background and boundary-read coverage; request/byte-shape measurements in PR; stacked on PR #13 |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -51,6 +52,7 @@ Common validation blocker: this VM lacks the gitignored `vendor/build/bundle/unk
 | [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open | Addressed by PR #3, pending owner review |
 | [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Open | Addressed by PR #11, pending owner review |
 | [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Open | Addressed by PR #22, pending owner review |
+| [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open | Addressed by PR #23, pending owner review; stacked on PR #13 only for a clean Node 26 test baseline |
 | [#132](https://github.com/pithings/unkernel/issues/132) official MCP server | Open | Alpha addressed by PR #15, pending owner review |
 | [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
 | [#100](https://github.com/pithings/unkernel/issues/100) native x86-64 frontend | Open | XXL; not recommended as a near-term ROI item |
@@ -355,7 +357,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 ## 6. Recommended review/publication order
 
 1. Test correctness prerequisite: PR #13.
-2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272).
+2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13).
 3. Agent validation infrastructure: PR #4.
 4. Durable-execution storage: PR #14 and provenance PR #21, chunk-store PR #18, then disk-generation PRs #19 and #20.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
