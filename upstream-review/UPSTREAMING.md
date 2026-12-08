@@ -90,7 +90,7 @@ Fork synchronization note: fork `main` was fast-forwarded to upstream `e33fa0c` 
 | [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | Upstream fixed with a per-hold signal; fork PR #35 was validation only and is closed superseded |
 | [#191](https://github.com/pithings/unkernel/issues/191) requests being filtered | Open | Needs reproduction/details; no fork action yet |
 | [#192](https://github.com/pithings/unkernel/issues/192) patch automation at `/init` time | Open | Supply-chain/security-sensitive design topic, not an implementation-first candidate |
-| [#194](https://github.com/pithings/unkernel/issues/194) curl TTFB about 0.55 s versus 0.09 s host | Open | High-value performance measurement candidate now that the release kernel boot is available; investigate before choosing a fix |
+| [#194](https://github.com/pithings/unkernel/issues/194) curl TTFB about 0.55 s versus 0.09 s host | Open | Investigated on the exact release bundle (2026-12-08, Node v26.13.1, 8-vCPU Xeon VM): guest HTTP TTFB tracks host closely (about 30–37 ms versus 27–47 ms), while HTTPS `time_appconnect` is about 236–289 ms guest versus 53–56 ms host. The overhead is TLS/userland CPU emulation, not kwnet; no host-network patch is justified. Likely mitigation is CPU/JIT reuse or an explicit crypto/TLS accelerator, not transparent routing |
 | [#196](https://github.com/pithings/unkernel/issues/196) compiled code not reused across PIE processes with ASLR | Open | Potentially large CPU-performance win, but kwemu/Zig/kernel-toolchain work is blocked here |
 | [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open | Partially addressed by PR #12; real-kernel guest-clock validation is now possible but pending, and kernel-side semantics may remain |
 | [#201](https://github.com/pithings/unkernel/issues/201) unkernel-in-unkernel Easter egg | Open | Novelty; not ROI-oriented |
@@ -413,7 +413,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
 8. WASI productization slices PR #27 and PR #33.
-9. Investigation-before-code performance items: #194 curl/TTFB measurement, then #102 detachable pipes if the protocol slice is truly host-side.
+9. Investigation-before-code performance items: #194 is now measured (TLS/userland CPU cost, not kwnet); #102 detachable pipes needs guest `kwtty`/bundle validation and is not a pure host-side slice.
 10. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction, #130/#131 kernel config, #196 ASLR/JIT reuse, #234 kwnet capabilities.
 
 ## 7. Explicitly blocked or pending rather than silently done
