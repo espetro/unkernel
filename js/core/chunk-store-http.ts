@@ -10,14 +10,17 @@
 import { assertChunkKey, type ChunkStoreBackend } from "./chunk-store.ts";
 
 export type HttpChunkStoreFetch = (input: string, init?: RequestInit) => Promise<Response>;
+export type HttpChunkStoreHeaders = (refresh?: boolean) => HeadersInit | Promise<HeadersInit>;
 
 export interface HttpChunkStoreBackendOptions {
 	/** Endpoint prefix under which chunk objects live, for example https://host.example/bucket/. Query and fragment are ignored; per-object signing belongs in fetchFn or a proxy. */
 	baseUrl: string;
 	/** Object key prefix inside the endpoint, default "unkernel/chunks". */
 	prefix?: string;
-	/** Static or caller-refreshed authentication/proxy headers. */
-	headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
+	/** Static or caller-refreshed authentication/proxy headers. A function receives refresh=true when retrying after HTTP 401/403. */
+	headers?: HeadersInit | HttpChunkStoreHeaders;
+	/** Retry an object operation once after HTTP 401/403 when caller-supplied headers can reflect rotated credentials. */
+	retryUnauthorized?: boolean;
 	/** Fetch implementation, default globalThis.fetch. */
 	fetchFn?: HttpChunkStoreFetch;
 	name?: string;
@@ -62,6 +65,7 @@ export class HttpChunkStoreBackend implements ChunkStoreBackend {
 	readonly baseUrl: string;
 	readonly prefix: string;
 	#headers: HttpChunkStoreBackendOptions["headers"];
+	#retryUnauthorized: boolean;
 	#fetch: HttpChunkStoreFetch;
 
 	constructor(opts: HttpChunkStoreBackendOptions) {
@@ -78,6 +82,7 @@ export class HttpChunkStoreBackend implements ChunkStoreBackend {
 		this.baseUrl = base.toString();
 		this.prefix = cleanPrefix(opts.prefix ?? "unkernel/chunks");
 		this.#headers = opts.headers;
+		this.#retryUnauthorized = opts.retryUnauthorized ?? false;
 		this.#fetch = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
 		this.name = opts.name ?? "http-object-chunks";
 	}
@@ -92,13 +97,20 @@ export class HttpChunkStoreBackend implements ChunkStoreBackend {
 		return new URL(encodePath(this.#objectPath(key)), this.baseUrl).toString();
 	}
 
-	async #request(operation: string, key: string, init: RequestInit): Promise<Response> {
-		const headers = typeof this.#headers === "function" ? await this.#headers() : this.#headers;
-		let response: Response;
+	async #send(operation: string, key: string, init: RequestInit, refresh = false): Promise<Response> {
+		const headers = typeof this.#headers === "function" ? await this.#headers(refresh) : this.#headers;
 		try {
-			response = await this.#fetch(this.#url(key), { ...init, ...(headers ? { headers } : {}) });
+			return await this.#fetch(this.#url(key), { ...init, ...(headers ? { headers } : {}) });
 		} catch {
 			throw new HttpChunkStoreError(operation, 0);
+		}
+	}
+
+	async #request(operation: string, key: string, init: RequestInit): Promise<Response> {
+		let response = await this.#send(operation, key, init);
+		if (this.#retryUnauthorized && typeof this.#headers === "function" && (response.status === 401 || response.status === 403)) {
+			await response.body?.cancel().catch(() => {});
+			response = await this.#send(operation, key, init, true);
 		}
 		if (response.status === 404) return response;
 		if (response.status < 200 || response.status >= 300) {
