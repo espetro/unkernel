@@ -39,6 +39,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #26 — snapshot: add CLI provenance trust policy](https://github.com/espetro/unkernel/pull/26) | New snapshot-provenance issue (draft 4.6) | CLI trust-policy slice stacked on PR #21. 11/11 snapshot tests; wrong digests fail before kernel loading; digest/verification overhead measurements in PR |
 | [PR #27 — wasi: measure module cache reuse](https://github.com/espetro/unkernel/pull/27) | New WASI-productization issue (draft 4.7) | Observability slice. 3/3 focused cache tests; direct-compile versus cache-hit measurements in PR; no behavior/cache-policy change |
 | [PR #28 — disk: collect garbage from file overlay generations](https://github.com/espetro/unkernel/pull/28) | New disk-generations issue (draft 4.3) | Lifecycle/reclaim slice stacked on PR #20. 38/38 focused storage tests; strict corrupt-catalog refusal; scan/reclaim/delete measurements in PR |
+| [PR #29 — disk: compact file overlay batch checkpoints](https://github.com/espetro/unkernel/pull/29) | New disk-generations issue (draft 4.3) | Batch-checkpoint compaction slice stacked on PR #28. 41/41 focused storage tests; open median improved 3.66 ms to 0.12 ms in the PR benchmark; GC composition measured |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -135,7 +136,7 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 - storage bytes by generation are observable.
 ```
 
-Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, compaction, OPFS/object adapters, random-I/O reference integration, wiring into the default data-disk/snapshot path, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28.
+Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Remaining work: broader platform/filesystem power-loss validation, chain-depth flattening, OPFS/object adapters, random-I/O reference integration, wiring into the default data-disk/snapshot path, and concurrency/locking hardening. Generation deletion/GC is implemented in PR #28 and per-generation batch compaction in PR #29.
 
 ### 4.4 Streaming snapshot encode/decode
 
@@ -366,7 +367,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20 and #28.
+4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28 and #29.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
