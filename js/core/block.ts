@@ -1159,7 +1159,7 @@ export interface HttpBaseOptions {
 	 */
 	readAhead?: number | false;
 	/**
-	 * Bytes of the opening Range request. Internal composite images use one
+	 * @internal Bytes of the opening Range request. Composite images use one
 	 * byte for shards after the first: their first chunk is fetched only if
 	 * the logical image reads there. Default `chunkSize`.
 	 */
@@ -1293,7 +1293,7 @@ export class HttpBase implements DiskBase {
 		return b;
 	}
 
-	/** @internal Warm [start, end) into this base's chunk cache for a composite multipart prefetch. */
+	/** @internal Warm [start, end) into this base's chunk cache for a composite multipart prefetch or background tier. */
 	warm(start: number, end: number, count: (n: number) => void): Promise<void> {
 		return this.#stream(start, end, this.#seen, "multipart prefetch", count);
 	}
