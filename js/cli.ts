@@ -53,7 +53,8 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
          [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
          [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
-         [--data-chunk-store-sigv4 REGION --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV]]]
+         [--data-chunk-store-sigv4 REGION (--data-chunk-store-sigv4-credentials-file FILE |
+           --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV)]]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -157,9 +158,14 @@ Version 4. It needs --data-chunk-store-sigv4-access-key-env ENV and
 --data-chunk-store-sigv4-secret-key-env ENV; optional flags are
 --data-chunk-store-sigv4-session-token-env ENV and
 --data-chunk-store-sigv4-service SERVICE (default s3, also used for R2).
+Instead of credential environment variables,
+--data-chunk-store-sigv4-credentials-file FILE (outside DIR) reads a strict
+JSON credential file when the disk opens and again if object credentials are
+rejected; rotate it atomically.
 --data-chunk-store-sigv4-unsigned-payload uses UNSIGNED-PAYLOAD over HTTPS,
 avoiding a second hash of large object bodies but removing them from the
-signature. Only environment variable names cross the worker boundary.
+signature. Environment variable names and credential-file paths, not secret
+values, cross the worker boundary.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -581,6 +587,7 @@ const dataChunkStoreSigv4AccessEnv = opt("data-chunk-store-sigv4-access-key-env"
 const dataChunkStoreSigv4SecretEnv = opt("data-chunk-store-sigv4-secret-key-env");
 const dataChunkStoreSigv4SessionEnv = opt("data-chunk-store-sigv4-session-token-env");
 const dataChunkStoreSigv4Service = opt("data-chunk-store-sigv4-service");
+const dataChunkStoreSigv4CredentialsFile = opt("data-chunk-store-sigv4-credentials-file");
 const dataChunkStoreSigv4UnsignedPayload = flag("data-chunk-store-sigv4-unsigned-payload");
 const usesDataChunkStore = args.some((a) => a.startsWith("--data-chunk-store"));
 if (usesDataChunkStore && !dataGenerationsDir) {
@@ -592,19 +599,32 @@ if (usesDataChunkStore && (!dataChunkStoreUrl || !dataChunkStoreId)) {
 	process.exit(1);
 }
 const usesSigv4 = args.some((a) => a.startsWith("--data-chunk-store-sigv4"));
-if (usesSigv4 && (!dataChunkStoreSigv4Region || !dataChunkStoreSigv4AccessEnv || !dataChunkStoreSigv4SecretEnv)) {
-	process.stderr.write("[host] --data-chunk-store-sigv4 REGION, --data-chunk-store-sigv4-access-key-env ENV and --data-chunk-store-sigv4-secret-key-env ENV are required together\n");
+if (usesSigv4 && (!dataChunkStoreSigv4Region || (!dataChunkStoreSigv4CredentialsFile && (!dataChunkStoreSigv4AccessEnv || !dataChunkStoreSigv4SecretEnv)))) {
+	process.stderr.write("[host] --data-chunk-store-sigv4 REGION needs --data-chunk-store-sigv4-credentials-file FILE or both --data-chunk-store-sigv4-access-key-env ENV and --data-chunk-store-sigv4-secret-key-env ENV\n");
 	process.exit(1);
 }
-const dataChunkStoreSigning: FileGenerationChunkStoreSigV4Spec | undefined = usesSigv4 ? {
-	kind: "sigv4",
-	region: dataChunkStoreSigv4Region!,
-	accessKeyEnv: dataChunkStoreSigv4AccessEnv!,
-	secretKeyEnv: dataChunkStoreSigv4SecretEnv!,
-	...(dataChunkStoreSigv4SessionEnv === undefined ? {} : { sessionTokenEnv: dataChunkStoreSigv4SessionEnv }),
-	...(dataChunkStoreSigv4Service === undefined ? {} : { service: dataChunkStoreSigv4Service }),
-	...(dataChunkStoreSigv4UnsignedPayload ? { unsignedPayload: true } : {}),
-} : undefined;
+if (dataChunkStoreSigv4CredentialsFile && (dataChunkStoreSigv4AccessEnv || dataChunkStoreSigv4SecretEnv || dataChunkStoreSigv4SessionEnv)) {
+	process.stderr.write("[host] --data-chunk-store-sigv4-credentials-file cannot be combined with SigV4 credential environment variables\n");
+	process.exit(1);
+}
+let dataChunkStoreSigning: FileGenerationChunkStoreSigV4Spec | undefined;
+if (usesSigv4) {
+	const sigv4Base = {
+		kind: "sigv4" as const,
+		region: dataChunkStoreSigv4Region!,
+		...(dataChunkStoreSigv4Service === undefined ? {} : { service: dataChunkStoreSigv4Service }),
+		...(dataChunkStoreSigv4UnsignedPayload ? { unsignedPayload: true as const } : {}),
+	};
+	dataChunkStoreSigning = dataChunkStoreSigv4CredentialsFile ? {
+		...sigv4Base,
+		credentialsFile: dataChunkStoreSigv4CredentialsFile,
+	} : {
+		...sigv4Base,
+		accessKeyEnv: dataChunkStoreSigv4AccessEnv!,
+		secretKeyEnv: dataChunkStoreSigv4SecretEnv!,
+		...(dataChunkStoreSigv4SessionEnv === undefined ? {} : { sessionTokenEnv: dataChunkStoreSigv4SessionEnv }),
+	};
+}
 const dataChunkStoreHeaderEnv: Record<string, string> = {};
 for (const raw of dataChunkStoreHeaderArgs) {
 	const eq = raw.indexOf("=");
