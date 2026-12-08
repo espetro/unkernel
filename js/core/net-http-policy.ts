@@ -46,6 +46,29 @@ export interface CompiledNetHttpPolicySpec {
 	version: 1;
 	default: { decision: NetPolicyDecision; enforcement: NetPolicyEnforcement };
 	rules: CompiledNetHttpPolicyRule[];
+	/** Stable non-cryptographic fingerprint of the canonical policy, for correlating audit events. */
+	fingerprint: string;
+}
+
+export interface NetHttpAuditEvent {
+	v: 1;
+	seq: number;
+	at: number;
+	kind: "http-request";
+	outcome: "allowed" | "denied" | "error";
+	decision?: NetPolicyDecision;
+	enforcement?: NetPolicyEnforcement;
+	reason?: string;
+	rule?: string;
+	host: string;
+	port: number;
+	servername?: string;
+	method?: string;
+	/** Path without the query string. Query and bodies are deliberately not audited. */
+	path?: string;
+	alpn?: string;
+	error?: string;
+	policy: { fingerprint: string };
 }
 
 export interface NetHttpRequestFacts {
@@ -102,6 +125,37 @@ function pathMatches(pattern: string, path: string): boolean {
 	return pattern.endsWith("*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern;
 }
 
+
+function fingerprint53(text: string): string {
+	let h1 = 0xdeadbeef ^ text.length;
+	let h2 = 0x41c6ce57 ^ text.length;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text.charCodeAt(i);
+		h1 = Math.imul(h1 ^ ch, 2654435761);
+		h2 = Math.imul(h2 ^ ch, 1597334677);
+	}
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+	return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+}
+
+function canonicalHttpPolicy(spec: Omit<CompiledNetHttpPolicySpec, "fingerprint">): string {
+	return JSON.stringify({
+		version: spec.version,
+		default: spec.default,
+		rules: spec.rules.map((r) => ({
+			name: r.name,
+			methods: [...r.methods].sort(),
+			paths: [...r.paths].sort(),
+			query: [...r.query].sort((a, b) => a[0].localeCompare(b[0])).map(([k, vs]) => [k, [...vs].sort()]),
+			headers: [...r.headers].sort((a, b) => a[0].localeCompare(b[0])).map(([k, vs]) => [k, [...vs].sort()]),
+			decision: r.decision,
+			...(r.enforcement !== undefined ? { enforcement: r.enforcement } : {}),
+			...(r.reason !== undefined ? { reason: r.reason } : {}),
+		})),
+	});
+}
+
 /** Parse and validate a serializable HTTP request policy. */
 export function compileNetHttpPolicySpec(input: unknown): CompiledNetHttpPolicySpec {
 	const root = objectAt(input, "$", ["version", "default", "rules"])!;
@@ -137,11 +191,12 @@ export function compileNetHttpPolicySpec(input: unknown): CompiledNetHttpPolicyS
 			...(ro.reason !== undefined ? { reason: ro.reason as string } : {}),
 		};
 	});
-	return Object.freeze({
-		version: 1,
+	const noFingerprint = {
+		version: 1 as const,
 		default: Object.freeze({ decision: decision as NetPolicyDecision, enforcement: enforcement as NetPolicyEnforcement }),
 		rules: Object.freeze(rules.map((r) => Object.freeze(r))) as CompiledNetHttpPolicyRule[],
-	});
+	};
+	return Object.freeze({ ...noFingerprint, fingerprint: fingerprint53(canonicalHttpPolicy(noFingerprint)) });
 }
 
 function valuesMatch(actual: readonly string[] | undefined, wanted: string[]): boolean {

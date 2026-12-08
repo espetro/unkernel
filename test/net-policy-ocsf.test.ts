@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 import test from "node:test";
 import assert from "node:assert/strict";
-import { netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetPolicyAuditSink, type NetPolicyOcsfEvent } from "../js/core/net-policy-ocsf.ts";
+import { netHttpAuditEventToOcsf, netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetHttpAuditSink, ocsfNetPolicyAuditSink, type NetPolicyOcsfEvent } from "../js/core/net-policy-ocsf.ts";
 import type { NetPolicyAuditEvent } from "../js/core/net-policy-spec.ts";
 
 const policy = { fingerprint: "abc123", generation: 7, name: "agent" };
@@ -145,4 +145,47 @@ test("ordinary allows and non-guard denials do not create findings", () => {
 		assert.equal(events.length, 1);
 		assert.equal(events[0]!.class_uid, 4001);
 	}
+});
+
+
+test("terminated HTTP requests map to OCSF HTTP Activity without query, header or body leakage", () => {
+	const mapped = netHttpAuditEventToOcsf({
+		v: 1,
+		seq: 9,
+		at: 1775000000000,
+		kind: "http-request",
+		outcome: "denied",
+		decision: "deny",
+		enforcement: "enforce",
+		reason: "default-deny",
+		host: "93.184.216.34",
+		port: 443,
+		servername: "api.example.com",
+		method: "POST",
+		path: "/v1/items",
+		alpn: "http/1.1",
+		policy: { fingerprint: "http123" },
+	}, { sandboxUid: "sandbox-1", correlationUid: "trace-1" });
+	assert.equal(mapped.class_uid, 4002);
+	assert.equal(mapped.class_name, "HTTP Activity");
+	assert.equal(mapped.category_uid, 4);
+	assert.equal(mapped.activity_id, 6);
+	assert.equal(mapped.activity_name, "Post");
+	assert.equal(mapped.type_uid, 400206);
+	assert.equal(mapped.severity, "Medium");
+	assert.equal(mapped.action, "Denied");
+	assert.equal(mapped.disposition, "Blocked");
+	assert.deepEqual(mapped.dst_endpoint, { domain: "api.example.com", ip: "93.184.216.34", port: 443 });
+	assert.deepEqual(mapped.http_request, {
+		http_method: "POST",
+		url: { scheme: "https", hostname: "api.example.com", path: "/v1/items", port: 443 },
+	});
+	assert.equal((mapped.metadata as Record<string, unknown>).uid, "sandbox-1:http:http123:9");
+	assert.equal(JSON.stringify(mapped).includes("secret"), false);
+	const exported: NetPolicyOcsfEvent[] = [];
+	ocsfNetHttpAuditSink((e) => exported.push(e), { sandboxUid: "sandbox-1" })({
+		v: 1, seq: 10, at: 1775000000001, kind: "http-request", outcome: "allowed", host: "93.184.216.34", port: 443, method: "GET", path: "/", policy: { fingerprint: "http123" },
+	});
+	assert.equal(exported.length, 1);
+	assert.equal(exported[0]!.class_uid, 4002);
 });
