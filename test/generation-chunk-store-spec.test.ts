@@ -23,6 +23,9 @@ import { fileGenerationChunkStoreOptions, nodeDevices } from "../js/node/devices
 
 const BLOCK = 4096;
 const ENV_NAME = "UNKERNEL_TEST_OBJECT_HEADER";
+const SIGV4_ACCESS_ENV = "UNKERNEL_TEST_SIGV4_ACCESS";
+const SIGV4_SECRET_ENV = "UNKERNEL_TEST_SIGV4_SECRET";
+const SIGV4_SESSION_ENV = "UNKERNEL_TEST_SIGV4_SESSION";
 
 function fill(byte: number): Uint8Array {
 	return new Uint8Array(BLOCK).fill(byte);
@@ -316,6 +319,78 @@ test("headers files are strict and do not expose secret values in errors", async
 	}
 });
 
+test("a structured-cloned SigV4 spec signs object requests with environment-resolved credentials", async () => {
+	const dir = await tempdir();
+	const objects = await startObjects();
+	const oldAccess = process.env[SIGV4_ACCESS_ENV];
+	const oldSecret = process.env[SIGV4_SECRET_ENV];
+	const oldSession = process.env[SIGV4_SESSION_ENV];
+	process.env[SIGV4_ACCESS_ENV] = "test-access-key";
+	process.env[SIGV4_SECRET_ENV] = "test-secret-key";
+	process.env[SIGV4_SESSION_ENV] = "test-session-token";
+	try {
+		const port = (objects.server.address() as AddressInfo).port;
+		const spec: FileGenerationDiskSpec = {
+			kind: "file-generations",
+			dir,
+			generation: "sigv4-objects",
+			template: templateBytes(),
+			chunkStore: {
+				kind: "http",
+				id: "sigv4-objects-v1",
+				baseUrl: `http://127.0.0.1:${port}/bucket/`,
+				signing: {
+					kind: "sigv4",
+					region: "auto",
+					accessKeyEnv: SIGV4_ACCESS_ENV,
+					secretKeyEnv: SIGV4_SECRET_ENV,
+					sessionTokenEnv: SIGV4_SESSION_ENV,
+				},
+			},
+		};
+		const built = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
+		const disk = built.disks[0]!;
+		assert.ok(disk instanceof CowDisk);
+		await disk.write(3 * BLOCK, [fill(10)]);
+		await disk.flush();
+		await closeBuilt(disk);
+		const signed = objects.authorizations.find((value) => value.startsWith("AWS4-HMAC-SHA256 "));
+		assert.ok(signed);
+		assert.match(signed, /Credential=test-access-key\/\d{8}\/auto\/s3\/aws4_request/);
+		assert.match(signed, /SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token/);
+		assert.equal((await scanFileChunkStoreEntries(join(dir, ".chunks"))).entries.length, 0);
+	} finally {
+		for (const [name, old] of [[SIGV4_ACCESS_ENV, oldAccess], [SIGV4_SECRET_ENV, oldSecret], [SIGV4_SESSION_ENV, oldSession]] as const) {
+			if (old === undefined) delete process.env[name];
+			else process.env[name] = old;
+		}
+		await objects.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("SigV4 specs fail closed for missing credentials and authorization conflicts", () => {
+	delete process.env[SIGV4_ACCESS_ENV];
+	delete process.env[SIGV4_SECRET_ENV];
+	const signing = { kind: "sigv4" as const, region: "auto", accessKeyEnv: SIGV4_ACCESS_ENV, secretKeyEnv: SIGV4_SECRET_ENV };
+	assert.throws(
+		() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", signing }),
+		(error: unknown) => error instanceof Error && error.message.includes(`needs environment variable ${SIGV4_ACCESS_ENV}`) && !error.message.includes("test-secret-key"),
+	);
+	process.env[SIGV4_ACCESS_ENV] = "test-access-key";
+	process.env[SIGV4_SECRET_ENV] = "test-secret-key";
+	try {
+		assert.throws(
+			() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", headers: { authorization: "Bearer conflict" }, signing }),
+			/produced by SigV4 signing/,
+		);
+	} finally {
+		delete process.env[SIGV4_ACCESS_ENV];
+		delete process.env[SIGV4_SECRET_ENV];
+	}
+});
+
+
 test("the CLI rejects incomplete chunk-store configuration before booting", () => {
 	const cli = fileURLToPath(new URL("../js/cli.ts", import.meta.url));
 	const cases: Array<[string[], RegExp]> = [
@@ -323,6 +398,8 @@ test("the CLI rejects incomplete chunk-store configuration before booting", () =
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/"], /required together/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-header"], /HEADER=ENVVAR/],
 		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-headers-file", join(tmpdir(), `unkernel-missing-headers-${process.pid}.json`)], /headersFile cannot be read/],
+		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto"], /required together/],
+		[["--distro", "none", "--data-generations", "/tmp/unkernel-cli-unused", "--data-chunk-store-url", "http://127.0.0.1/", "--data-chunk-store-id", "objects", "--data-chunk-store-sigv4", "auto", "--data-chunk-store-sigv4-access-key-env", `UNKERNEL_MISSING_ACCESS_${process.pid}`, "--data-chunk-store-sigv4-secret-key-env", `UNKERNEL_MISSING_SECRET_${process.pid}`], /signing access key needs environment variable/],
 	];
 	for (const [args, message] of cases) {
 		const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
