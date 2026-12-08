@@ -12,7 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { ChunkStore, type ChunkStoreBackend } from "../core/chunk-store.ts";
+import { ChunkStore, type ChunkStoreBackend, type ChunkStoreEntry } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer, type OverlayGenerationWriteSerializer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
 import { FileOverlayStore, replayFileOverlayBatches, scanFileOverlayChunkReferences, writeFileOverlayCheckpointStore, type FileOverlayCompactionResult, type FileOverlayRecordEntry } from "./file-overlay-store.ts";
@@ -356,28 +356,40 @@ export interface FileOverlayGenerationGcResult {
  * GC takes the catalog's writer lock for the scan/delete pass; a caller that
  * already holds it passes it through the options. GC first verifies that every
  * referenced chunk exists and refuses ambiguous/corrupt catalogs before it
- * deletes anything. Catalogs bound to an external chunk store are refused
- * explicitly because the portable chunk-store API has no object listing from
- * which to discover garbage. Deletion durability is best-effort; a power loss
- * can resurrect garbage, never live data, and a later GC can repeat the pass.
+ * deletes anything. A catalog bound to an external chunk store needs a
+ * list-capable backend and `externalObjectsOwnedByCatalog: true`. That flag is
+ * the caller's explicit ownership invariant: every object visible under the
+ * backend's configured namespace belongs to this catalog alone. Neither the
+ * catalog nor content-addressed keys can prove that; a shared backend/prefix
+ * can contain objects live for another catalog, and listing them for deletion
+ * would be data loss. Deletion durability is best-effort; a power loss can
+ * resurrect garbage, never live data, and a later GC can repeat the pass.
  */
-export async function collectFileOverlayGenerationGarbage(rootDir: string, opts: { dryRun?: boolean } & FileOverlayGenerationCatalogOptions = {}): Promise<FileOverlayGenerationGcResult> {
+export async function collectFileOverlayGenerationGarbage(rootDir: string, opts: { dryRun?: boolean; externalObjectsOwnedByCatalog?: boolean } & FileOverlayGenerationCatalogOptions = {}): Promise<FileOverlayGenerationGcResult> {
 	const dryRun = opts.dryRun ?? false;
 	return withCatalogLock(rootDir, opts, async (held) => {
 		const resolved = await resolveCatalogChunks(rootDir, opts);
-		if (resolved.external) throw new OverlayGenerationError("external chunk-store catalogs do not support portable garbage collection: the portable chunk-store API cannot list objects");
-		const chunkDir = join(rootDir, ".chunks");
 		const chunks = resolved.chunks;
-		const scan = await scanFileChunkStoreEntries(chunkDir);
+		let entries: ChunkStoreEntry[];
+		let tempFiles: string[] = [];
+		if (resolved.external) {
+			if (opts.externalObjectsOwnedByCatalog !== true) throw new OverlayGenerationError("external chunk-store garbage collection needs externalObjectsOwnedByCatalog: true, and that is safe only when the backend namespace is dedicated to this catalog");
+			entries = [];
+			for await (const entry of chunks.list()) entries.push(entry);
+		} else {
+			const scan = await scanFileChunkStoreEntries(join(rootDir, ".chunks"));
+			entries = scan.entries;
+			tempFiles = scan.tempFiles;
+		}
 		const generations = await listFileOverlayGenerations(rootDir);
 		const referenced = new Set<string>();
 		for (const meta of generations) {
 			for (const key of await scanFileOverlayChunkReferences(generationDir(rootDir, meta.id))) referenced.add(key);
 		}
-		const stored = new Map(scan.entries.map((entry) => [entry.key, entry.bytes]));
+		const stored = new Map(entries.map((entry) => [entry.key, entry.bytes]));
 		for (const key of referenced) if (!stored.has(key)) throw invalid(`a generation references missing chunk ${key}`);
 		let unreferencedChunks = 0, unreferencedBytes = 0, deletedChunks = 0, deletedBytes = 0;
-		for (const entry of scan.entries) {
+		for (const entry of entries) {
 			if (referenced.has(entry.key)) continue;
 			unreferencedChunks++;
 			unreferencedBytes += entry.bytes;
@@ -389,7 +401,7 @@ export async function collectFileOverlayGenerationGarbage(rootDir: string, opts:
 		}
 		let tempFilesRemoved = 0;
 		if (!dryRun) {
-			for (const path of scan.tempFiles) {
+			for (const path of tempFiles) {
 				await rm(path, { force: true });
 				tempFilesRemoved++;
 			}
@@ -398,14 +410,14 @@ export async function collectFileOverlayGenerationGarbage(rootDir: string, opts:
 		return {
 			dryRun,
 			generations: generations.length,
-			storedChunks: scan.entries.length,
-			storedBytes: scan.entries.reduce((n, entry) => n + entry.bytes, 0),
+			storedChunks: entries.length,
+			storedBytes: entries.reduce((n, entry) => n + entry.bytes, 0),
 			referencedChunks: referenced.size,
 			unreferencedChunks,
 			unreferencedBytes,
 			deletedChunks,
 			deletedBytes,
-			tempFiles: scan.tempFiles.length,
+			tempFiles: tempFiles.length,
 			tempFilesRemoved,
 		};
 	});
