@@ -1603,6 +1603,81 @@ export class HttpBase implements DiskBase {
 	}
 }
 
+/**
+ * One logical HTTP image split into ordered fixed-size files. Each part is
+ * a strict HttpBase, so validators stay per file while the composite identity
+ * changes when any part changes. The first implementation opens all parts at
+ * once (one small Range probe per file); it is meant for a handful of large
+ * CDN/static-hosting files, not thousands of shards.
+ */
+export class HttpPartsBase implements DiskBase {
+	readonly parts: HttpBase[];
+	readonly partSize: number;
+	readonly size: number;
+	readonly identity: string;
+
+	private constructor(parts: HttpBase[], partSize: number) {
+		this.parts = parts;
+		this.partSize = partSize;
+		this.size = parts.reduce((n, part) => n + part.size, 0);
+		this.identity = `multipart ${parts.length} ${this.size}\n${parts.map((part) => part.identity).join("\n")}`;
+	}
+
+	static async open(urls: string[], partSize: number, opts: HttpBaseOptions = {}): Promise<HttpPartsBase> {
+		if (!urls.length) throw new Error("multipart HTTP disk: no parts");
+		if (!Number.isSafeInteger(partSize) || partSize <= 0) throw new Error(`multipart HTTP disk: invalid partSize ${partSize}`);
+		// A part's own distro header cannot describe the composite image. Open
+		// without automatic prefetch/background; composite prefetch policy is a
+		// deliberate follow-up rather than accidentally fetching every shard.
+		const parts = await Promise.all(urls.map((url) => HttpBase.open(url, { ...opts, prefetch: false, background: false })));
+		for (let i = 0; i < parts.length - 1; i++) {
+			if (parts[i]!.size !== partSize) throw new Error(`multipart HTTP disk: part ${i} is ${parts[i]!.size} bytes, partSize is ${partSize}`);
+		}
+		if (parts.at(-1)!.size > partSize) throw new Error(`multipart HTTP disk: last part is ${parts.at(-1)!.size} bytes, larger than partSize ${partSize}`);
+		return new HttpPartsBase(parts, partSize);
+	}
+
+	/** Aggregate fetch counters of the parts. */
+	get stats(): HttpBaseStats {
+		const out: HttpBaseStats = {
+			requests: 0, bytes: 0, lazyRequests: 0, prefetch: 0, prefetchBytes: 0, prefetchState: "none",
+			background: 0, backgroundBytes: 0, backgroundState: "none", aheadRequests: 0, aheadBytes: 0,
+		};
+		for (const part of this.parts) {
+			const s = part.stats;
+			out.requests += s.requests;
+			out.bytes += s.bytes;
+			out.lazyRequests += s.lazyRequests;
+			out.prefetchBytes += s.prefetchBytes;
+			out.backgroundBytes += s.backgroundBytes;
+			out.aheadRequests += s.aheadRequests;
+			out.aheadBytes += s.aheadBytes;
+		}
+		return out;
+	}
+
+	async read(off: number, len: number): Promise<Uint8Array> {
+		if (len <= 0) return new Uint8Array(0);
+		const first = Math.floor(off / this.partSize);
+		const last = Math.floor((off + len - 1) / this.partSize);
+		if (first === last) {
+			const partOff = off - first * this.partSize;
+			const r = this.parts[first]!.read(partOff, len);
+			return r instanceof Promise ? r : Promise.resolve(r);
+		}
+		const out = new Uint8Array(len);
+		for (let p = first; p <= last; p++) {
+			const partStart = p * this.partSize;
+			const start = Math.max(off, partStart);
+			const end = Math.min(off + len, partStart + this.partSize);
+			const r = this.parts[p]!.read(start - partStart, end - start);
+			const data = r instanceof Promise ? await r : r;
+			out.set(data, start - off);
+		}
+		return out;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // A read-only disk straight from a base (no overlay): a distro image.
 
