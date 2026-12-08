@@ -1741,6 +1741,7 @@ export class HttpPartsBase implements DiskBase {
 			else if (s.backgroundState === "running" && out.backgroundState !== "failed") out.backgroundState = "running";
 			else if (s.backgroundState === "waiting" && out.backgroundState === "none") out.backgroundState = "waiting";
 			else if (s.backgroundState === "done" && out.backgroundState === "none") out.backgroundState = "done";
+			else if (s.backgroundState === "skipped" && out.backgroundState === "none") out.backgroundState = "skipped";
 		}
 		if (this.#prefetchTarget) out.prefetch = this.#prefetchTarget;
 		if (this.#backgroundTarget) out.background = this.#backgroundTarget;
