@@ -154,7 +154,7 @@ Add an optional config fragment/build profile analogous to computerplease: `CONF
 - documentation states the performance and security tradeoff.
 ```
 
-Status: not implemented; kernel toolchain and validation are blocked in this VM.
+Status: superseded before publication. Upstream closed [#120](https://github.com/pithings/unkernel/issues/120) by adding zram/zswap swap as SDK, CLI and page options (visible in current upstream `main`), so this draft should not be opened.
 
 ### 4.3 Rewind/fork disk generations
 
