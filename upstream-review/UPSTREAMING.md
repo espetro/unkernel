@@ -14,7 +14,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | Fork PR | Upstream topic | Status and evidence |
 |---|---|---|
 | [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Implementation-ready. 44/44 net tests; deterministic refusal measurement in PR |
-| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 3.10) | First implementation slice. Typecheck and focused router checks pass |
+| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 4.10) | First implementation slice. Typecheck and focused router checks pass |
 | [PR #5 — net: add declarative L4/DNS egress policies](https://github.com/espetro/unkernel/pull/5) | New network-policy issue | Base of the split network-policy chain |
 | [PR #6 — net: export policy audit events as OCSF](https://github.com/espetro/unkernel/pull/6) | New network-policy issue | Stacked on PR #5 |
 | [PR #7 — net: add endpoint-scoped credential injection](https://github.com/espetro/unkernel/pull/7) | New network-policy issue | Stacked on PR #6 |
@@ -22,9 +22,9 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #9 — net: add tamper-evident policy audit exports](https://github.com/espetro/unkernel/pull/9) | New network-policy issue | Stacked on PR #8 |
 | [PR #10 — net: add selective TLS HTTP policy termination](https://github.com/espetro/unkernel/pull/10) | New network-policy issue | Stacked on PR #9; highest-risk security adapter |
 | [PR #11 — net: proxy custom backends in worker mode](https://github.com/espetro/unkernel/pull/11) | [#15](https://github.com/pithings/unkernel/issues/15), worker custom `NetBackend` | Implementation-ready. Typecheck and worker-proxy tests pass; round-trip measurements in PR |
-| [PR #12 — disk: flush file images off the vCPU thread](https://github.com/espetro/unkernel/pull/12) | [#197](https://github.com/pithings/unkernel/issues/197), fsync stalls | Host-side implementation slice. 128 MiB flush event-loop lag improved from 42.1 ms synchronous to 1.2 ms asynchronous; guest-clock validation is kernel-blocked |
+| [PR #12 — disk: flush file images off the vCPU thread](https://github.com/espetro/unkernel/pull/12) | [#197](https://github.com/pithings/unkernel/issues/197), fsync stalls | Host-side implementation slice. 128 MiB flush event-loop lag improved from 42.1 ms synchronous to 1.2 ms asynchronous; guest-clock validation is now measurable with the release kernel bundle but still pending |
 | [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Fixes a pre-existing Node 26 race reproduced on unmodified `main`; full block suite 36/36 locally |
-| [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 3.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
+| [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | New streaming-snapshot issue (draft 4.4) | First implementation slice. 8/8 focused tests; streaming encode avoids a second snapshot-sized contiguous allocation; measurements in PR |
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 18/18 fixture tests; streaming archive and package-scan measurements in PR; conservative Pydantic v1/v2/unknown evidence and exact-token Node/Python lockfile transitive native dependency evidence included |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
@@ -45,35 +45,67 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #31 — test: cover overlay generations with random differential IO](https://github.com/espetro/unkernel/pull/31) | New disk-generations issue (draft 4.3) | Validation hardening stacked on PR #29. 44/44 focused storage tests; 360 deterministic random saves, 27 forks, compaction/GC/reopen composition and validation-cost measurements in PR |
 | [PR #32 — disk: flatten file overlay generation chains](https://github.com/espetro/unkernel/pull/32) | New disk-generations issue (draft 4.3) | Chain-depth flattening slice stacked on PR #31. 46/46 focused storage tests; 32-generation reopen median improved 5.10 ms to 0.14 ms with zero copied chunk objects in the PR benchmark |
 | [PR #34 — disk: open data disks from file generation catalogs](https://github.com/espetro/unkernel/pull/34) | New disk-generations issue (draft 4.3) | Node data-disk/CLI integration slice stacked on PR #32. 37/37 focused storage tests; self-contained template seeding, worker-crossing spec and CLI smoke; seed/reopen/write-flush measurements in PR |
+| [PR #36 — kernel: cache verified SMP kernel derivations](https://github.com/espetro/unkernel/pull/36) | [#43](https://github.com/pithings/unkernel/issues/43), host-side SMP derivation | Implementation-ready host-side slice. Verified-hit median 21.6–25.8 ms versus 126.7–129.3 ms cold on the exact release bundle; byte-identical output, package build/typecheck/focused tests pass, real-kernel two-boot smoke shows one hit. Guest RCU/`udhcpc` and first-boot cost are explicitly out of scope |
 | [PR #35 — snapshot: do not retain completed hold snapshots](https://github.com/espetro/unkernel/pull/35) | [#177](https://github.com/pithings/unkernel/issues/177) | Closed superseded: upstream already landed a more precise per-hold signal design; kept only as fork-local validation evidence |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
-Common validation blocker: this VM lacks the gitignored `vendor/build/bundle/unkernel.wasm`, so real kernel boot/API integration has not been run for any fork PR. Browser tests were not run because repository instructions say not to run them unless asked.
+Validation note: the exact npm release artifacts for upstream `e33fa0c` (`unkernel@0.3.0-261208-e33fa0c`) were copied into the gitignored `vendor/build/` locations on this VM. A real base-shell kernel boot now succeeds, so the blanket missing-kernel-bundle blocker is gone. PR-specific real-kernel validation is still pending unless a row says otherwise; distro images and a modified-kernel toolchain are still not available here. Browser tests were not run because repository instructions say not to run them unless asked.
 
-Fork synchronization note: fork `main` was strictly behind upstream and was fast-forwarded to upstream `e33fa0c` on 2026-12-08. PRs are being re-audited/rebased serially against that base; rows still describe their last validated state before rebase unless updated.
+Fork synchronization note: fork `main` was fast-forwarded to upstream `e33fa0c` on 2026-12-08. All open implementation PRs have now been re-audited and rebased serially against that base; the storage chain was linearized, and PR #22/#35 were closed as superseded where upstream already landed better or equivalent fixes. Rows describe post-rebase validation unless explicitly marked pending.
 
 ## 3. Existing upstream issue disposition
 
 | Upstream issue | Current upstream state | Fork disposition |
 |---|---|---|
-| [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Closed upstream | No fork action needed unless regression evidence appears |
-| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | Upstream fixed with a per-hold signal; fork PR #35 was validation only and is closed superseded |
-| [#44](https://github.com/pithings/unkernel/issues/44) Wisp half-close/DNS semantics | Closed upstream | No fork action needed |
-| [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Closed upstream | OpenShell composition remains an integration validation topic, not a config implementation issue |
-| [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
-| [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open | Partially addressed by PR #12; needs real-kernel guest-clock validation and possibly kernel-side semantics |
-| [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open | Addressed by PR #3, pending owner review |
+| [#1](https://github.com/pithings/unkernel/issues/1) “try it” links configured by `unkernel.json` | Open | Business/integration candidate; small web/docs surface but needs product UX decision before implementation |
+| [#2](https://github.com/pithings/unkernel/issues/2) Chrome extension for internet/network access | Open | Potentially high network-distribution ROI, but a security/architecture design issue first; not a quick implementation PR |
 | [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Open | Addressed by PR #11, pending owner review |
-| [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Closed upstream | Upstream implemented `kernelFetch`; fork PR #22 is closed superseded |
-| [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open | Addressed by PR #23, pending owner review; stacked on PR #13 only for a clean Node 26 test baseline |
-| [#119](https://github.com/pithings/unkernel/issues/119) `--disk-size` for new data images | Open | Addressed by PR #24, pending owner review; guest growfs validation remains real-kernel blocked |
-| [#169](https://github.com/pithings/unkernel/issues/169) browser-compatible WebSocket client | Open | Addressed by PR #25, pending owner review; real-kernel end-to-end validation remains kernel-bundle blocked |
-| [#41](https://github.com/pithings/unkernel/issues/41) upload/download files in the guest | Open | Addressed as a buffered small-file SDK slice by PR #30, pending owner review; streaming/large-file transfer and real-kernel validation remain follow-up work |
+| [#24](https://github.com/pithings/unkernel/issues/24) local-network-access server | Open | High enterprise/connectivity relevance; needs explicit trust/deployment design before code |
+| [#25](https://github.com/pithings/unkernel/issues/25) avoid confusion with Anil's Unikernel | Open | Low-risk docs/naming clarification; low but positive ROI |
+| [#30](https://github.com/pithings/unkernel/issues/30) virtio-gpu HOST3D mappable blob shm | Open | GPU/kernel architecture work; XXL and browser/GPU-validation blocked here |
+| [#34](https://github.com/pithings/unkernel/issues/34) sound underruns while main thread is busy with GL | Open | Real browser-performance issue; needs browser profiling and scheduling design, not a blind host patch |
+| [#41](https://github.com/pithings/unkernel/issues/41) upload/download files in the guest | Open | Addressed as a buffered small-file SDK slice by PR #30, pending owner review; streaming/large-file transfer and PR-specific real-kernel validation remain follow-up work |
+| [#43](https://github.com/pithings/unkernel/issues/43) SMP first program starts about 350 ms later | Open | Host-side repeated-derivation slice addressed by PR #36; guest RCU/`udhcpc` cost, secondary CPU bring-up and first-boot derivation remain open |
+| [#48](https://github.com/pithings/unkernel/issues/48) more distros | Open | Ecosystem/templates topic; broad distro support is explicitly not a high-ROI core implementation item |
+| [#55](https://github.com/pithings/unkernel/issues/55) CLI automatic update check | Open | Low ROI and privacy/offline tradeoffs; not recommended before maintainer demand |
+| [#56](https://github.com/pithings/unkernel/issues/56) Kwtty-like host file sharing alternative | Open | Overlaps PR #30 and host filesystem mounts; collect use cases before another transport |
+| [#63](https://github.com/pithings/unkernel/issues/63) projects using unkernel | Open | Ecosystem documentation, not runtime code |
+| [#79](https://github.com/pithings/unkernel/issues/79) host filesystem invalidation/inotify | Open | Correctness-important but cross-layer kernel/9p/host protocol work; not a quick isolated PR |
+| [#92](https://github.com/pithings/unkernel/issues/92) native x86-64/i386 kwemu frontend | Open | XXL multi-year ISA maintenance commitment; not recommended as a near-term ROI item |
+| [#101](https://github.com/pithings/unkernel/issues/101) native sshd integration | Open | Useful server/development integration but requires credential/exposure security design first |
+| [#102](https://github.com/pithings/unkernel/issues/102) detachable PIPES sessions through snapshot restore | Open | High durable-execution/UX relevance; investigate as a pure JS/protocol slice after current performance items |
+| [#104](https://github.com/pithings/unkernel/issues/104) terminal up/down command support | Open | Small UI/terminal compatibility item; low core ROI |
+| [#105](https://github.com/pithings/unkernel/issues/105) UI language switch | Open | Product localization effort; outside core ROI priorities |
+| [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Closed upstream | OpenShell composition remains an integration validation topic, not a config implementation issue |
+| [#119](https://github.com/pithings/unkernel/issues/119) `--disk-size` for new data images | Open | Addressed by PR #24, pending owner review; guest growfs validation is pending |
+| [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Closed upstream | No fork action needed unless regression evidence appears |
+| [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open | Addressed by PR #3, pending owner review |
+| [#130](https://github.com/pithings/unkernel/issues/130) kernel config for Debian ufw netfilter pieces | Open | Small kernel-config change but modified-kernel build/validation is toolchain-blocked here |
+| [#131](https://github.com/pithings/unkernel/issues/131) enable `CONFIG_KALLSYMS` | Open | Small kernel-config change but modified-kernel build/validation is toolchain-blocked here |
 | [#132](https://github.com/pithings/unkernel/issues/132) official MCP server | Open | Alpha addressed by PR #15, pending owner review |
-| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
-| [#100](https://github.com/pithings/unkernel/issues/100) native x86-64 frontend | Open | XXL; not recommended as a near-term ROI item |
+| [#136](https://github.com/pithings/unkernel/issues/136) upstream Android work | Open | Platform ecosystem epic; not a near-term fork implementation |
+| [#144](https://github.com/pithings/unkernel/issues/144) Android Adreno WebGPU matvec failure | Open | Device/GPU reproduction blocked in this VM |
+| [#169](https://github.com/pithings/unkernel/issues/169) browser-compatible WebSocket client | Open | Addressed by PR #25, pending owner review; real-kernel end-to-end validation is unblocked but pending |
+| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | Upstream fixed with a per-hold signal; fork PR #35 was validation only and is closed superseded |
+| [#191](https://github.com/pithings/unkernel/issues/191) requests being filtered | Open | Needs reproduction/details; no fork action yet |
+| [#192](https://github.com/pithings/unkernel/issues/192) patch automation at `/init` time | Open | Supply-chain/security-sensitive design topic, not an implementation-first candidate |
+| [#194](https://github.com/pithings/unkernel/issues/194) curl TTFB about 0.55 s versus 0.09 s host | Open | High-value performance measurement candidate now that the release kernel boot is available; investigate before choosing a fix |
+| [#196](https://github.com/pithings/unkernel/issues/196) compiled code not reused across PIE processes with ASLR | Open | Potentially large CPU-performance win, but kwemu/Zig/kernel-toolchain work is blocked here |
+| [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open | Partially addressed by PR #12; real-kernel guest-clock validation is now possible but pending, and kernel-side semantics may remain |
+| [#201](https://github.com/pithings/unkernel/issues/201) unkernel-in-unkernel Easter egg | Open | Novelty; not ROI-oriented |
 | [#211](https://github.com/pithings/unkernel/issues/211) iPadOS Safari crash | Open | Device/browser reproduction blocked in this VM |
+| [#214](https://github.com/pithings/unkernel/issues/214) Podman success story | Open | Ecosystem documentation/evidence, not runtime code |
+| [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open | Addressed by PR #23, pending owner review; stacked on PR #13 only for a clean Node 26 test baseline |
+| [#229](https://github.com/pithings/unkernel/issues/229) OpenClaw launcher entry | Open | Demo/application-launcher scope, not core ROI |
+| [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
+| [#231](https://github.com/pithings/unkernel/issues/231) whether current 3D frame rate is a ceiling | Open | Measurement/documentation question; needs browser/GPU profiling rather than speculative code |
+| [#232](https://github.com/pithings/unkernel/issues/232) control available storage per distro | Open | Useful persistence/product feature; web OPFS/IndexedDB design needed, browser validation required |
+| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | Epic; first useful PR is a measurement harness/adapter contract, not transparent routing |
+| [#234](https://github.com/pithings/unkernel/issues/234) let JavaScript set kwnet MTU/netif capabilities | Open | Performance/correctness-relevant but crosses the kernel network interface; modified-kernel validation blocked here |
+| [#245](https://github.com/pithings/unkernel/issues/245) upstream KBuild changes | Open | Kernel-build upstreaming/maintenance topic, not near-term runtime ROI |
+| [#250](https://github.com/pithings/unkernel/issues/250) LayerFS integration | Open | Unclear integration/requirements; needs design evidence before code |
+| [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Closed upstream | Upstream implemented `kernelFetch`; fork PR #22 is closed superseded |
 
 ## 4. Copy-ready new upstream issue drafts
 
@@ -374,20 +406,22 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 ## 6. Recommended review/publication order
 
 1. Test correctness prerequisite: PR #13.
-2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #22 (#272), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30 (#41).
+2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side), PR #23 (#228, after PR #13), PR #24 (#119, after PR #13), PR #25 (#169), PR #30 (#41), PR #36 (#43 host-side).
 3. Agent validation infrastructure: PR #4.
 4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, then disk-generation PRs #19, #20, #28, #29, #31, #32 and #34.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
 8. WASI productization slices PR #27 and PR #33.
-9. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction.
+9. Investigation-before-code performance items: #194 curl/TTFB measurement, then #102 detachable pipes if the protocol slice is truly host-side.
+10. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction, #130/#131 kernel config, #196 ASLR/JIT reuse, #234 kwnet capabilities.
 
-## 7. Explicitly blocked rather than silently done
+## 7. Explicitly blocked or pending rather than silently done
 
-- Real kernel boot/API validation for every runtime-affecting PR: missing `vendor/build/bundle/unkernel.wasm` in this VM.
+- PR-specific real kernel boot/API validation: now possible for base-shell paths with the exact npm release bundle, but still has to be run and interpreted per PR; distro images are not yet available here.
+- Modified-kernel validation: still blocked because this VM has the release binary but not the kernel/toolchain source build needed for changed kernels.
 - Browser validation: intentionally not run without being asked.
-- Kernel config/toolchain work (swap profile, kernel-level fsync semantics): missing kernel toolchain/bundle.
+- Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): missing modified-kernel toolchain/validation.
 - workerd wakeup reproduction: needs a credible workerd harness/environment.
-- iPadOS crash reproduction: needs the affected browser/device.
+- iPadOS and Android/GPU reproductions: need the affected browsers/devices.
 - x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
