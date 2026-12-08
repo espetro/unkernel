@@ -371,7 +371,7 @@ export function serveNetBackend(backend: NetBackend, post: NetProxyPost<NetProxy
 		// no drain event. The interval backs off and caps at 256 ms.
 		const startPoll = () => {
 			if (flow.pollTimer !== undefined) return;
-			const delays = [2, 8, 32, 128];
+			const delays = [2, 8, 32, 128, 256];
 			const poll = (at: number) => {
 				flow.pollTimer = setTimeout(() => {
 					flow.pollTimer = undefined;
