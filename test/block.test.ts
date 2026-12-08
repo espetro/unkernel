@@ -19,7 +19,7 @@ import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
-import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
+import { FileBase, FileDisk, createImageFromKwsparse, parseByteSize } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
 
@@ -458,6 +458,18 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 		const file = path.join(dir, "data.img");
 		assert.deepEqual(await createImageFromKwsparse(file, tpl), { size, blocks: 2 });
 		await assert.rejects(createImageFromKwsparse(file, tpl), /EEXIST/, "never replaces an existing image");
+		const larger = path.join(dir, "larger.img");
+		assert.deepEqual(await createImageFromKwsparse(larger, tpl, { size: size + 512 }), { size: size + 512, blocks: 2 });
+		assert.equal(fs.statSync(larger).size, size + 512);
+		assert.ok(fs.statSync(larger).blocks * 512 < size, "the extra logical size stays sparse");
+		await assert.rejects(createImageFromKwsparse(path.join(dir, "small.img"), tpl, { size: size - 512 }), /smaller than the template/);
+		assert.equal(parseByteSize("20G"), 20 * 1024 ** 3);
+		assert.equal(parseByteSize("512mb"), 512 * 1024 ** 2);
+		assert.equal(parseByteSize("1.5K"), 1536);
+		assert.equal(parseByteSize("4096"), 4096);
+		assert.throws(() => parseByteSize("0"), /positive/);
+		assert.throws(() => parseByteSize("1.5"), /whole number/);
+		assert.throws(() => parseByteSize("lots"), /invalid byte size/);
 		assert.ok(fs.statSync(file).blocks * 512 < 1048576, "written sparse");
 		const d = new FileDisk(file);
 		try {

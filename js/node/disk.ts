@@ -217,17 +217,32 @@ export async function openDistroDisk(src: string, { prefetch, ignoreValidator, l
 	}
 }
 
+/** Parse a byte size: bytes, or K/M/G/T (optionally with a B suffix) as powers of 1024. */
+export function parseByteSize(text: string): number {
+	const m = /^([0-9]+(?:\.[0-9]+)?)(b|[kmgt]b?)?$/i.exec(text.trim());
+	if (!m) throw new Error(`invalid byte size "${text}" (examples: 512M, 20G, 1073741824)`);
+	const unit = (m[2] ?? "").toLowerCase();
+	const power = unit.startsWith("k") ? 1 : unit.startsWith("m") ? 2 : unit.startsWith("g") ? 3 : unit.startsWith("t") ? 4 : 0;
+	const size = Number(m[1]) * 1024 ** power;
+	if (!Number.isSafeInteger(size) || size <= 0) throw new Error(`invalid byte size "${text}": not a positive whole number of bytes`);
+	return size;
+}
+
 /**
  * Create a disk image file from a kwsparse image (gzipped or not), sparse:
- * only the stored blocks are written. Fails if `path` exists, so it never
- * replaces a data disk.
+ * only the stored blocks are written. `size` makes the logical device larger
+ * than the template (the guest grows the file system to it), never smaller.
+ * Fails if `path` exists, so it never replaces a data disk.
  */
-export async function createImageFromKwsparse(path: string, bytes: Uint8Array | ArrayBuffer): Promise<{ size: number; blocks: number }> {
+export async function createImageFromKwsparse(path: string, bytes: Uint8Array | ArrayBuffer, opts: { size?: number } = {}): Promise<{ size: number; blocks: number }> {
 	const img = await readKwsparse(bytes);
+	const size = opts.size ?? img.size;
+	if (!Number.isSafeInteger(size) || size < img.size) throw new Error(`disk image size ${size} is smaller than the template's ${img.size}`);
+	if (size % 512) throw new Error(`disk image size ${size} is not a multiple of 512 bytes`);
 	const tmp = `${path}.tmp-${process.pid}`;
 	const fd = fs.openSync(tmp, "wx");
 	try {
-		fs.ftruncateSync(fd, img.size);
+		fs.ftruncateSync(fd, size);
 		img.indices.forEach((b, i) => writeAt(fd, img.block(i), b * img.blockSize));
 		fs.fsyncSync(fd);
 		fs.closeSync(fd);
@@ -241,5 +256,5 @@ export async function createImageFromKwsparse(path: string, bytes: Uint8Array | 
 	} finally {
 		fs.rmSync(tmp, { force: true });
 	}
-	return { size: img.size, blocks: img.indices.length };
+	return { size, blocks: img.indices.length };
 }
