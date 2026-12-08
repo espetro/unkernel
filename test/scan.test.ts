@@ -125,6 +125,24 @@ test("native dependencies and install scripts demote Bolo and explain the risk",
 	}
 });
 
+test("Node lockfile transitive native evidence is exact-token evidence, not a substring match", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({ packages: { "node_modules/sharp-cli": {}, "node_modules/leftpad": {} } }));
+		const clean = await scanWorkload(dir);
+		assert.ok(!codes(clean).includes("UKSCAN109"), JSON.stringify(clean.diagnostics));
+
+		writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({ packages: { "node_modules/sharp": {}, "node_modules/leftpad": {} } }));
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN109"), JSON.stringify(report.diagnostics));
+		assert.equal(route(report, "bolo").fit, "fallback");
+		assert.equal(route(report, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
@@ -136,6 +154,21 @@ test("FastAPI and Pydantic do not become a false pyscriptc native-compile promis
 		assert.equal(route(report, "remote-native").fit, "recommended");
 		assert.equal(route(report, "unkernel").fit, "feasible");
 		assert.ok(codes(report).includes("UKSCAN202"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Python lockfile pydantic-core evidence upgrades unknown Pydantic evidence conservatively", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "pydantic\n");
+		writeFileSync(path.join(dir, "uv.lock"), '[[package]]\nname = "pydantic"\n\n[[package]]\nname = "pydantic-core"\n');
+		writeFileSync(path.join(dir, "models.py"), "from pydantic import BaseModel\n");
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN206"), JSON.stringify(report.diagnostics));
+		assert.ok(codes(report).includes("UKSCAN208"), JSON.stringify(report.diagnostics));
+		assert.equal(route(report, "remote-native").fit, "recommended");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
