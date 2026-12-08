@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { assertChunkKey, type ChunkStoreBackend, type ChunkStoreUsage } from "../core/chunk-store.ts";
+import { assertChunkKey, type ChunkStoreBackend, type ChunkStoreEntry, type ChunkStoreUsage } from "../core/chunk-store.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 function notFound(error: unknown): boolean {
@@ -125,6 +125,10 @@ export class FileChunkStoreBackend implements ChunkStoreBackend {
 
 	async delete(key: string): Promise<void> {
 		await rm(this.#path(key), { force: true });
+	}
+
+	async list(): Promise<ChunkStoreEntry[]> {
+		return (await scanFileChunkStoreEntries(this.dir)).entries;
 	}
 
 	async usage(): Promise<ChunkStoreUsage> {

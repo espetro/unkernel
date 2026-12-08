@@ -29,6 +29,7 @@ import {
 	type ChunkStoreBackend,
 } from "../js/core/chunk-store.ts";
 import { HttpChunkStoreBackend, HttpChunkStoreError } from "../js/core/chunk-store-http.ts";
+import { sigV4Fetch } from "../js/core/sigv4.ts";
 import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
 
 function patterned(bytes: number, seed = 0): Uint8Array {
@@ -55,6 +56,12 @@ function split(data: Uint8Array, sizes: number[]): Uint8Array[] {
 
 async function* asyncParts(parts: Uint8Array[]): AsyncGenerator<Uint8Array> {
 	for (const part of parts) yield part;
+}
+
+async function listed(store: ChunkStore): Promise<Array<{ key: string; bytes: number }>> {
+	const out: Array<{ key: string; bytes: number }> = [];
+	for await (const entry of store.list()) out.push(entry);
+	return out;
 }
 
 async function conformance(name: string, make: () => Promise<{ backend: ChunkStoreBackend; cleanup?: () => Promise<void> }>) {
@@ -195,6 +202,86 @@ async function httpObjectFixture(): Promise<HttpObjectFixture> {
 await conformance("http object backend", async () => {
 	const fixture = await httpObjectFixture();
 	return { backend: fixture.backend, cleanup: fixture.cleanup };
+});
+
+test("memory and file backends list committed chunk entries", async () => {
+	const data = patterned(128, 11);
+	const memory = new ChunkStore(new MemoryChunkStoreBackend());
+	const put = await memory.put(data);
+	assert.deepEqual(await listed(memory), [{ key: put.key, bytes: data.byteLength }]);
+
+	const dir = await mkdtemp(join(tmpdir(), "unkernel-chunks-list-"));
+	try {
+		const file = new ChunkStore(new FileChunkStoreBackend(dir));
+		assert.deepEqual(await listed(file), []);
+		const filePut = await file.put(data);
+		assert.deepEqual(await listed(file), [{ key: filePut.key, bytes: data.byteLength }]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("http object backend lists S3 objects across continuation pages", async () => {
+	const digestA = `aa${"a".repeat(62)}`;
+	const digestB = `bb${"b".repeat(62)}`;
+	const digestC = `cc${"c".repeat(62)}`;
+	const entryXml = (digest: string, bytes: number) => `<Contents><Key>objects/${digest.slice(0, 2)}/${digest}</Key><Size>${bytes}</Size></Contents>`;
+	const pages = [
+		`<ListBucketResult>${entryXml(digestA, 3)}${entryXml(digestB, 4)}<IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;1</NextContinuationToken></ListBucketResult>`,
+		`<ListBucketResult>${entryXml(digestC, 5)}<IsTruncated>false</IsTruncated></ListBucketResult>`,
+	];
+	const urls: string[] = [];
+	const backend = new HttpChunkStoreBackend({
+		baseUrl: "https://objects.example/bucket/",
+		prefix: "objects",
+		listObjects: true,
+		fetchFn: async (input) => {
+			urls.push(input);
+			return new Response(pages[urls.length - 1], { status: 200 });
+		},
+	});
+	const store = new ChunkStore(backend);
+	assert.deepEqual(await listed(store), [
+		{ key: `sha256:${digestA}`, bytes: 3 },
+		{ key: `sha256:${digestB}`, bytes: 4 },
+		{ key: `sha256:${digestC}`, bytes: 5 },
+	]);
+	assert.equal(urls.length, 2);
+	const first = new URL(urls[0]!);
+	assert.equal(first.pathname, "/bucket");
+	assert.equal(first.searchParams.get("list-type"), "2");
+	assert.equal(first.searchParams.get("prefix"), "objects/");
+	assert.equal(new URL(urls[1]!).searchParams.get("continuation-token"), "tok&1");
+});
+
+test("SigV4 signing wraps list requests without special-casing query parameters", async () => {
+	const empty = `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`;
+	const seen: Array<{ url: string; authorization: unknown; payload: unknown }> = [];
+	const signingFetch = sigV4Fetch({
+		accessKeyId: "AKIDEXAMPLE",
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+		region: "us-east-1",
+		now: () => new Date("2015-08-30T12:36:00Z"),
+	}, async (input, init) => {
+		const headers = new Headers(init?.headers);
+		seen.push({ url: input, authorization: headers.get("authorization"), payload: headers.get("x-amz-content-sha256") });
+		return new Response(empty, { status: 200 });
+	});
+	const store = new ChunkStore(new HttpChunkStoreBackend({ baseUrl: "https://example-bucket.s3.us-east-1.amazonaws.com/", prefix: "objects", listObjects: true, fetchFn: signingFetch }));
+	assert.deepEqual(await listed(store), []);
+	assert.equal(seen.length, 1);
+	assert.equal(typeof seen[0]!.authorization, "string");
+	assert.match(String(seen[0]!.authorization), /^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/20150830\/us-east-1\/s3\/aws4_request, SignedHeaders=/);
+	assert.equal(seen[0]!.payload, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+	assert.equal(new URL(seen[0]!.url).searchParams.get("list-type"), "2");
+});
+
+test("http object backend listing is opt-in and strict about foreign object keys", async () => {
+	const xml = `<ListBucketResult><Contents><Key>objects/not-a-chunk</Key><Size>1</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>`;
+	const disabled = new ChunkStore(new HttpChunkStoreBackend({ baseUrl: "https://objects.example/", prefix: "objects" }));
+	await assert.rejects(listed(disabled), /listing is disabled/);
+	const invalid = new ChunkStore(new HttpChunkStoreBackend({ baseUrl: "https://objects.example/", prefix: "objects", listObjects: true, fetchFn: async () => new Response(xml, { status: 200 }) }));
+	await assert.rejects(listed(invalid), /outside the chunk key layout/);
 });
 
 test("http object backend writes fanout object keys and caller headers", async () => {

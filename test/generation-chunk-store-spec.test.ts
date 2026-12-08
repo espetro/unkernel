@@ -54,7 +54,17 @@ async function startObjects(opts: { authorize?: (authorization: string | undefin
 	const objects = new Map<string, Buffer>();
 	const authorizations: string[] = [];
 	const server = createServer(async (req, res) => {
-		const key = new URL(req.url ?? "/", "http://objects.invalid").pathname;
+		const url = new URL(req.url ?? "/", "http://objects.invalid");
+		const key = url.pathname;
+		if (req.method === "GET" && url.searchParams.get("list-type") === "2") {
+			const prefix = url.searchParams.get("prefix") ?? "";
+			const entries = [...objects.entries()].map(([objectKey, data]) => [objectKey.startsWith("/bucket/") ? objectKey.slice("/bucket/".length) : objectKey.slice(1), data] as const)
+				.filter(([objectKey]) => objectKey.startsWith(prefix))
+				.sort(([a], [b]) => a < b ? -1 : 1);
+			res.statusCode = 200;
+			res.end(`<ListBucketResult>${entries.map(([objectKey, data]) => `<Contents><Key>${objectKey}</Key><Size>${data.byteLength}</Size></Contents>`).join("")}<IsTruncated>false</IsTruncated></ListBucketResult>`);
+			return;
+		}
 		if (opts.authorize && !opts.authorize(req.headers.authorization)) {
 			if (typeof req.headers.authorization === "string") authorizations.push(req.headers.authorization);
 			await opts.onUnauthorized?.();
@@ -131,6 +141,7 @@ test("a structured-cloned HTTP chunk-store spec stores and rereads generation by
 				id: "spec-objects-v1",
 				baseUrl: `http://127.0.0.1:${port}/bucket/`,
 				prefix: "tenant-a/chunks",
+				listObjects: true,
 				headerEnv: { authorization: ENV_NAME },
 			},
 		};
@@ -146,6 +157,12 @@ test("a structured-cloned HTTP chunk-store spec stores and rereads generation by
 		assert.equal((await scanFileChunkStoreEntries(join(dir, ".chunks"))).entries.length, 0);
 		assert.equal(objects.authorizations.includes("Bearer test-object-token"), true);
 		assert.equal([...objects.objects.keys()].every((key) => /^\/bucket\/tenant-a\/chunks\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(key)), true);
+		const resolved = fileGenerationChunkStoreOptions(spec.chunkStore).chunkStore;
+		assert.ok(resolved);
+		const listed = [];
+		for await (const entry of resolved.list!()) listed.push(entry);
+		assert.equal(listed.length, objects.objects.size);
+		assert.equal(listed.every((entry) => entry.bytes > 0), true);
 
 		const second = await buildDisks([structuredClone(spec)], nodeDevices, deviceCtx());
 		const reopened = second.disks[0]!;
@@ -174,6 +191,7 @@ test("chunk-store specs reject invalid URLs, duplicate headers and header inject
 	assert.throws(() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "not-a-url" }), /absolute http\(s\) URL/);
 	assert.throws(() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "file:///tmp/objects" }), /absolute http\(s\) URL/);
 	assert.throws(() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://user:pass@127.0.0.1/" }), /must not carry credentials/);
+	assert.throws(() => fileGenerationChunkStoreOptions({ kind: "http", id: "objects", baseUrl: "http://127.0.0.1/", listObjects: 1 as never }), /listObjects must be boolean/);
 	process.env[ENV_NAME] = "test";
 	try {
 		assert.throws(
