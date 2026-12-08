@@ -57,6 +57,7 @@ interface Facts {
 	nodePackage?: {
 		typeScript: boolean;
 		nativeDependencies: string[];
+		lockfileNativeDependencies: string[];
 		lifecycleScripts: string[];
 		nodeBuiltinImports: string[];
 		scriptcEvidence: boolean;
@@ -203,11 +204,35 @@ function depsOf(pkg: Record<string, unknown>): Record<string, unknown> {
 	return out;
 }
 
+function escapeRegExp(input: string): string {
+	return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function lockfileHasPackage(text: string, name: string): boolean {
+	// Lockfiles use several incompatible YAML/JSON/TOML dialects. This exact-token
+	// scan is intentionally evidence-only: it avoids treating `sharp-cli` as
+	// `sharp`, without pretending to be a complete lockfile parser.
+	return new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRegExp(name)}(?=$|[^A-Za-z0-9_.-])`).test(text);
+}
+
+async function lockfileNativeDependencies(root: string, files: string[], facts: Facts, maxBytes: number, lockfiles: readonly string[], nativeNames: ReadonlySet<string>): Promise<string[]> {
+	const found = new Set<string>();
+	for (const lockfile of lockfiles) {
+		const file = path.join(root, lockfile);
+		if (!files.includes(file)) continue;
+		const data = await readLimited(file, facts, maxBytes);
+		if (!data) continue;
+		const text = data.toString("utf8");
+		for (const name of nativeNames) if (lockfileHasPackage(text, name)) found.add(name);
+	}
+	return [...found].sort();
+}
+
 async function scanNodePackage(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pkgPath = path.join(root, "package.json");
 	if (!files.includes(pkgPath)) return;
 	facts.forms.add("node-package");
-	facts.nodePackage = { typeScript: false, nativeDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false };
+	facts.nodePackage = { typeScript: false, nativeDependencies: [], lockfileNativeDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false };
 	const data = await readLimited(pkgPath, facts, maxBytes);
 	if (!data) return;
 	let pkg: Record<string, unknown>;
@@ -222,6 +247,9 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp"));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp")));
+	const lockfileNative = await lockfileNativeDependencies(root, files, facts, maxBytes,
+		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
+	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const scripts = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? pkg.scripts as Record<string, unknown> : {};
 	const lifecycleScripts = ["preinstall", "install", "postinstall"].filter((name) => typeof scripts[name] === "string");
 	const tsFiles = files.filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"));
@@ -235,10 +263,11 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 		for (const match of src.toString("utf8").matchAll(importRe)) nodeImports.add(match[1]!);
 	}
 	const scriptcEvidence = Boolean(allDeps.scriptc || files.includes(path.join(root, "scriptc.config.ts")) || Object.values(scripts).some((v) => typeof v === "string" && v.includes("scriptc")));
-	facts.nodePackage = { typeScript: tsFiles.length > 0 || files.includes(path.join(root, "tsconfig.json")), nativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence };
+	facts.nodePackage = { typeScript: tsFiles.length > 0 || files.includes(path.join(root, "tsconfig.json")), nativeDependencies, lockfileNativeDependencies: transitiveNativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence };
 	diag(facts, "UKSCAN101", "info", "node", "Node/JavaScript package detected", undefined, pkgPath);
 	if (nativeDependencies.length) diag(facts, "UKSCAN102", "warning", "node", `native or prebuilt runtime dependency risk: ${nativeDependencies.join(", ")}`, "Bolo/browser execution needs a wasm or pure-JS replacement; unkernel needs aarch64 Linux builds");
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
+	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
 	if (nodeImports.size) diag(facts, "UKSCAN105", "warning", "node", `Node builtin imports observed: ${[...nodeImports].slice(0, 8).join(", ")}${nodeImports.size > 8 ? ", …" : ""}`, "scriptc coverage depends on each builtin subset; Bolo is usually the lower-risk browser-Node route");
@@ -292,14 +321,21 @@ function pydanticVersionEvidence(requirements: PythonRequirement[], deps: Set<st
 
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pyproject = path.join(root, "pyproject.toml");
-	const requirements = path.join(root, "requirements.txt");
-	if (!files.includes(pyproject) && !files.includes(requirements) && !files.some((f) => f.endsWith(".py"))) return;
+	const pythonMetadata = files.some((file) => file === pyproject || /^requirements.*\.txt$/.test(path.basename(file)) || ["uv.lock", "poetry.lock", "pdm.lock"].includes(path.basename(file)));
+	if (!pythonMetadata && !files.some((f) => f.endsWith(".py"))) return;
 	facts.forms.add("python-project");
 	facts.target.runtime ||= "python";
-	const requirementsText = files.includes(requirements) ? (await readLimited(requirements, facts, maxBytes))?.toString("utf8") ?? "" : "";
+	const requirementFiles = files.filter((file) => /^requirements.*\.txt$/.test(path.basename(file)));
+	const requirementsParsed: PythonRequirement[] = [];
+	for (const file of requirementFiles) {
+		const text = (await readLimited(file, facts, maxBytes))?.toString("utf8") ?? "";
+		requirementsParsed.push(...requirementLines(text));
+	}
 	const pyprojectText = files.includes(pyproject) ? (await readLimited(pyproject, facts, maxBytes))?.toString("utf8") ?? "" : "";
-	const requirementsParsed = [...requirementLines(requirementsText), ...pyprojectRequirements(pyprojectText)];
+	requirementsParsed.push(...pyprojectRequirements(pyprojectText));
 	const deps = new Set(requirementsParsed.map((req) => req.name));
+	const lockfileNative = await lockfileNativeDependencies(root, files, facts, maxBytes, ["uv.lock", "poetry.lock", "pdm.lock"], NATIVE_PYTHON_DEPS);
+	for (const name of lockfileNative) deps.add(name);
 	const pyFiles = files.filter((f) => f.endsWith(".py"));
 	let annotatedLines = 0;
 	let importsFastapi = false, importsPydantic = false, networkEvidence = false;
@@ -318,7 +354,9 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const fastapi = deps.has("fastapi") || importsFastapi;
 	const pydantic = deps.has("pydantic") || deps.has("pydantic-core") || importsPydantic;
 	const pydanticVersion = pydantic ? pydanticVersionEvidence(requirementsParsed, deps) : "unknown";
-	const nativeDependencies = [...deps].filter((name) => NATIVE_PYTHON_DEPS.has(name));
+	const directNativeDependencies = [...new Set(requirementsParsed.map((req) => req.name).filter((name) => NATIVE_PYTHON_DEPS.has(name)))].sort();
+	const transitiveNativeDependencies = lockfileNative.filter((name) => !directNativeDependencies.includes(name));
+	const nativeDependencies = [...new Set([...directNativeDependencies, ...transitiveNativeDependencies])].sort();
 	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, pydanticVersion, nativeDependencies };
 	diag(facts, "UKSCAN201", "info", "python", "Python project detected");
 	if (facts.pythonProject.typedEvidence) diag(facts, "UKSCAN203", "info", "python", "type-annotation evidence found; pyscriptc migration can be evaluated on a narrowed typed core");
@@ -328,7 +366,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	}
 	if (pydanticVersion === "v2") diag(facts, "UKSCAN206", "warning", "python", "Pydantic v2/native-core dependency evidence detected", "direct compiler migration must isolate or replace the validation layer; unkernel aarch64 Linux or remote-native preserves the existing dependency chain");
 	else if (pydanticVersion === "v1") diag(facts, "UKSCAN207", "info", "python", "Pydantic v1 constraint evidence detected", "v1 avoids pydantic-core but remains dynamic Python; evaluate a narrow typed pyscriptc core rather than assuming framework compilation");
-	if (nativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${nativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
+	if (directNativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${directNativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
+	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN208", "warning", "python", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
 	if (networkEvidence) diag(facts, "UKSCAN205", "warning", "python", "Python network client/server evidence observed", "inbound listeners, raw sockets and exact TLS behavior need explicit adapter validation; unsupported cases route to unkernel networking or remote-native");
 }
 
@@ -563,7 +602,7 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 	if (facts.wasm?.wasi) put("host-wasi", "recommended", "WASI module can bypass guest CPU emulation for file/stdin/stdout-centric work");
 	if (facts.forms.has("node-package")) {
 		const node = facts.nodePackage!;
-		const nativeRisk = node.nativeDependencies.length > 0;
+		const nativeRisk = node.nativeDependencies.length > 0 || node.lockfileNativeDependencies.length > 0;
 		const lifecycleRisk = node.lifecycleScripts.length > 0;
 		put("bolo", nativeRisk || lifecycleRisk ? "fallback" : "feasible", nativeRisk || lifecycleRisk ? "native dependencies or install scripts need browser-safe replacements" : "Node/JS browser runtime is the closest semantic fit, subject to API coverage validation");
 		let scriptcFit: ScanFit = "fallback";
@@ -644,13 +683,14 @@ export async function scanWorkload(inputPath: string, opts: ScanOptions = {}): P
 		diag(facts, "UKSCAN401", "warning", "input", "input was not recognized as an ELF, WASI module, container artifact, Node package or Python project", "scan the workload's binary, image archive, Dockerfile, package root or project root");
 	}
 	const diagnostics = facts.diagnostics.sort((a, b) => a.code.localeCompare(b.code) || a.message.localeCompare(b.message));
+	const routes = buildRoutes(facts);
 	return {
 		schemaVersion: SCAN_SCHEMA_VERSION,
 		generatedAt: (opts.now ?? new Date()).toISOString(),
 		input: { path: inputPath, kind: [...facts.forms][0] ?? "unknown", forms: [...facts.forms].sort() },
 		target: facts.target,
 		diagnostics,
-		routes: buildRoutes(facts),
+		routes,
 		stats: { filesScanned: facts.filesScanned, bytesScanned: facts.bytesScanned, scanMs: Math.round((performance.now() - started) * 1000) / 1000, truncated: facts.truncated },
 	};
 }
