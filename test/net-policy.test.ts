@@ -138,6 +138,31 @@ test("sniffHttp: the Host without its port; incomplete is undefined; other bytes
 	assert.deepEqual(sniffHttp(Uint8Array.from([22, 3, 1, 0, 5])), {});
 });
 
+
+test("policyBackend forwards source address metadata", async () => {
+	const seen: Array<unknown> = [];
+	const inner: NetBackend = {
+		connect(addr) {
+			seen.push(addr);
+			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, get buffered() { return 0; } };
+		},
+		udp(addr) {
+			seen.push(addr);
+			return { send() {}, close() {} };
+		},
+		lookup: async () => [],
+	};
+	const events = { onConnect() {}, onData() {}, onEnd() {}, onDrain() {}, onClose() {} };
+	const backend = policyBackend(inner, () => true);
+	backend.connect({ host: "192.0.2.1", port: 1234, sourceHost: "10.0.2.15", sourcePort: 41000 }, events);
+	backend.udp!({ host: "192.0.2.1", port: 53, sourceHost: "10.0.2.15", sourcePort: 41001 }, { onMessage() {}, onClose() {} });
+	await until(() => seen.length === 2);
+	assert.deepEqual(seen, [
+		{ host: "192.0.2.1", port: 1234, sourceHost: "10.0.2.15", sourcePort: 41000 },
+		{ host: "192.0.2.1", port: 53, sourceHost: "10.0.2.15", sourcePort: 41001 },
+	]);
+});
+
 test("443: accepted at once, the ClientHello split across writes and records is held, then replayed after the verdict", async () => {
 	const h = reRecord(await hello(), 700);
 	const { conns, backend } = fakeInner();

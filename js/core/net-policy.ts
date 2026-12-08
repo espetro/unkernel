@@ -15,7 +15,7 @@
 // at connect time, and a refusal is a refusal. UDP flows reach the policy
 // too, without a name.
 
-import { UDP_QUEUE, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramEvents, type NetDatagramSocket } from "./net.ts";
+import { UDP_QUEUE, type NetBackend, type NetBackendAddress, type NetConnection, type NetConnectionEvents, type NetDatagramEvents, type NetDatagramSocket } from "./net.ts";
 
 /** What the first bytes of a sniffed port are parsed as. */
 export type SniffProtocol = "tls" | "http";
@@ -239,7 +239,7 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 
 	const refusedError = () => Object.assign(new Error("connection refused by policy"), { code: "ECONNREFUSED" });
 
-	function gated(addr: { host: string; port: number }, ev: NetConnectionEvents, proto: SniffProtocol | undefined): NetConnection {
+	function gated(addr: NetBackendAddress, ev: NetConnectionEvents, proto: SniffProtocol | undefined): NetConnection {
 		const early = proto !== undefined;
 		const info: NetPolicyInfo = { transport: "tcp", host: addr.host, port: addr.port };
 		const dnsName = names.get(addr.host);
@@ -289,11 +289,11 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 					ev.onClose(refusedError());
 					return;
 				}
-				connectInner(t);
+				connectInner({ ...addr, ...t });
 			});
 		}
 
-		function connectInner(t: { host: string; port: number }): void {
+		function connectInner(t: NetBackendAddress): void {
 			let up = false;
 			const c = inner.connect(t, {
 				onConnect: () => {
@@ -378,7 +378,7 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 			return gated(addr, ev, sniffPorts[addr.port]);
 		},
 		...(innerUdp && {
-			udp(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket {
+			udp(addr: NetBackendAddress, ev: NetDatagramEvents): NetDatagramSocket {
 				const info: NetPolicyInfo = { transport: "udp", host: addr.host, port: addr.port };
 				const dnsName = names.get(addr.host);
 				if (dnsName) info.dnsName = dnsName;
@@ -397,7 +397,7 @@ export function policyBackend(inner: NetBackend, policy: NetPolicy, opts: Policy
 					const t = target(info, v);
 					if (!t) return finish(refusedError());
 					waiting.delete(abort);
-					const s = innerUdp(t, { onMessage: (d) => { if (!dead) ev.onMessage(d); }, onClose: finish });
+					const s = innerUdp({ ...addr, ...t }, { onMessage: (d) => { if (!dead) ev.onMessage(d); }, onClose: finish });
 					if (dead) return;
 					sock = s;
 					for (const d of queue.splice(0)) s.send(d);

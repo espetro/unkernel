@@ -27,13 +27,14 @@
 // kernel. The message handlers below stay, for the frames' fallback and for
 // owners that send messages anyway.
 
-import { diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
+import { coreDevices, diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
 import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
 import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { RemoteTunnel } from "./net-tunnel.ts";
+import { remoteNetBackend, type RemoteNetBackend } from "./net-proxy.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
 import type { SoundChunk, SoundSink, SoundSource } from "./sound.ts";
 import { SoundRingWriter } from "./sound-ring.ts";
@@ -235,6 +236,7 @@ function cloneableExit(res: ExitResult): WorkerExit {
 export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}): void {
 	let instance: KernelInstance | undefined;
 	let tunnel: RemoteTunnel | undefined;
+	let netProxy: RemoteNetBackend | undefined;
 	let booting = false;
 	const abort = new AbortController();
 	const post = (msg: FromWorker, transfer?: ArrayBuffer[]) => port.post(msg, transfer);
@@ -431,11 +433,20 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		if (spec.shared) shared = new SharedServer(spec.shared, post, (msg) => post({ t: "log", msg }));
 		const restore = spec.restore && receivedSnapshot(spec.restore);
 		spec.restore = undefined;
+		let devices = options.devices;
+		if (spec.net?.backend.kind === "owner") {
+			const proxy = remoteNetBackend((command, transfer) => post({ t: "net-proxy-command", command }, transfer), spec.net.backend);
+			netProxy = proxy;
+			devices = {
+				disks: options.devices?.disks ?? coreDevices.disks,
+				backends: { ...(options.devices?.backends ?? coreDevices.backends), owner: () => proxy },
+			};
+		}
 		try {
 			vm = await bootWorkerKernel({
 				defaultKernel: () => { throw new BootError("boot", "the worker was not told where the kernel is"); },
 				readFile: options.readFile,
-				devices: options.devices,
+				devices,
 				spawnCpu: options.spawnCpu,
 				whyNoCpus: options.whyNoCpus,
 				spawnSampler: options.spawnSampler,
@@ -541,6 +552,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		void vm.exited.then(async (res) => {
 			clearInterval(timer);
 			clearInterval(pollTimer);
+			netProxy?.shutdown();
 			shared?.detach();
 			flush();
 			flushVsock();
@@ -605,6 +617,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		}
 		case "resize":
 			instance?.resize(msg.cols, msg.rows);
+			break;
+		case "net-proxy-event":
+			netProxy?.handle(msg.event);
 			break;
 		case "sync":
 			if (instance) {
