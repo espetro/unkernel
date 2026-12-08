@@ -15,6 +15,8 @@ export { CHUNK_STORE_SCHEMA_VERSION, ChunkManifestError, ChunkStore, ChunkStoreI
 export type { ChunkManifest, ChunkManifestChunk, ChunkStoreBackend, ChunkStoreUsage, ChunkWriteStats, ChunkedWriteResult } from "./chunk-store.ts";
 export { LayeredOverlayStore, MemoryOverlayStore, OverlayGenerationError, OverlayGenerationSealedError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId } from "./overlay-generations.ts";
 export type { OverlayGenerationInfo, OverlayGenerationLayer, OverlayGenerationUsage, OverlayGenerationWriteSerializer } from "./overlay-generations.ts";
+export { HttpChunkStoreBackend, HttpChunkStoreError } from "./chunk-store-http.ts";
+export type { HttpChunkStoreBackendOptions, HttpChunkStoreFetch } from "./chunk-store-http.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
