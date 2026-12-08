@@ -166,7 +166,7 @@ export interface CreateKernelOptions {
 	/**
 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
+	 * Node, { kind: "offline" }, or { kind: "wisp", servers }). Default: none (the guest has no
 	 * eth0). The instance closes it (and its backend) when the kernel exits.
 	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
 	 * (Tailscale's code loads only then; its events go to onTailscale).

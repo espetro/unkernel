@@ -14,6 +14,8 @@ import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
+import { offlineBackend } from "../js/core/net-offline.ts";
+import { buildNet, coreDevices } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
@@ -267,6 +269,43 @@ test("fetchRoutes: TCP to a routed name on another port goes to the inner backen
 	const alone = fetchRoutes(undefined, { "mirror.test": "https://example.invalid/" });
 	const err = await new Promise<Error | null>((res) => alone.connect({ host: routed!, port: 443 }, ev(res)));
 	assert.match(err!.message, /serves port 80 only/);
+});
+
+
+test("offline backend gives a network device but fails TCP, UDP, DNS and ping deterministically", async () => {
+	const backend = offlineBackend();
+	await assert.rejects(backend.lookup("example.com"), (e: Error & { code?: string }) => e.code === "EAI_AGAIN");
+	assert.equal(backend.ping, undefined, "no ping capability: the stack answers administratively prohibited");
+
+	const { stack, out } = mkStack(backend);
+	const q = (name: string, id: number) => {
+		const parts = name.split(".").flatMap((l) => [l.length, ...new TextEncoder().encode(l)]);
+		return Uint8Array.from([id >> 8, id & 255, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...parts, 0, 0, 1, 0, 1]);
+	};
+	stack.send(tcp(41000, ip4("93.184.216.34"), 443, 100, 0, 2));
+	stack.send(udp(41001, ip4("93.184.216.34"), 443, new Uint8Array([1])));
+	stack.send(udp(41002, ip4("10.0.2.3"), 53, q("example.com", 44)));
+	const echo = Uint8Array.from([8, 0, 0, 0, 0, 1, 0, 1]);
+	new DataView(echo.buffer).setUint16(2, csum(echo, 0, echo.length));
+	stack.send(ipv4(1, GUEST, ip4("93.184.216.34"), echo));
+	await until(() => out.length === 4);
+	const rst = out.find((p) => p.proto === 6)!;
+	assert.equal(rst.flags, 4 | 16);
+	const unreachable = out.find((p) => p.proto === 1 && p.f[35] === 1)!;
+	assert.equal(unreachable.icmpType, 3);
+	const prohibited = out.find((p) => p.proto === 1 && p.f[35] === 13)!;
+	assert.equal(prohibited.icmpType, 3);
+	const dns = out.find((p) => p.proto === 17 && p.sport === 53)!;
+	assert.equal(dns.payload[3]! & 15, 2, "SERVFAIL rather than a false NXDOMAIN");
+});
+
+test("serializable offline network specs build without a platform-specific backend", () => {
+	const stack = buildNet({ kind: "net", backend: { kind: "offline" } }, coreDevices, {
+		module: {} as WebAssembly.Module,
+		log: () => {},
+		onDiskError: () => {},
+	});
+	assert.ok(stack instanceof NetStack);
 });
 
 test("UDP flows that fail the same way are logged once", () => {

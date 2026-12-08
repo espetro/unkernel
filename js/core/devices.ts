@@ -23,9 +23,10 @@
 //                  backend "opfs" OPFS extent files in a dedicated worker;
 //                  from the kernel bundle's unkernel.datadisk template or
 //                  bytes; the page's /data, openDataDisk())
-//   net    a NetStack over a backend: "direct" (Node: host sockets, the
-//          CLI's default) or "wisp" (a Wisp server; everywhere, with
-//          `routes` answered by fetch(), net-fetch.ts), optionally with
+//   net    a NetStack over a backend: "offline" (fail-closed, everywhere),
+//          "direct" (Node: host sockets, the CLI's default) or "wisp" (a
+//          Wisp server; everywhere, with `routes` answered by fetch(),
+//          net-fetch.ts), optionally with
 //          `tailscale`: a Tailscale node as a layer-3 tunnel beside the
 //          backend (tailscale/client.ts, imported only then, on the
 //          caller's thread: in worker mode the worker's NetStack passes the
@@ -35,6 +36,7 @@ import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats 
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { offlineBackend } from "./net-offline.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
@@ -105,6 +107,7 @@ export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		| { kind: "offline" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
@@ -190,6 +193,7 @@ export const coreDevices: DeviceRegistry = {
 		},
 	},
 	backends: {
+		offline: () => offlineBackend(),
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
 			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
 	},
