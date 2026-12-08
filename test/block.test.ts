@@ -1037,6 +1037,32 @@ test("HttpPartsBase prefetch continues across a part boundary without lazy reads
 	}
 });
 
+
+test("HttpPartsBase background warming waits for a read, then continues across parts", async () => {
+	const partSize = 384 * KiB;
+	const s = await partsServer(partSize, 3, 100 * KiB);
+	try {
+		const prefetch = 128 * KiB;
+		const background = partSize + 128 * KiB;
+		const base = await HttpPartsBase.open(s.urls, partSize, { chunkSize: 64 * KiB, prefetch, background, readAhead: false });
+		await until(() => base.stats.prefetchState === "done", "multipart prefetch");
+		assert.equal(base.stats.backgroundState, "waiting");
+		const beforeTrigger = base.stats.backgroundBytes;
+		assert.equal(beforeTrigger, 0, "background bytes are not fetched before the guest reads there");
+
+		assert.deepEqual(await base.read(192 * KiB, KiB), s.img.subarray(192 * KiB, 193 * KiB), "the triggering read");
+		await until(() => base.stats.backgroundState === "done", "multipart background");
+		const lazy = base.stats.lazyRequests;
+		for (let off = prefetch; off < background; off += 96 * KiB)
+			assert.deepEqual(await base.read(off, Math.min(64 * KiB, background - off)), s.img.subarray(off, Math.min(off + 64 * KiB, background)));
+		assert.equal(base.stats.lazyRequests, lazy, "background bytes are already cached across the part boundary");
+		assert.equal(base.stats.background, background);
+		assert.ok(base.stats.backgroundBytes > 0);
+	} finally {
+		await s.close();
+	}
+});
+
 test("HttpPartsBase rejects inconsistent part sizes and malformed specs", async () => {
 	const partSize = 384 * KiB;
 	const s = await partsServer(partSize, 2, 100 * KiB);
