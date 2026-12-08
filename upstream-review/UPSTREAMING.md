@@ -32,7 +32,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #19 — disk: add copy-on-write overlay generation chains](https://github.com/espetro/unkernel/pull/19) | New disk-generations issue (draft 4.3) | Universal immutable-chain semantics. 11/11 focused tests; root/web typechecks and packaging-validated build pass |
 | [PR #20 — disk: add file-backed overlay generation catalogs](https://github.com/espetro/unkernel/pull/20) | New disk-generations issue (draft 4.3) | File-backed persistence/catalog implementation stacked on PR #19. 21/21 focused tests; synced/unsynced write, durable fork, read and dedup measurements in PR |
 | [PR #21 — snapshot: add verified restore provenance digests](https://github.com/espetro/unkernel/pull/21) | New snapshot-provenance issue (draft 4.6) | Foundation implementation stacked on PR #14. 14/14 snapshot tests; strict tamper rejection; digest and verification-overhead measurements in PR |
-| [PR #22 — kernel: make bundled kernel fetch caching configurable](https://github.com/espetro/unkernel/pull/22) | [#272](https://github.com/pithings/unkernel/issues/272), bundled-kernel cache revalidation | Implementation-ready. Typechecks, packaging-validated build and cache-mode plumbing tests pass; reproduced unpkg revalidation returns 200 with 12,926,432 bytes despite immutable caching headers |
+| [PR #22 — kernel: make bundled kernel fetch caching configurable](https://github.com/espetro/unkernel/pull/22) | [#272](https://github.com/pithings/unkernel/issues/272), bundled-kernel cache revalidation | Closed superseded: upstream implemented `kernelFetch` cache control and closed #272 |
 | [PR #23 — disk: serve multipart HTTP images](https://github.com/espetro/unkernel/pull/23) | [#228](https://github.com/pithings/unkernel/issues/228), one HTTP disk as several files | Implementation-ready. 58/58 block tests; distro-spec, prefetch/background and boundary-read coverage; request/byte-shape measurements in PR; stacked on PR #13 |
 | [PR #24 — cli: size newly created data disks](https://github.com/espetro/unkernel/pull/24) | [#119](https://github.com/pithings/unkernel/issues/119), `--disk-size` for new data images | Implementation-ready. 53/53 block tests; sparse-file and existing-file warning smoke measurements in PR; stacked on PR #13 |
 | [PR #25 — ws: add a browser-shaped guest client facade](https://github.com/espetro/unkernel/pull/25) | [#169](https://github.com/pithings/unkernel/issues/169), browser-compatible guest WebSocket client | Implementation-ready. 19/19 WebSocket tests; root/web typechecks and packaging-validated build pass; loopback facade-overhead measurement in PR |
@@ -45,24 +45,27 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #31 — test: cover overlay generations with random differential IO](https://github.com/espetro/unkernel/pull/31) | New disk-generations issue (draft 4.3) | Validation hardening stacked on PR #29. 44/44 focused storage tests; 360 deterministic random saves, 27 forks, compaction/GC/reopen composition and validation-cost measurements in PR |
 | [PR #32 — disk: flatten file overlay generation chains](https://github.com/espetro/unkernel/pull/32) | New disk-generations issue (draft 4.3) | Chain-depth flattening slice stacked on PR #31. 46/46 focused storage tests; 32-generation reopen median improved 5.10 ms to 0.14 ms with zero copied chunk objects in the PR benchmark |
 | [PR #34 — disk: open data disks from file generation catalogs](https://github.com/espetro/unkernel/pull/34) | New disk-generations issue (draft 4.3) | Node data-disk/CLI integration slice stacked on PR #32. 37/37 focused storage tests; self-contained template seeding, worker-crossing spec and CLI smoke; seed/reopen/write-flush measurements in PR |
+| [PR #35 — snapshot: do not retain completed hold snapshots](https://github.com/espetro/unkernel/pull/35) | [#177](https://github.com/pithings/unkernel/issues/177) | Closed superseded: upstream already landed a more precise per-hold signal design; kept only as fork-local validation evidence |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
 Common validation blocker: this VM lacks the gitignored `vendor/build/bundle/unkernel.wasm`, so real kernel boot/API integration has not been run for any fork PR. Browser tests were not run because repository instructions say not to run them unless asked.
+
+Fork synchronization note: fork `main` was strictly behind upstream and was fast-forwarded to upstream `e33fa0c` on 2026-12-08. PRs are being re-audited/rebased serially against that base; rows still describe their last validated state before rebase unless updated.
 
 ## 3. Existing upstream issue disposition
 
 | Upstream issue | Current upstream state | Fork disposition |
 |---|---|---|
 | [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Closed upstream | No fork action needed unless regression evidence appears |
-| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | No fork action needed unless regression evidence appears |
+| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | Upstream fixed with a per-hold signal; fork PR #35 was validation only and is closed superseded |
 | [#44](https://github.com/pithings/unkernel/issues/44) Wisp half-close/DNS semantics | Closed upstream | No fork action needed |
 | [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Closed upstream | OpenShell composition remains an integration validation topic, not a config implementation issue |
 | [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
 | [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open | Partially addressed by PR #12; needs real-kernel guest-clock validation and possibly kernel-side semantics |
 | [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open | Addressed by PR #3, pending owner review |
 | [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Open | Addressed by PR #11, pending owner review |
-| [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Open | Addressed by PR #22, pending owner review |
+| [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Closed upstream | Upstream implemented `kernelFetch`; fork PR #22 is closed superseded |
 | [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open | Addressed by PR #23, pending owner review; stacked on PR #13 only for a clean Node 26 test baseline |
 | [#119](https://github.com/pithings/unkernel/issues/119) `--disk-size` for new data images | Open | Addressed by PR #24, pending owner review; guest growfs validation remains real-kernel blocked |
 | [#169](https://github.com/pithings/unkernel/issues/169) browser-compatible WebSocket client | Open | Addressed by PR #25, pending owner review; real-kernel end-to-end validation remains kernel-bundle blocked |
