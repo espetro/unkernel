@@ -183,6 +183,25 @@ const CAP_TABLE = 16;
 /** The engine compiles fixed-width SIMD: kwemu may emit v128 code. */
 const CAP_SIMD = 32;
 /**
+ * A no-op exported function. Constructing and instantiating a module is not
+ * enough to assume anything about its size or features, but it is enough to
+ * reject embedders that disallow synchronous wasm code generation outright
+ * (workerd/serverless isolates and CSP-restricted pages): offering the JIT
+ * there otherwise makes every hot block fail one at a time.
+ */
+const COMPILE_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+	7, 5, 1, 1, 102, 0, 0, 10, 4, 1, 2, 0, 11]);
+/** Whether this embedder permits the synchronous compilation the JIT uses. */
+function jitCompilesSynchronously(): boolean {
+	try {
+		const instance = new WebAssembly.Instance(new WebAssembly.Module(COMPILE_PROBE));
+		(instance.exports.f as () => void)();
+		return true;
+	} catch {
+		return false;
+	}
+}
+/**
  * A module whose function returns i8x16.popcnt(i8x16.splat(0)): engines
  * without SIMD (V8 on an x86-64 without SSE4.1) do not validate it.
  */
@@ -359,7 +378,7 @@ export class JitHost {
 	constructor(opts: JitHostOptions) {
 		this.#opts = opts;
 		const enabled = opts.enabled !== false && typeof WebAssembly === "object" &&
-			typeof WebAssembly.Module === "function" && typeof WebAssembly.Instance === "function";
+			typeof WebAssembly.Module === "function" && typeof WebAssembly.Instance === "function" && jitCompilesSynchronously();
 		const tracked = typeof FinalizationRegistry === "function";
 		this.stats = {
 			enabled, requested: false, compiled: 0, live: 0, maxLive: 0, freed: 0, failed: 0, compileMs: 0, maxCompileMs: 0, bytes: 0,
