@@ -28,6 +28,7 @@ import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
+import type { NetProxyCommand, NetProxyEvent } from "./net-proxy.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -235,7 +236,9 @@ export type ToWorker =
 	/** The owner's hold decision for snapshot `id` (after a successful commit): stop at the snapshot, or go on. */
 	| { t: "snapshot-release"; id: number; stop: boolean }
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
-	| { t: "profile"; id: number };
+	| { t: "profile"; id: number }
+	/** Owner-hosted custom NetBackend: an event or answer for the worker's proxy (net-proxy.ts; data transferred). */
+	| { t: "net-proxy-event"; event: NetProxyEvent };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -250,6 +253,8 @@ export type FromWorker =
 	| { t: "synced"; id: number; ok: boolean }
 	/** A disk failed to save a flush (CowDisk onError). */
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
+	/** Owner-hosted custom NetBackend: a command from the worker's proxy (net-proxy.ts; data transferred). */
+	| { t: "net-proxy-command"; command: NetProxyCommand }
 	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string }
 	/** A program opened the display or changed its mode, or the last one closed it (null). */
 	| { t: "display"; mode: DisplayMode | null }

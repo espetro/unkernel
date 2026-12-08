@@ -103,7 +103,7 @@ export interface NetDatagramSocket {
 /**
  * Transport for the guest's TCP connections, UDP flows and DNS lookups.
  *
- *   connect({ host, port }, events) -> NetConnection
+ *   connect({ host, port, sourceHost?, sourcePort? }, events) -> NetConnection
  *   udp({ host, port }, events) (optional) -> NetDatagramSocket; without
  *     it, UDP other than DHCP and DNS gets ICMP port unreachable
  *   lookup(name) -> IPv4 dotted quads; reject with { code: "ENOTFOUND" }
@@ -115,9 +115,18 @@ export interface NetDatagramSocket {
  *     the gateway get ICMP "administratively prohibited"
  *   close() (optional) drops every connection and the transport
  */
+/** A destination a backend connects to, with the packet source when NetStack knows it. */
+export interface NetBackendAddress {
+	host: string;
+	port: number;
+	/** The packet's source address (dotted quad) and port, for embedders that route or attribute flows. Guest-controlled, not a trusted identity. */
+	sourceHost?: string;
+	sourcePort?: number;
+}
+
 export interface NetBackend {
-	connect(addr: { host: string; port: number }, ev: NetConnectionEvents): NetConnection;
-	udp?(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket;
+	connect(addr: NetBackendAddress, ev: NetConnectionEvents): NetConnection;
+	udp?(addr: NetBackendAddress, ev: NetDatagramEvents): NetDatagramSocket;
 	lookup(name: string): Promise<string[]>;
 	ping?(host: string, timeoutMs: number): Promise<boolean>;
 	close?(): void;
@@ -437,10 +446,10 @@ class TcpConn implements TcpEndpoint {
 		}
 	}
 
-	connect(): void {
+	connect(src: number): void {
 		const host = this.stack.backendHost(this.ip);
 		if (host === null) return this.refuse();
-		this.handle = this.stack.backend.connect({ host, port: this.port }, {
+		this.handle = this.stack.backend.connect({ host, port: this.port, sourceHost: ip4str(src), sourcePort: this.gport }, {
 			onConnect: () => {
 				if (this.state !== "connecting") return;
 				this.state = "synrcvd";
@@ -984,23 +993,23 @@ export class NetStack implements NetDevice {
 		const quote = f.subarray(14, l4 + 8);
 		const host = this.backend.udp ? this.backendHost(dst) : null;
 		if (host === null) return this.icmpUnreachable(quote, src, dst, 3);
-		this.udpForward(quote, sport, dst, dport, host, payload);
+		this.udpForward(quote, sport, dst, dport, host, payload, src);
 	}
 
 	/** A datagram from guest port `sport` to `dst`:`dport`, through its flow (opened if new). */
-	udpForward(quote: Uint8Array, sport: number, dst: number, dport: number, host: string, payload: Uint8Array): void {
-		const fl = this.udp.get(`${sport}/${dst}/${dport}`) ?? this.udpOpen(sport, dst, dport, host, quote);
+	udpForward(quote: Uint8Array, sport: number, dst: number, dport: number, host: string, payload: Uint8Array, src: number): void {
+		const fl = this.udp.get(`${sport}/${dst}/${dport}`) ?? this.udpOpen(sport, dst, dport, host, quote, src);
 		if (!fl) return; // the backend refused it at once
 		fl.quote = quote;
 		this.udpTouch(fl);
 		fl.sock!.send(payload);
 	}
 
-	udpOpen(gport: number, ip: number, port: number, host: string, quote: Uint8Array): UdpFlow | undefined {
+	udpOpen(gport: number, ip: number, port: number, host: string, quote: Uint8Array, src: number): UdpFlow | undefined {
 		if (this.udp.size >= UDP_MAX_FLOWS) this.udpClose(this.udp.values().next().value!);
 		const flow: UdpFlow = { key: `${gport}/${ip}/${port}`, gport, ip, port, sock: undefined, quote, lastActive: 0, closed: false };
 		this.stats.udpOpened++;
-		flow.sock = this.backend.udp!({ host, port }, {
+		flow.sock = this.backend.udp!({ host, port, sourceHost: ip4str(src), sourcePort: gport }, {
 			onMessage: (u8) => {
 				if (flow.closed) return;
 				this.udpError = null;
@@ -1151,7 +1160,7 @@ export class NetStack implements NetDevice {
 
 	// --- TCP ---------------------------------------------------------------------
 
-	tcpInput(f: Uint8Array, dv: DataView, _src: number, dst: number, l4: number, end: number): void {
+	tcpInput(f: Uint8Array, dv: DataView, src: number, dst: number, l4: number, end: number): void {
 		if (end - l4 < 20) return;
 		const hl = (f[l4 + 12]! >> 4) * 4;
 		const seg: Segment = {
@@ -1176,7 +1185,7 @@ export class NetStack implements NetDevice {
 			c = new TcpConn(this, key, seg.sport, dst, seg.dport, seg);
 			this.tcp.set(key, c);
 			this.stats.tcpOpened++;
-			c.connect();
+			c.connect(src);
 			return;
 		}
 		if (c) return c.input(seg, payload);
