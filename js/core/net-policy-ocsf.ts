@@ -6,10 +6,11 @@
 //
 // The mapper does not invent fields unkernel cannot observe. DNS answers are
 // counts in audit v0, so DNS events carry the query but no answer objects;
-// HTTP Activity is left to the L7 layer that can observe a real method and
-// URL rather than pretending that a sniffed Host is an HTTP request.
+// HTTP Activity mapping consumes the L7 layer's real terminated-request audit;
+// a merely sniffed Host is still never presented as an HTTP request.
 
 import { parseIPv4, type NetPolicyAuditEvent, type NetPolicyAuditSink } from "./net-policy-spec.ts";
+import type { NetHttpAuditEvent } from "./net-http-policy.ts";
 
 export type NetPolicyOcsfEvent = Record<string, unknown>;
 
@@ -198,6 +199,112 @@ function configStateChange(event: NetPolicyAuditEvent, context: NetPolicyOcsfCon
 	out.security_level_id = 1;
 	out.security_level = "Secure";
 	return out;
+}
+
+
+const HTTP_METHOD_ACTIVITIES: Record<string, Pair> = {
+	CONNECT: [1, "Connect"],
+	DELETE: [2, "Delete"],
+	GET: [3, "Get"],
+	HEAD: [4, "Head"],
+	OPTIONS: [5, "Options"],
+	POST: [6, "Post"],
+	PUT: [7, "Put"],
+	TRACE: [8, "Trace"],
+	PATCH: [9, "Patch"],
+};
+
+function httpActionParts(event: NetHttpAuditEvent): { action: Pair; disposition: Pair; status: Pair; severity: Pair } {
+	if (event.outcome === "denied") return { action: ACTIONS.denied, disposition: DISPOSITIONS.blocked, status: STATUSES.failure, severity: SEVERITIES.medium };
+	if (event.outcome === "error") return { action: ACTIONS.unknown, disposition: DISPOSITIONS.error, status: STATUSES.failure, severity: SEVERITIES.low };
+	if (event.decision === "deny" && event.enforcement === "audit") return { action: ACTIONS.allowed, disposition: DISPOSITIONS.logged, status: STATUSES.success, severity: SEVERITIES.medium };
+	return { action: ACTIONS.allowed, disposition: DISPOSITIONS.allowed, status: STATUSES.success, severity: SEVERITIES.informational };
+}
+
+function httpMetadata(event: NetHttpAuditEvent, context: NetPolicyOcsfContext): Record<string, unknown> {
+	return {
+		version: "1.8.0",
+		product: {
+			name: context.productName ?? "unkernel",
+			vendor_name: context.vendorName ?? "unkernel",
+			...(context.productVersion !== undefined ? { version: context.productVersion } : {}),
+		},
+		profiles: ["security_control"],
+		uid: `${context.sandboxUid ?? "unkernel"}:http:${event.policy.fingerprint}:${event.seq}`,
+		...(context.logSource !== undefined ? { log_source: context.logSource } : {}),
+		...(context.correlationUid !== undefined ? { correlation_uid: context.correlationUid } : {}),
+	};
+}
+
+/** Map one terminated HTTP/1 request audit event to OCSF HTTP Activity. Query strings, headers and bodies stay out because the L7 audit redacts them. */
+export function netHttpAuditEventToOcsf(event: NetHttpAuditEvent, context: NetPolicyOcsfContext = {}): NetPolicyOcsfEvent {
+	const method = event.method?.toUpperCase();
+	const activity: Pair = method !== undefined ? HTTP_METHOD_ACTIVITIES[method] ?? [99, method] : [0, "Unknown"];
+	const parts = httpActionParts(event);
+	const servername = event.servername ?? (!isIp(event.host) ? event.host : undefined);
+	const ip = isIp(event.host) ? event.host : undefined;
+	const out: Record<string, unknown> = {
+		class_uid: 4002,
+		class_name: "HTTP Activity",
+		category_uid: 4,
+		category_name: "Network Activity",
+		activity_id: activity[0],
+		activity_name: activity[1],
+		type_uid: 400200 + activity[0],
+		type_name: `HTTP Activity: ${activity[1]}`,
+		time: event.at,
+		metadata: httpMetadata(event, context),
+		message: `HTTP ${method ?? "request"} ${event.host}:${event.port} ${event.outcome} by HTTP policy`,
+		...(event.reason !== undefined ? { status_detail: event.error !== undefined ? `${event.reason}: ${event.error}` : event.reason } : {}),
+		dst_endpoint: {
+			...(servername !== undefined ? { domain: servername } : {}),
+			...(ip !== undefined ? { ip } : {}),
+			port: event.port,
+		},
+		connection_info: {
+			protocol_name: "tcp",
+			protocol_num: 6,
+			protocol_ver_id: 4,
+			direction_id: 2,
+			direction: "Outbound",
+		},
+		app_protocol_name: "https",
+		unmapped: {
+			unkernel: {
+				seq: event.seq,
+				outcome: event.outcome,
+				...(event.decision !== undefined ? { decision: event.decision } : {}),
+				...(event.enforcement !== undefined ? { enforcement: event.enforcement } : {}),
+				...(event.reason !== undefined ? { reason: event.reason } : {}),
+				...(event.rule !== undefined ? { rule: event.rule } : {}),
+				...(event.alpn !== undefined ? { alpn: event.alpn } : {}),
+				policy: { fingerprint: event.policy.fingerprint },
+			},
+		},
+	};
+	if (method !== undefined) {
+		out.http_request = {
+			http_method: method,
+			url: {
+				scheme: "https",
+				...(servername !== undefined ? { hostname: servername } : {}),
+				...(event.path !== undefined ? { path: event.path } : {}),
+				port: event.port,
+			},
+		};
+	}
+	if (event.rule !== undefined) out.firewall_rule = { name: event.rule, type: "unkernel-http", version: event.policy.fingerprint };
+	pair(out, "severity", parts.severity);
+	pair(out, "action", parts.action);
+	pair(out, "disposition", parts.disposition);
+	pair(out, "status", parts.status);
+	if (context.device) out.device = { ...context.device };
+	return out;
+}
+
+/** Adapt a sink of OCSF events into a sink for terminated HTTP audit events. */
+export function ocsfNetHttpAuditSink(sink: (event: NetPolicyOcsfEvent) => void, context: NetPolicyOcsfContext = {}): (event: NetHttpAuditEvent) => void {
+	return (event) => sink(netHttpAuditEventToOcsf(event, context));
 }
 
 /**

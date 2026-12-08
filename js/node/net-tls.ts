@@ -15,7 +15,7 @@ import type net from "node:net";
 import { Duplex } from "node:stream";
 import type { NetBackend, NetConnection } from "../core/net.ts";
 import { Http11RequestParser, type HttpRequestMeta } from "../core/net-http11.ts";
-import { compileNetHttpPolicySpec, evaluateNetHttpPolicy, type CompiledNetHttpPolicySpec } from "../core/net-http-policy.ts";
+import { compileNetHttpPolicySpec, evaluateNetHttpPolicy, type CompiledNetHttpPolicySpec, type NetHttpAuditEvent } from "../core/net-http-policy.ts";
 import { normalizeNetPolicyHostName, parseIPv4 } from "../core/net-policy-spec.ts";
 
 export interface NetTlsEndpointMatch {
@@ -30,24 +30,7 @@ export interface NetTlsCertificate {
 	ca?: string | Uint8Array | (string | Uint8Array)[];
 }
 
-export interface NetTlsHttpAuditEvent {
-	v: 1;
-	at: number;
-	kind: "http-request";
-	outcome: "allowed" | "denied" | "error";
-	decision?: "allow" | "deny";
-	enforcement?: "enforce" | "audit";
-	reason?: string;
-	rule?: string;
-	host: string;
-	port: number;
-	servername?: string;
-	method?: string;
-	/** Path without the query string. Query and bodies are deliberately not audited. */
-	path?: string;
-	alpn?: string;
-	error?: string;
-}
+export type NetTlsHttpAuditEvent = NetHttpAuditEvent;
 
 export interface NetTlsTerminateBackendOptions {
 	endpoints: NetTlsEndpointMatch[];
@@ -192,8 +175,9 @@ export function tlsTerminateBackend(inner: NetBackend, input: NetTlsTerminateBac
 	const fallbackContext = secureContext(input.certificate);
 	const contexts = new Map<string, Promise<tls.SecureContext | undefined>>();
 	const names = new Map<string, Set<string>>();
-	const audit = (event: Omit<NetTlsHttpAuditEvent, "v" | "at">) => {
-		try { input.audit?.({ v: 1, at: Date.now(), ...event }); } catch (e) { input.log?.(`TLS audit failed: ${(e as Error).message}`); }
+	let auditSeq = 0;
+	const audit = (event: Omit<NetTlsHttpAuditEvent, "v" | "seq" | "at" | "policy">) => {
+		try { input.audit?.({ v: 1, seq: ++auditSeq, at: Date.now(), policy: { fingerprint: policy.fingerprint }, ...event }); } catch (e) { input.log?.(`TLS audit failed: ${(e as Error).message}`); }
 	};
 	const contextFor = (servername: string): Promise<tls.SecureContext | undefined> => {
 		let p = contexts.get(servername);
