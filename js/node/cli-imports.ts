@@ -16,6 +16,7 @@ export { VirtualLeController } from "../core/bluetooth-le.ts";
 export { FakeUsbBackend } from "../core/usb-fake.ts";
 export { formatProfile, symbolizeProfile } from "../core/profile.ts";
 export { createImageFromKwsparse, openDisk } from "./disk.ts";
+export { openFileGenerationDataDisk } from "./generation-disk.ts";
 export { distroFetcher, isCheckout } from "./distro-fetch.ts";
 export { wispBackend } from "../core/net-wisp.ts";
 export { tailscaleArgs } from "./tailscale-args.ts";
