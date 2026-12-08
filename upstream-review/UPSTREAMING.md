@@ -28,9 +28,10 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 | [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | Alpha implementation. 11/11 protocol/lifecycle tests; packaging-validated build; protocol overhead measurements in PR |
 | [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | New migration-scanner issue (draft 4.11) | Alpha implementation. 13/13 fixture tests; streaming archive and package-scan measurements in PR |
 | [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
-| [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 12/12 memory/file conformance tests; write/read/dedup measurements in PR |
+| [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 13/13 memory/file conformance tests; write/read/dedup and fsync-mode measurements in PR |
 | [PR #19 — disk: add copy-on-write overlay generation chains](https://github.com/espetro/unkernel/pull/19) | New disk-generations issue (draft 4.3) | Universal immutable-chain semantics. 11/11 focused tests; root/web typechecks and packaging-validated build pass |
 | [PR #20 — disk: add file-backed overlay generation catalogs](https://github.com/espetro/unkernel/pull/20) | New disk-generations issue (draft 4.3) | File-backed persistence/catalog implementation stacked on PR #19. 21/21 focused tests; synced/unsynced write, durable fork, read and dedup measurements in PR |
+| [PR #21 — snapshot: add verified restore provenance digests](https://github.com/espetro/unkernel/pull/21) | New snapshot-provenance issue (draft 4.6) | Foundation implementation stacked on PR #14. 14/14 snapshot tests; strict tamper rejection; digest and verification-overhead measurements in PR |
 
 Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
 
@@ -192,7 +193,7 @@ Add an optional signed/hash-protected provenance manifest and explicit trusted-i
 - verification time and bytes/snapshot overhead are measured.
 ```
 
-Status: not implemented. PR #14's strict format validation is only malformed-input rejection, not authenticity or provenance.
+Status: foundation implemented in fork PR #21. It adds versioned structural digests, strict provenance manifests and opt-in verified restore with tamper measurements. Remaining work: signing/key management, explicit CLI/API trust policy, default-restore wiring, and real kernel snapshot round trips.
 
 ### 4.7 Productize WASI execution, phase 1
 
@@ -354,7 +355,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. Test correctness prerequisite: PR #13.
 2. Small upstream-issue implementations: PR #3 (#126), PR #11 (#15), PR #12 (#197 host-side).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage: PR #14 and chunk-store PR #18, then disk-generation PRs #19 and #20.
+4. Durable-execution storage: PR #14 and provenance PR #21, chunk-store PR #18, then disk-generation PRs #19 and #20.
 5. Network-policy chain PR #5 through PR #10 after maintainer orientation on the security boundary.
 6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
 7. Scanner PR #16 and remote-fallback SPI PR #17 together, so maintainers can review diagnostics and placement as one migration story.
