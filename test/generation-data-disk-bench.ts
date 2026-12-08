@@ -54,6 +54,17 @@ try {
 		})).ms);
 	}
 
+	const preSnapshotScan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+	const snapshot = await openFileGenerationDataDisk({ dir, template, snapshot: true, log: () => {} });
+	const snapshotFlushMs: number[] = [];
+	for (let i = 0; i < ROUNDS; i++) {
+		snapshotFlushMs.push((await time(async () => {
+			await snapshot.disk.write((4096 + i) * BLOCK, [new Uint8Array(BLOCK).fill(i + 1)]);
+			await snapshot.disk.flush();
+		})).ms);
+	}
+	const snapshotScan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+
 	console.log(JSON.stringify({
 		templateMiB: 1024,
 		seedBlocks: blocks.length,
@@ -63,6 +74,8 @@ try {
 		firstOpenMs: Number(first.ms.toFixed(2)),
 		reopenMedianMs: Number(median(reopenMs).toFixed(2)),
 		writeFlushMedianMs: Number(median(flushMs).toFixed(2)),
+		snapshotFlushMedianMs: Number(median(snapshotFlushMs).toFixed(2)),
+		snapshotCatalogChunkDelta: snapshotScan.entries.length - preSnapshotScan.entries.length,
 		rounds: ROUNDS,
 	}, null, 2));
 } finally {

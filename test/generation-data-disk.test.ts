@@ -137,6 +137,35 @@ test("a forked generation opens through the same data-disk path without changing
 	}
 });
 
+test("snapshot mode keeps a run's writes in memory without changing the catalog generation", async () => {
+	const dir = await tempdir();
+	try {
+		const first = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
+		await writeBlock(first.disk, 3, fill(7));
+		await first.disk.flush();
+		const chunksBefore = await chunkCount(dir);
+
+		const snapshot = await openFileGenerationDataDisk({ dir, template: templateBytes(), snapshot: true, log: () => {} });
+		assert.equal(snapshot.chain.head.id, "snapshot");
+		assert.deepEqual(await readBlock(snapshot.disk, 3), fill(7), "the snapshot starts from the catalog generation");
+		await writeBlock(snapshot.disk, 3, fill(8));
+		await writeBlock(snapshot.disk, 4, fill(9));
+		await snapshot.disk.flush();
+		assert.deepEqual(await readBlock(snapshot.disk, 3), fill(8));
+		assert.equal(await chunkCount(dir), chunksBefore, "snapshot writes create no catalog chunks");
+		assert.equal(snapshot.disk.persistent, false, "process-local writes must not satisfy a machine snapshot");
+		assert.throws(() => snapshot.disk.snapshotState(), /memory only/);
+
+		const persistent = await openFileGenerationDataDisk({ dir, template: templateBytes(), log: () => {} });
+		assert.equal(persistent.chain.head.id, "main");
+		assert.equal(persistent.chain.sealed, false, "the persistent head was only sealed in the snapshot run's memory");
+		assert.deepEqual(await readBlock(persistent.disk, 3), fill(7));
+		assert.deepEqual(await readBlock(persistent.disk, 4), new Uint8Array(BLOCK));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("a missing generation in a nonempty catalog is refused explicitly", async () => {
 	const dir = await tempdir();
 	try {
@@ -165,7 +194,7 @@ test("the worker-crossing file-generations spec builds the same disk shape", asy
 	const dir = await tempdir();
 	try {
 		const errors: unknown[] = [];
-		const built = await buildDisks([{ kind: "file-generations", dir, generation: "spec", template: templateBytes() }], nodeDevices, {
+		const built = await buildDisks([{ kind: "file-generations", dir, generation: "spec", template: templateBytes(), snapshot: true }], nodeDevices, {
 			module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
 			log: () => {},
 			onDiskError: (_index, error) => errors.push(error),
@@ -173,7 +202,8 @@ test("the worker-crossing file-generations spec builds the same disk shape", asy
 		assert.equal(built.skipped.length, 0);
 		const disk = built.disks[0]!;
 		assert.ok(disk instanceof CowDisk);
-		assert.equal(disk.persistent, true);
+		assert.equal(disk.persistent, false);
+		assert.equal((disk.store as unknown as { head: { id: string } }).head.id, "snapshot");
 		await writeBlock(disk, 4, fill(8));
 		await disk.flush();
 		assert.deepEqual(errors, []);

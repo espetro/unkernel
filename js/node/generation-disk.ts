@@ -7,7 +7,7 @@
 
 import { CowDisk, ZeroBase } from "../core/block.ts";
 import { readKwsparse, type KwsparseImage } from "../core/kwsparse.ts";
-import type { LayeredOverlayStore } from "../core/overlay-generations.ts";
+import { MemoryOverlayStore, type LayeredOverlayStore } from "../core/overlay-generations.ts";
 import { createFileOverlayGeneration, listFileOverlayGenerations, openFileOverlayGenerationChain } from "./file-overlay-generations.ts";
 
 const BLOCK = 4096;
@@ -19,6 +19,8 @@ export interface FileGenerationDataDiskOptions {
 	generation?: string;
 	/** The template: a kwsparse image (gzipped or not), or a decoded one. */
 	template: Uint8Array | ArrayBuffer | KwsparseImage;
+	/** Keep this run's writes in an ephemeral in-memory child generation, like --snapshot for a plain image. The catalog still creates/seeds the persistent generation on first use. */
+	snapshot?: boolean;
 	log?: (msg: string) => void;
 	onError?: (err: unknown) => void;
 }
@@ -64,7 +66,7 @@ export async function openFileGenerationDataDisk(opts: FileGenerationDataDiskOpt
 		await createFileOverlayGeneration(opts.dir, generation);
 		created = true;
 	}
-	const chain = await openFileOverlayGenerationChain(opts.dir, generation);
+	let chain = await openFileOverlayGenerationChain(opts.dir, generation);
 	const st = await chain.open(identity, { write: true });
 	if (st.mismatch !== undefined) {
 		const e = new Error(`saved data belongs to "${st.mismatch}", expected "${identity}"`);
@@ -83,6 +85,13 @@ export async function openFileGenerationDataDisk(opts: FileGenerationDataDiskOpt
 		if (!entries.length) entries.push([0, new Uint8Array(0)]);
 		await chain.save(entries, []);
 		seeded = true;
+	}
+	if (opts.snapshot) {
+		// This fork is deliberately memory-only: do not write generation.json
+		// for it. Sealing is in-memory too, so the persistent head remains the
+		// writable parent for the next non-snapshot open.
+		chain = await chain.fork((id) => new MemoryOverlayStore({ name: `memory-overlay-generation:${id}` }), "snapshot");
+		await chain.open(identity, { write: true });
 	}
 	const base = new ZeroBase(template.size);
 	base.identity = identity;
