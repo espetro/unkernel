@@ -283,7 +283,7 @@ const inRange = (ip: number, base: number, prefix: number) => {
 };
 
 function guardFor(ip: number, guards: CompiledNetPolicySpec["guards"]): string | undefined {
-	if (inRange(ip, 0x7f000000, 8) && guards.loopback === "deny") return "guard-loopback";
+	if ((inRange(ip, 0x7f000000, 8) || inRange(ip, 0x00000000, 8)) && guards.loopback === "deny") return "guard-loopback";
 	if (ip === 0xa9fea9fe && guards.metadataEndpoints === "deny") return "guard-metadata-endpoint";
 	if (inRange(ip, 0xa9fe0000, 16) && guards.linkLocal === "deny") return "guard-link-local";
 	if (inRange(ip, 0xe0000000, 4) && guards.multicast === "deny") return "guard-multicast";
