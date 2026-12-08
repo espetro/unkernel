@@ -13,7 +13,7 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 
 | Fork PR | Upstream topic | Status and evidence |
 |---|---|---|
-| [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Implementation-ready. 44/44 net tests; deterministic refusal measurement in PR |
+| [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Implementation-ready. 44/44 net tests; deterministic refusal measurement plus real-kernel network-snapshot restore validation in PR (offline restore boots, guest state survives, DNS SERVFAIL/direct TCP fails) |
 | [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 4.10) | First implementation slice. Typecheck and focused router checks pass |
 | [PR #5 — net: add declarative L4/DNS egress policies](https://github.com/espetro/unkernel/pull/5) | New network-policy issue | Base of the split network-policy chain |
 | [PR #6 — net: export policy audit events as OCSF](https://github.com/espetro/unkernel/pull/6) | New network-policy issue | Stacked on PR #5 |
