@@ -201,7 +201,7 @@ Replace one contiguous `encodeSnapshot` output allocation with a chunked/streami
 - corrupt/truncated/chunk-order rejection tests.
 ```
 
-Status: first slice implemented in fork PR #14. Remaining work: object-store/chunk-store integration, larger memory measurements, and real kernel snapshot round trips.
+Status: first slice implemented in fork PR #14. Real base-shell suspend/restore validation is now recorded in PR #14 (128 MiB memory, 14.2 MiB snapshot, shell state preserved). Remaining work: object-store/chunk-store integration and larger memory measurements.
 
 ### 4.5 Content-addressed chunk-store port
 
@@ -247,7 +247,7 @@ Add an optional signed/hash-protected provenance manifest and explicit trusted-i
 - verification time and bytes/snapshot overhead are measured.
 ```
 
-Status: foundation implemented in fork PR #21 and CLI trust policy in fork PR #26. They add versioned structural digests, strict provenance manifests, opt-in verified restore, `--save-provenance`, `--restore-digest` and `--restore-provenance` with tamper measurements. Remaining work: signing/key management, optional default-restore policy wiring after maintainer review, and real kernel snapshot round trips.
+Status: foundation implemented in fork PR #21 and CLI trust policy in fork PR #26. They add versioned structural digests, strict provenance manifests, opt-in verified restore, `--save-provenance`, `--restore-digest` and `--restore-provenance` with tamper measurements. Real base-shell verified suspend/restore and wrong-digest refusal validation is now recorded in PRs #21/#26. Remaining work: signing/key management and optional default-restore policy wiring after maintainer review.
 
 ### 4.7 Productize WASI execution, phase 1
 
