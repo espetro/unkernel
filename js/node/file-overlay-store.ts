@@ -21,7 +21,9 @@ const SCHEMA_VERSION = 1;
 const BLOCK_BYTES = 4096;
 const BATCH_RE = /^(\d{12})\.json$/;
 
-type RecordEntry = { kind: "chunk"; key: string; offset: number; bytes: number } | { kind: "zero" };
+/** @internal Record representation exported for catalog garbage collection. */
+export type FileOverlayRecordEntry = { kind: "chunk"; key: string; offset: number; bytes: number } | { kind: "zero" };
+type RecordEntry = FileOverlayRecordEntry;
 
 interface FileOverlayMeta {
 	schemaVersion: typeof SCHEMA_VERSION;
@@ -87,6 +89,43 @@ function parseBatch(input: unknown): { writeGen?: number; puts: Array<[number, R
 		dels.push(block);
 	}
 	return { ...(batch.writeGen === undefined ? {} : { writeGen: batch.writeGen }), puts, dels };
+}
+
+/** @internal Replay whole batch manifests into final records, applying the same strict sequence rules as open(). */
+export async function replayFileOverlayBatches(dir: string): Promise<{ records: Map<number, FileOverlayRecordEntry>; gen: number; seq: number }> {
+	const records = new Map<number, FileOverlayRecordEntry>();
+	let gen = 0, seq = 0;
+	let names: string[];
+	try {
+		names = await readdir(join(dir, "batches"));
+	} catch (error) {
+		if (notFound(error)) return { records, gen, seq };
+		throw error;
+	}
+	const batches: Array<[number, string]> = [];
+	for (const name of names) {
+		const match = BATCH_RE.exec(name);
+		if (match) batches.push([Number(match[1]), name]);
+	}
+	batches.sort((a, b) => a[0] - b[0]);
+	for (let i = 0; i < batches.length; i++) {
+		const [batchSeq, name] = batches[i]!;
+		if (batchSeq !== i + 1) throw invalid(`batch sequence jumps from ${i} to ${batchSeq}`);
+		const parsed = parseBatch(JSON.parse(await readFile(join(dir, "batches", name), "utf8")));
+		for (const [block, entry] of parsed.puts) records.set(block, entry);
+		for (const block of parsed.dels) records.delete(block);
+		if (parsed.writeGen !== undefined) gen = Math.max(gen, parsed.writeGen);
+		seq = Math.max(seq, batchSeq);
+	}
+	return { records, gen, seq };
+}
+
+/** @internal Chunk keys needed by the generation store's final visible records. */
+export async function scanFileOverlayChunkReferences(dir: string): Promise<Set<string>> {
+	const { records } = await replayFileOverlayBatches(dir);
+	const keys = new Set<string>();
+	for (const record of records.values()) if (record.kind === "chunk") keys.add(record.key);
+	return keys;
 }
 
 /** File-backed OverlayStore using content-addressed chunks and atomic batch manifests. */
@@ -155,31 +194,10 @@ export class FileOverlayStore implements OverlayStore {
 	}
 
 	async #loadBatches(): Promise<void> {
-		this.#records.clear();
-		this.#gen = 0;
-		this.#seq = 0;
-		let names: string[];
-		try {
-			names = await readdir(this.#batchesDir());
-		} catch (error) {
-			if (notFound(error)) return;
-			throw error;
-		}
-		const batches: Array<[number, string]> = [];
-		for (const name of names) {
-			const match = BATCH_RE.exec(name);
-			if (match) batches.push([Number(match[1]), name]);
-		}
-		batches.sort((a, b) => a[0] - b[0]);
-		for (let i = 0; i < batches.length; i++) {
-			const [seq, name] = batches[i]!;
-			if (seq !== i + 1) throw invalid(`batch sequence jumps from ${i} to ${seq}`);
-			const parsed = parseBatch(JSON.parse(await readFile(join(this.#batchesDir(), name), "utf8")));
-			for (const [block, entry] of parsed.puts) this.#records.set(block, entry);
-			for (const block of parsed.dels) this.#records.delete(block);
-			if (parsed.writeGen !== undefined) this.#gen = Math.max(this.#gen, parsed.writeGen);
-			this.#seq = Math.max(this.#seq, seq);
-		}
+		const replayed = await replayFileOverlayBatches(this.dir);
+		this.#records = replayed.records;
+		this.#gen = replayed.gen;
+		this.#seq = replayed.seq;
 	}
 
 	async open(identity: string, { onMismatch = "refuse", write = true }: { onMismatch?: "clear" | "refuse"; write?: boolean } = {}): Promise<StoreIndex> {
