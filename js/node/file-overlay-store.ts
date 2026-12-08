@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Transactional file-backed OverlayStore for Node. Block bytes live in the
+// content-addressed file chunk store; every save is one small JSON batch file
+// written to a temporary name and atomically hard-linked. Readers replay whole
+// batch files in sequence order, so a multi-block save is never half-visible.
+// Orphaned chunks can be left by a crash before its batch commit and need a
+// later garbage collector. The store is single-writer per directory.
+
+import { randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { OverlayStore, StoreIndex } from "../core/block.ts";
+import { ChunkStore, DEFAULT_CHUNK_SIZE, validChunkKey, type ChunkStoreBackend } from "../core/chunk-store.ts";
+import { FileChunkStoreBackend } from "./chunk-store-file.ts";
+
+const SCHEMA_VERSION = 1;
+const BLOCK_BYTES = 4096;
+const BATCH_RE = /^(\d{12})\.json$/;
+
+type RecordEntry = { kind: "chunk"; key: string; offset: number; bytes: number } | { kind: "zero" };
+
+interface FileOverlayMeta {
+	schemaVersion: typeof SCHEMA_VERSION;
+	identity: string;
+	uid: string;
+	createdAt: string;
+}
+
+function notFound(error: unknown): boolean {
+	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function invalid(message: string): Error {
+	return new Error(`invalid file overlay store: ${message}`);
+}
+
+function validBlock(block: unknown): block is number {
+	return typeof block === "number" && Number.isSafeInteger(block) && block >= 0;
+}
+
+function parseMeta(input: unknown): FileOverlayMeta {
+	if (!input || typeof input !== "object") throw invalid("meta is not an object");
+	const meta = input as Record<string, unknown>;
+	for (const key of Object.keys(meta)) if (!["schemaVersion", "identity", "uid", "createdAt"].includes(key)) throw invalid(`unknown meta field ${key}`);
+	if (meta.schemaVersion !== SCHEMA_VERSION) throw invalid(`unsupported meta schemaVersion ${String(meta.schemaVersion)}`);
+	if (typeof meta.identity !== "string" || typeof meta.uid !== "string" || !meta.uid || typeof meta.createdAt !== "string") throw invalid("meta identity, uid or createdAt is invalid");
+	return meta as unknown as FileOverlayMeta;
+}
+
+function parseBatch(input: unknown): { writeGen?: number; puts: Array<[number, RecordEntry]>; dels: number[] } {
+	if (!input || typeof input !== "object") throw invalid("batch is not an object");
+	const batch = input as Record<string, unknown>;
+	for (const key of Object.keys(batch)) if (!["schemaVersion", "writeGen", "puts", "dels"].includes(key)) throw invalid(`unknown batch field ${key}`);
+	if (batch.schemaVersion !== SCHEMA_VERSION) throw invalid(`unsupported batch schemaVersion ${String(batch.schemaVersion)}`);
+	if (batch.writeGen !== undefined && (typeof batch.writeGen !== "number" || !Number.isSafeInteger(batch.writeGen) || batch.writeGen < 0)) throw invalid("batch writeGen is invalid");
+	if (!Array.isArray(batch.puts) || !Array.isArray(batch.dels)) throw invalid("batch puts or dels is not an array");
+	const seen = new Set<number>();
+	const puts: Array<[number, RecordEntry]> = [];
+	for (const rawPut of batch.puts) {
+		if (!rawPut || typeof rawPut !== "object") throw invalid("batch put is not an object");
+		const put = rawPut as Record<string, unknown>;
+		for (const key of Object.keys(put)) if (!["block", "key", "offset", "bytes", "zero"].includes(key)) throw invalid(`unknown batch put field ${key}`);
+		if (!validBlock(put.block)) throw invalid("batch put block is invalid");
+		const block = put.block;
+		if (seen.has(block)) throw invalid(`batch repeats block ${block}`);
+		seen.add(block);
+		if (put.zero === true) {
+			if (put.bytes !== 0 || put.key !== undefined) throw invalid(`zero record for block ${block} is invalid`);
+			puts.push([block, { kind: "zero" }]);
+			continue;
+		}
+		if (typeof put.key !== "string" || !validChunkKey(put.key)) throw invalid(`chunk key for block ${block} is invalid`);
+		if (!Number.isSafeInteger(put.offset) || (put.offset as number) < 0 || (put.offset as number) >= DEFAULT_CHUNK_SIZE) throw invalid(`chunk offset for block ${block} is invalid`);
+		if (!Number.isSafeInteger(put.bytes) || (put.bytes as number) < 1 || (put.bytes as number) > BLOCK_BYTES) throw invalid(`chunk bytes for block ${block} are invalid`);
+		if ((put.offset as number) + (put.bytes as number) > DEFAULT_CHUNK_SIZE) throw invalid(`chunk span for block ${block} is invalid`);
+		puts.push([block, { kind: "chunk", key: put.key, offset: put.offset as number, bytes: put.bytes as number }]);
+	}
+	const dels: number[] = [];
+	for (const block of batch.dels) {
+		if (!validBlock(block)) throw invalid("batch delete block is invalid");
+		if (seen.has(block)) throw invalid(`batch repeats block ${block}`);
+		seen.add(block);
+		dels.push(block);
+	}
+	return { ...(batch.writeGen === undefined ? {} : { writeGen: batch.writeGen }), puts, dels };
+}
+
+/** File-backed OverlayStore using content-addressed chunks and atomic batch manifests. */
+export class FileOverlayStore implements OverlayStore {
+	readonly name: string;
+	readonly dir: string;
+	readonly chunks: ChunkStore;
+	#meta?: FileOverlayMeta;
+	#records = new Map<number, RecordEntry>();
+	#gen = 0;
+	#seq = 0;
+	#opened = false;
+	#readOnly = false;
+	#writes: Promise<void> = Promise.resolve();
+
+	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend } = {}) {
+		this.dir = dir;
+		this.name = opts.name ?? `file-overlay:${dir}`;
+		this.chunks = opts.chunks instanceof ChunkStore ? opts.chunks : new ChunkStore(opts.chunks ?? new FileChunkStoreBackend(join(dir, "chunks")));
+	}
+
+	get gen(): number {
+		return this.#gen;
+	}
+
+	get uid(): string | undefined {
+		return this.#meta?.uid;
+	}
+
+	get records(): ReadonlyMap<number, RecordEntry> {
+		return this.#records;
+	}
+
+	#metaPath(): string {
+		return join(this.dir, "meta.json");
+	}
+
+	#batchesDir(): string {
+		return join(this.dir, "batches");
+	}
+
+	async #readMeta(): Promise<FileOverlayMeta | undefined> {
+		try {
+			return parseMeta(JSON.parse(await readFile(this.#metaPath(), "utf8")));
+		} catch (error) {
+			if (notFound(error)) return undefined;
+			throw error;
+		}
+	}
+
+	async #writeMeta(meta: FileOverlayMeta): Promise<void> {
+		await mkdir(this.dir, { recursive: true });
+		const tmp = join(this.dir, `.meta-${randomUUID()}.tmp`);
+		try {
+			await writeFile(tmp, `${JSON.stringify(meta)}\n`);
+			await rename(tmp, this.#metaPath());
+		} finally {
+			await rm(tmp, { force: true });
+		}
+	}
+
+	async #loadBatches(): Promise<void> {
+		this.#records.clear();
+		this.#gen = 0;
+		this.#seq = 0;
+		let names: string[];
+		try {
+			names = await readdir(this.#batchesDir());
+		} catch (error) {
+			if (notFound(error)) return;
+			throw error;
+		}
+		const batches: Array<[number, string]> = [];
+		for (const name of names) {
+			const match = BATCH_RE.exec(name);
+			if (match) batches.push([Number(match[1]), name]);
+		}
+		batches.sort((a, b) => a[0] - b[0]);
+		for (let i = 0; i < batches.length; i++) {
+			const [seq, name] = batches[i]!;
+			if (seq !== i + 1) throw invalid(`batch sequence jumps from ${i} to ${seq}`);
+			const parsed = parseBatch(JSON.parse(await readFile(join(this.#batchesDir(), name), "utf8")));
+			for (const [block, entry] of parsed.puts) this.#records.set(block, entry);
+			for (const block of parsed.dels) this.#records.delete(block);
+			if (parsed.writeGen !== undefined) this.#gen = Math.max(this.#gen, parsed.writeGen);
+			this.#seq = Math.max(this.#seq, seq);
+		}
+	}
+
+	async open(identity: string, { onMismatch = "refuse", write = true }: { onMismatch?: "clear" | "refuse"; write?: boolean } = {}): Promise<StoreIndex> {
+		const existing = await this.#readMeta();
+		let cleared: string | undefined;
+		if (existing && existing.identity !== identity) {
+			if (onMismatch !== "clear" || !write) return { keys: new Set(), initialized: false, mismatch: existing.identity, gen: 0, uid: existing.uid };
+			cleared = existing.identity;
+			await rm(this.dir, { recursive: true, force: true });
+			this.#opened = false;
+			this.#meta = undefined;
+		}
+		let meta = await this.#readMeta();
+		if (!meta) {
+			if (!write) {
+				await this.#loadBatches();
+				return { keys: new Set(), initialized: false, gen: 0 };
+			}
+			meta = { schemaVersion: SCHEMA_VERSION, identity, uid: randomUUID(), createdAt: new Date().toISOString() };
+			await this.#writeMeta(meta);
+		}
+		this.#meta = meta;
+		this.#readOnly = !write;
+		await this.#loadBatches();
+		this.#opened = true;
+		return { keys: new Set(this.#records.keys()), initialized: false, ...(cleared === undefined ? {} : { cleared }), gen: this.#gen, uid: meta.uid };
+	}
+
+	#requireWrite(): void {
+		if (!this.#opened) throw new Error("file overlay store is not open");
+		if (this.#readOnly) throw new Error("file overlay store is read-only");
+	}
+
+	async getBlocks(blocks: number[]): Promise<Map<number, Uint8Array>> {
+		const out = new Map<number, Uint8Array>();
+		const byKey = new Map<string, Array<[number, Extract<RecordEntry, { kind: "chunk" }>]>>();
+		for (const block of new Set(blocks)) {
+			const record = this.#records.get(block);
+			if (!record) continue;
+			if (record.kind === "zero") {
+				out.set(block, new Uint8Array(0));
+				continue;
+			}
+			const list = byKey.get(record.key) ?? [];
+			list.push([block, record]);
+			byKey.set(record.key, list);
+		}
+		for (const [key, spans] of byKey) {
+			const data = await this.chunks.get(key);
+			for (const [block, record] of spans) {
+				if (record.offset + record.bytes > data.byteLength) throw new Error(`file overlay block ${block} is outside its ${data.byteLength}-byte chunk`);
+				out.set(block, data.slice(record.offset, record.offset + record.bytes));
+			}
+		}
+		return out;
+	}
+
+	async save(puts: Array<[number, Uint8Array]>, dels: number[], meta?: { gen: number }): Promise<void> {
+		this.#requireWrite();
+		const run = this.#writes.catch(() => {}).then(() => this.#saveNow(puts, dels, meta));
+		this.#writes = run;
+		return run;
+	}
+
+	async #saveNow(puts: Array<[number, Uint8Array]>, dels: number[], meta?: { gen: number }): Promise<void> {
+		const seen = new Set<number>();
+		const batchPuts: Array<Record<string, unknown>> = [];
+		const records: Array<[number, RecordEntry]> = [];
+		const nonzero: Array<[number, Uint8Array]> = [];
+		for (const [block, data] of puts) {
+			if (!validBlock(block)) throw invalid(`put block ${block} is invalid`);
+			if (seen.has(block)) throw invalid(`put repeats block ${block}`);
+			seen.add(block);
+			if (data.byteLength > BLOCK_BYTES) throw invalid(`put block ${block} is ${data.byteLength} bytes, maximum ${BLOCK_BYTES}`);
+			if (!data.byteLength) {
+				batchPuts.push({ block, zero: true, bytes: 0 });
+				records.push([block, { kind: "zero" }]);
+				continue;
+			}
+			nonzero.push([block, data]);
+		}
+		// Pack one save's 4 KiB blocks into chunk-store objects. The batch
+		// manifest is still the atomic commit point, while the larger objects
+		// avoid one file write and one file read per block.
+		for (let at = 0; at < nonzero.length;) {
+			let bytes = 0;
+			let end = at;
+			while (end < nonzero.length && bytes + nonzero[end]![1].byteLength <= DEFAULT_CHUNK_SIZE) {
+				bytes += nonzero[end]![1].byteLength;
+				end++;
+			}
+			const packed = new Uint8Array(bytes);
+			let offset = 0;
+			for (const [, data] of nonzero.slice(at, end)) {
+				packed.set(data, offset);
+				offset += data.byteLength;
+			}
+			const { key } = await this.chunks.put(packed);
+			offset = 0;
+			for (const [block, data] of nonzero.slice(at, end)) {
+				batchPuts.push({ block, key, offset, bytes: data.byteLength });
+				records.push([block, { kind: "chunk", key, offset, bytes: data.byteLength }]);
+				offset += data.byteLength;
+			}
+			at = end;
+		}
+		const batchDels: number[] = [];
+		for (const block of dels) {
+			if (!validBlock(block)) throw invalid(`delete block ${block} is invalid`);
+			if (seen.has(block)) throw invalid(`save repeats block ${block}`);
+			seen.add(block);
+			batchDels.push(block);
+		}
+		const seq = this.#seq + 1;
+		const name = `${String(seq).padStart(12, "0")}.json`;
+		const path = join(this.#batchesDir(), name);
+		if ((await stat(path).catch(() => null))?.isFile()) throw new Error(`file overlay batch ${name} already exists (multiple writers?)`);
+		const batch = { schemaVersion: SCHEMA_VERSION, ...(meta ? { writeGen: meta.gen } : {}), puts: batchPuts, dels: batchDels };
+		await mkdir(this.#batchesDir(), { recursive: true });
+		const tmp = join(this.#batchesDir(), `.${randomUUID()}.tmp`);
+		try {
+			await writeFile(tmp, `${JSON.stringify(batch)}\n`);
+			await link(tmp, path);
+		} finally {
+			await rm(tmp, { force: true });
+		}
+		for (const [block, entry] of records) this.#records.set(block, entry);
+		for (const block of batchDels) this.#records.delete(block);
+		if (meta) this.#gen = Math.max(this.#gen, meta.gen);
+		this.#seq = seq;
+	}
+
+	async clear(): Promise<void> {
+		this.#requireWrite();
+		const run = this.#writes.catch(() => {}).then(async () => {
+			await rm(this.dir, { recursive: true, force: true });
+			this.#records.clear();
+			this.#gen = 0;
+			this.#seq = 0;
+			const identity = this.#meta!.identity;
+			this.#meta = { schemaVersion: SCHEMA_VERSION, identity, uid: randomUUID(), createdAt: new Date().toISOString() };
+			await this.#writeMeta(this.#meta);
+		});
+		this.#writes = run;
+		return run;
+	}
+
+	usage(): { chunks: number; bytes: number } {
+		let bytes = 0;
+		for (const record of this.#records.values()) if (record.kind === "chunk") bytes += record.bytes;
+		return { chunks: this.#records.size, bytes };
+	}
+}

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// File-backed overlay generation tests: atomic batch persistence, recovery
+// ordering, identity mismatch handling, content verification and file-backed
+// fork chains. These use temporary directories only.
+//
+//   node --test test/file-overlay-store.test.ts
+
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { ZeroBase, CowDisk } from "../js/core/block.ts";
+import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
+import { FileOverlayStore } from "../js/node/file-overlay-store.ts";
+import { createFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
+
+const B = 4096;
+const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
+
+async function tempdir(): Promise<string> {
+	return mkdtemp(join(tmpdir(), "unkernel-overlay-"));
+}
+
+test("file overlay saves, reloads and deletes through atomic batch manifests", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		const index = await store.open("base");
+		assert.equal(index.keys.size, 0);
+		await store.save([[1, fill(3)], [2, fill(4)]], [], { gen: 2 });
+		await store.save([], [2], { gen: 3 });
+		assert.deepEqual((await store.getBlocks([1])).get(1), fill(3));
+		assert.equal((await store.getBlocks([2])).size, 0);
+		assert.deepEqual(store.usage(), { chunks: 1, bytes: B });
+
+		const reopened = new FileOverlayStore(dir);
+		const reopenedIndex = await reopened.open("base");
+		assert.deepEqual([...reopenedIndex.keys], [1]);
+		assert.equal(reopenedIndex.gen, 3);
+		assert.equal(reopenedIndex.uid, index.uid);
+		assert.deepEqual((await reopened.getBlocks([1])).get(1), fill(3));
+		const batches = (await readdir(join(dir, "batches"))).filter((name) => name.endsWith(".json"));
+		assert.deepEqual(batches, ["000000000001.json", "000000000002.json"]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay preserves batch order for concurrent same-instance saves", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		await Promise.all([
+			store.save([[1, fill(1)]], [], { gen: 1 }),
+			store.save([[1, fill(2)]], [], { gen: 2 }),
+			store.save([[1, fill(3)]], [], { gen: 3 }),
+		]);
+		assert.deepEqual((await store.getBlocks([1])).get(1), fill(3));
+		const reopened = new FileOverlayStore(dir);
+		await reopened.open("base");
+		assert.deepEqual((await reopened.getBlocks([1])).get(1), fill(3));
+		assert.equal(reopened.gen, 3);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay packs one save into large chunks and groups reads by chunk", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		const blocks: Array<[number, Uint8Array]> = [];
+		for (let i = 0; i < 300; i++) {
+			const data = fill(i % 251);
+			data[0] = i & 0xff;
+			blocks.push([i, data]);
+		}
+		await store.save(blocks, []);
+		// 300 * 4 KiB is 1.17 MiB, so a packed save needs two 1 MiB-limited
+		// chunk objects rather than 300 tiny ones.
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, "chunks")).usage(), { chunks: 2, bytes: 300 * B });
+		const reopened = new FileOverlayStore(dir);
+		await reopened.open("base");
+		const got = await reopened.getBlocks([0, 1, 255, 256, 299]);
+		for (const block of [0, 1, 255, 256, 299]) {
+			const want = fill(block % 251);
+			want[0] = block & 0xff;
+			assert.deepEqual(got.get(block), want);
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay refuses or clears identity mismatches explicitly", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base-a");
+		await store.save([[1, fill(1)]], []);
+		const refused = await new FileOverlayStore(dir).open("base-b", { onMismatch: "refuse" });
+		assert.equal(refused.mismatch, "base-a");
+		const cleared = await new FileOverlayStore(dir).open("base-b", { onMismatch: "clear" });
+		assert.equal(cleared.cleared, "base-a");
+		assert.equal(cleared.keys.size, 0);
+		const after = new FileOverlayStore(dir);
+		await after.open("base-b");
+		assert.equal((await after.getBlocks([1])).size, 0);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay rejects a missing batch sequence as corrupt input", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		await store.save([[1, fill(1)]], []);
+		await store.save([[2, fill(2)]], []);
+		await rename(join(dir, "batches", "000000000001.json"), join(dir, "batches", "000000000003.json"));
+		await rm(join(dir, "batches", "000000000002.json"), { force: true });
+		// Renaming 1 to 3 collides with the natural next sequence; make the gap explicit.
+		await rm(join(dir, "batches", "000000000003.json"), { force: true });
+		await writeFile(join(dir, "batches", "000000000003.json"), `${JSON.stringify({ schemaVersion: 1, puts: [], dels: [] })}\n`);
+		await assert.rejects(new FileOverlayStore(dir).open("base"), /sequence jumps/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file overlay rejects malformed batch input", async () => {
+	const dir = await tempdir();
+	try {
+		const store = new FileOverlayStore(dir);
+		await store.open("base");
+		await store.save([[1, fill(1)]], []);
+		const path = join(dir, "batches", "000000000001.json");
+		const batch = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+		batch.extra = true;
+		await writeFile(path, `${JSON.stringify(batch)}\n`);
+		await assert.rejects(new FileOverlayStore(dir).open("base"), /unknown batch field/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file-backed generation chains persist fork layering and deletion shadows", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		const base = new ZeroBase(16 * B);
+		const disk = await new CowDisk(base, { store: root, log: () => {} }).open();
+		await disk.write(B, [fill(8)]);
+		await disk.flush();
+		const child = await forkFileOverlayGeneration(dir, root, "gen-b");
+		const childDisk = await new CowDisk(base, { store: child, log: () => {} }).open();
+		const out = new Uint8Array(B);
+		await childDisk.read(B, [out]);
+		assert.deepEqual(out, fill(8));
+		await childDisk.writeZeroes(B, B);
+		await childDisk.flush();
+
+		const reopenedChild = await openFileOverlayGenerationChain(dir, "gen-b");
+		const reopenedDisk = await new CowDisk(base, { store: reopenedChild, log: () => {} }).open();
+		const reread = new Uint8Array(B);
+		await reopenedDisk.read(B, [reread]);
+		assert.deepEqual(reread, new Uint8Array(B));
+		const usage = await reopenedChild.usage();
+		assert.equal(usage.measured, true);
+		assert.ok(usage.bytes >= B);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file generation metadata seals parents while still allowing sibling branches", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(1)]], []);
+		const left = await forkFileOverlayGeneration(dir, root, "gen-left");
+		assert.equal((await readFileOverlayGeneration(dir, "gen-a")).sealed, true);
+		const reopenedRoot = await openFileOverlayGenerationChain(dir, "gen-a");
+		await reopenedRoot.open("base");
+		await assert.rejects(reopenedRoot.save([[2, fill(2)]], []), /sealed/);
+		const right = await rewindFileOverlayGeneration(dir, "gen-a", "gen-right");
+		await left.open("base");
+		await right.open("base");
+		await left.save([[2, fill(2)]], []);
+		await right.save([[2, fill(3)]], []);
+		assert.deepEqual((await left.getBlocks([2])).get(2), fill(2));
+		assert.deepEqual((await right.getBlocks([2])).get(2), fill(3));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file generation layers share identical chunk bytes chain-wide", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(9)]], []);
+		const child = await forkFileOverlayGeneration(dir, root, "gen-b");
+		await child.open("base");
+		await child.save([[2, fill(9)]], []);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 1, bytes: B });
+		const logical = await child.usage();
+		assert.equal(logical.bytes, 2 * B);
+		assert.equal(logical.measured, true);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("file generation catalogs reject malformed parent chains", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		await createFileOverlayGeneration(dir, "gen-b");
+		await writeFile(join(dir, "gen-a", "generation.json"), `${JSON.stringify({ schemaVersion: 1, id: "gen-a", parent: "gen-b", createdAt: new Date().toISOString(), sealed: true })}\n`);
+		await writeFile(join(dir, "gen-b", "generation.json"), `${JSON.stringify({ schemaVersion: 1, id: "gen-b", parent: "gen-a", createdAt: new Date().toISOString(), sealed: true })}\n`);
+		await assert.rejects(openFileOverlayGenerationChain(dir, "gen-a"), /cycles/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
