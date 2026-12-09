@@ -51,7 +51,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:net && pnpm test:tty && pnpm test:host-node && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
     "test:net": "node --test test/net.test.ts test/net-policy.test.ts",
     "test:tty": "node --test test/tty.test.ts",
@@ -84,7 +84,8 @@
     "build:web": "pnpm -C web build",
     "start:web": "pnpm -C web start",
     "typecheck:web": "pnpm -C web typecheck",
-    "test:web": "node web/test/headless.mjs"
+    "test:web": "node web/test/headless.mjs",
+    "test:host-node": "node --test test/host-node-command.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
