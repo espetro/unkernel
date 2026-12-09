@@ -57,7 +57,7 @@ async function readLockOwner(path: string): Promise<Record<string, unknown> | un
 }
 
 /** Acquire the directory lock, or reject without changing any snapshot content. */
-export async function acquireCliSnapshotLock(dir: string, operation: "write" | "gc", options: { force?: boolean } = {}): Promise<CliSnapshotLock> {
+export async function acquireCliSnapshotLock(dir: string, operation: "write" | "gc"): Promise<CliSnapshotLock> {
 	await mkdir(dir, { recursive: true });
 	const path = join(dir, CLI_SNAPSHOT_LOCK_FILE);
 	const owner = {
@@ -84,7 +84,7 @@ export async function acquireCliSnapshotLock(dir: string, operation: "write" | "
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			const existing = await readLockOwner(path);
 			const stale = existing?.schemaVersion === 1 && existing.host === hostname() && typeof existing.pid === "number" && existing.pid !== process.pid && !pidAlive(existing.pid);
-			if (!stale && !options.force) {
+			if (!stale) {
 				throw new CliSnapshotLockError(`${dir}: snapshot chunk store is locked by ${lockMessage(existing)}; remove ${path} only after verifying that no writer or garbage collection is active`);
 			}
 			await rm(path, { force: true });
