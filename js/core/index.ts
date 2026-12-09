@@ -64,6 +64,8 @@ export { ANSI, ConsoleRouter, IMPORTANT, KSTAMP } from "./console.ts";
 export type { ConsoleRouterOptions, KernelLineInfo } from "./console.ts";
 export { checkJspi, checkSupport } from "./support.ts";
 export type { SupportReport } from "./support.ts";
+export { clearSmpKernelCache, smpKernelCacheStats, smpKernelFromBundle } from "./kpatch.ts";
+export type { SmpKernelCacheStats } from "./kpatch.ts";
 export { BootError, download, loadBytes, loadKernelModule } from "./load.ts";
 export type { BootFailStage, BytesSource, DownloadProgress, FetchInit, KernelSource, LoadOptions } from "./load.ts";
 export { JitHost, jitFma, jitSimd, jitTail, jitWideMul } from "./jit.ts";

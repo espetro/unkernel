@@ -64,12 +64,18 @@ export function kernelPatchInfo(patch: Uint8Array): KernelPatchInfo {
  * SHA-256 hashes of the base and the result where crypto.subtle exists.
  */
 export async function applyKernelPatch(base: Uint8Array, patch: Uint8Array, { verify = true } = {}): Promise<Uint8Array> {
+	return applyKernelPatchInner(base, patch, verify);
+}
+
+async function applyKernelPatchInner(base: Uint8Array, patch: Uint8Array, verify = true, baseHash?: Uint8Array): Promise<Uint8Array> {
 	const r = new Reader(patch);
 	const h = header(r);
 	if (base.length !== h.baseLength) throw new Error(`kernel patch: the base is ${base.length} bytes, the patch wants ${h.baseLength}`);
 	const subtle = verify ? globalThis.crypto?.subtle : undefined;
-	if (subtle && !equal(new Uint8Array(await subtle.digest("SHA-256", base as Uint8Array<ArrayBuffer>)), h.baseSha256))
-		throw new Error("kernel patch: the base module is not the one the patch was made for");
+	if (subtle) {
+		baseHash ??= new Uint8Array(await subtle.digest("SHA-256", base as Uint8Array<ArrayBuffer>));
+		if (!equal(baseHash, h.baseSha256)) throw new Error("kernel patch: the base module is not the one the patch was made for");
+	}
 	let src = base;
 	if (h.remap) src = applyRemap(base, decodeRemap(r));
 	const n = r.uleb();
@@ -142,6 +148,68 @@ function customName(w: Uint8Array, payload: number, end: number): [string, numbe
 	return [name, p + n];
 }
 
+
+export interface SmpKernelCacheStats {
+	/** Content-addressed lookups, hits, stores, evictions and shared in-flight derivations. */
+	lookups: number;
+	hits: number;
+	stores: number;
+	evictions: number;
+	deduplicated: number;
+	/** Entries and bytes retained now. */
+	entries: number;
+	bytes: number;
+}
+
+const SMP_KERNEL_CACHE_MAX = 2;
+const smpKernelCache = new Map<string, Uint8Array>();
+const smpKernelInflight = new Map<string, Promise<Uint8Array>>();
+let smpKernelCacheGeneration = 0;
+const smpCacheStats: SmpKernelCacheStats = { lookups: 0, hits: 0, stores: 0, evictions: 0, deduplicated: 0, entries: 0, bytes: 0 };
+
+/** Observable state of the small process-local derived-SMP kernel cache. */
+export function smpKernelCacheStats(): SmpKernelCacheStats {
+	return { ...smpCacheStats };
+}
+
+/** Drop derived SMP kernels retained by smpKernelFromBundle(). */
+export function clearSmpKernelCache(): void {
+	smpKernelCacheGeneration++;
+	smpKernelCache.clear();
+	smpCacheStats.entries = 0;
+	smpCacheStats.bytes = 0;
+}
+
+function hex(bytes: Uint8Array): string {
+	let out = "";
+	for (const b of bytes) out += b.toString(16).padStart(2, "0");
+	return out;
+}
+
+function cacheSmpKernel(key: string, bytes: Uint8Array): void {
+	if (smpKernelCache.has(key)) smpKernelCache.delete(key);
+	smpKernelCache.set(key, bytes);
+	smpCacheStats.stores++;
+	while (smpKernelCache.size > SMP_KERNEL_CACHE_MAX) {
+		const oldest = smpKernelCache.keys().next().value!;
+		smpKernelCache.delete(oldest);
+		smpCacheStats.evictions++;
+	}
+	smpCacheStats.entries = smpKernelCache.size;
+	smpCacheStats.bytes = 0;
+	for (const cached of smpKernelCache.values()) smpCacheStats.bytes += cached.length;
+}
+
+function cachedSmpKernel(key: string): Uint8Array | undefined {
+	const hit = smpKernelCache.get(key);
+	if (!hit) return undefined;
+	// Refresh the small LRU. Return a copy: kernel bytes are semantically
+	// immutable, but the public function does not historically share its output.
+	smpKernelCache.delete(key);
+	smpKernelCache.set(key, hit);
+	return hit.slice();
+}
+
 /**
  * The SMP kernel from a bundle that carries a patch for it: the bundle's
  * kernel (every section but the unkernel.* ones, so byte for byte the
@@ -163,8 +231,55 @@ export async function smpKernelFromBundle(bundle: Uint8Array, opts?: { verify?: 
 		kernel.push(bundle.subarray(start, end));
 	}
 	if (!patch) return undefined;
-	const smp = await applyKernelPatch(concat(kernel), patch, opts);
-	return concat([smp, ...extra]);
+	const base = concat(kernel);
+	const verify = opts?.verify !== false;
+	const subtle = verify ? globalThis.crypto?.subtle : undefined;
+	const generation = smpKernelCacheGeneration;
+	let key: string | undefined, baseHash: Uint8Array | undefined;
+	if (subtle) {
+		// Deriving the SMP kernel parses and rewrites the whole wasm code
+		// section. Cache it by the exact bytes that decide the output. The base
+		// hash is not extra work on a miss: the patch verification needs it too.
+		const info = kernelPatchInfo(patch);
+		const extraBytes = concat(extra);
+		const digest = async (bytes: Uint8Array) => new Uint8Array(await subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>));
+		const [baseDigest, patchDigest, extraDigest] = await Promise.all([digest(base), digest(patch), digest(extraBytes)]);
+		if (base.length === info.baseLength && equal(baseDigest, info.baseSha256)) {
+			baseHash = baseDigest;
+			const extraLengths = extra.map((part) => part.length).join(",");
+			key = `${hex(baseDigest)}:${hex(patchDigest)}:${extraLengths}:${hex(extraDigest)}`;
+			smpCacheStats.lookups++;
+			const hit = cachedSmpKernel(key);
+			if (hit) {
+				smpCacheStats.hits++;
+				return hit;
+			}
+			const pending = smpKernelInflight.get(key);
+			if (pending) {
+				smpCacheStats.deduplicated++;
+				return (await pending).slice();
+			}
+		}
+	}
+	if (!key) {
+		const smp = await applyKernelPatchInner(base, patch, verify, baseHash);
+		return concat([smp, ...extra]);
+	}
+	const pending = (async () => {
+		const smp = await applyKernelPatchInner(base, patch, verify, baseHash);
+		const out = concat([smp, ...extra]);
+		// The promise's result stays private: every caller receives a copy, so
+		// this object can be the cache entry without another 12 MiB copy. A
+		// clear() meanwhile invalidates the entry before it lands.
+		if (generation === smpKernelCacheGeneration) cacheSmpKernel(key, out);
+		return out;
+	})();
+	smpKernelInflight.set(key, pending);
+	try {
+		return (await pending).slice();
+	} finally {
+		if (smpKernelInflight.get(key) === pending) smpKernelInflight.delete(key);
+	}
 }
 
 /**
