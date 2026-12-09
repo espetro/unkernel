@@ -10,6 +10,14 @@ test("network files route to typecheck and the network suite once", () => {
 	assert.equal(plan.unrouted.length, 0);
 });
 
+test("a test-only change runs that test directly while still typechecking the SDK", () => {
+	const plan = planAgentChecks(["test/net.test.ts"]);
+	assert.deepEqual(plan.checks.map((c) => [c.id, c.command]), [
+		["net", "node --test test/net.test.ts"],
+		["sdk", "pnpm typecheck"],
+	]);
+});
+
 test("kernel inputs are explicit manual validation gaps rather than fake passes", () => {
 	const plan = planAgentChecks(["kernel/build.sh", "src/a64/jit.zig"]);
 	assert.equal(plan.checks.length, 0);
@@ -28,4 +36,35 @@ test("mixed sdk and network files keep focused checks ordered and unrouted files
 	assert.deepEqual(plan.checks.map((c) => c.id), ["net", "sdk"]);
 	assert.deepEqual(plan.unrouted, ["some/unknown.rs"]);
 	assert.equal(plan.manual.some((m) => m.id === "sdk"), true);
+});
+
+test("snapshot and host-job routes keep kernel validation manual and activate focused tests only when present", () => {
+	const missing = planAgentChecks(["js/core/snapshot.ts", "js/core/host-jobs.ts"]);
+	assert.equal(missing.checks.some((c) => c.id === "snapshot"), false);
+	assert.equal(missing.checks.some((c) => c.id === "host-jobs"), false);
+	assert.equal(missing.manual.some((m) => m.id === "snapshot" && /real-kernel/.test(m.manual ?? "")), true);
+	assert.equal(missing.manual.some((m) => m.id === "host-jobs" && /kernel-enabled/.test(m.manual ?? "")), true);
+
+	const present = planAgentChecks(["js/core/snapshot.ts", "js/core/host-jobs.ts"], {
+		exists: (file) => file === "test/snapshot-stream.test.ts" || file === "test/host-jobs.test.ts",
+	});
+	assert.deepEqual(present.checks.filter((c) => c.id === "snapshot" || c.id === "host-jobs").map((c) => [c.id, c.command]), [
+		["snapshot", "node --test test/snapshot-stream.test.ts"],
+		["host-jobs", "node --test test/host-jobs.test.ts"],
+	]);
+});
+
+test("storage and migration routes use focused test files without losing manual kernel gaps", () => {
+	const plan = planAgentChecks(["js/node/file-overlay-store.ts", "js/node/scan.ts", "js/core/sandbox.ts"], { exists: () => true });
+	const commands = new Map(plan.checks.map((c) => [c.id, c.command]));
+	assert.match(commands.get("overlay-generations") ?? "", /^node --test test\/overlay-generations\.test\.ts/);
+	assert.equal(commands.get("scan"), "node --test test/scan.test.ts");
+	assert.equal(commands.get("sandbox"), "node --test test/sandbox.test.ts");
+	assert.equal(plan.manual.some((m) => m.id === "overlay-generations" && /data-disk persistence/.test(m.manual ?? "")), true);
+});
+
+test("kernel patch and cli changes keep their validation boundaries explicit", () => {
+	const plan = planAgentChecks(["js/core/kpatch.ts", "js/cli.ts"]);
+	assert.equal(plan.checks.find((c) => c.id === "kpatch")?.command, "pnpm test:kpatch");
+	assert.equal(plan.manual.some((m) => m.id === "cli" && /real-kernel CLI smoke/.test(m.manual ?? "")), true);
 });
