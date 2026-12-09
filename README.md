@@ -166,6 +166,10 @@ Projects already shipping on unkernel include:
 - [LayerFS on unkernel](https://github.com/Ephemeral-AI-Lab/layerfs-unkernel)
   serves versioned writable Workspaces to a browser-hosted Linux guest through
   FUSE, with LayerFS running as browser wasm and state in OPFS.
+- [meta-unkernel](https://github.com/thomas-roos/meta-unkernel) builds
+  Yocto Project images for `MACHINE = "unkernel"` into browser-bootable
+  erofs/root-disk web pages; its demo boots systemd and runs GZDoom through
+  virtio-gpu/WebGL2.
 - [hermes-unkernel-plugin](https://github.com/khayyamsaleem/hermes-unkernel-plugin)
   runs Hermes Agent terminal, file and code-execution tools in an unkernel
   guest.
