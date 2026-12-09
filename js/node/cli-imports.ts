@@ -12,6 +12,7 @@ export { readSnapshotProvenance, writeSnapshotProvenance } from "./snapshot-prov
 export { bundledBoot, moduleIsMemory64 } from "../core/kernel.ts";
 export { smpKernelFromBundle } from "../core/kpatch.ts";
 export { NetStack } from "../core/net.ts";
+export { verifyNetPolicyAuditExport } from "../core/net-policy-audit-chain.ts";
 export { FakeSerialBackend } from "../core/serial.ts";
 export { FakeGattCentral, fakeDemoPeripheral } from "../core/bluetooth-gatt.ts";
 export { VirtualLeController } from "../core/bluetooth-le.ts";

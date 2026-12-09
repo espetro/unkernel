@@ -448,6 +448,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					const e = err as Error | undefined;
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
 				},
+				onNetPolicyAudit: (event) => post({ t: "net-policy-audit", event }),
 				kernel: spec.kernel,
 				kernelFetch: spec.kernelFetch,
 				initrd: spec.initrd,
@@ -683,6 +684,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				holds.delete(msg.id);
 				h.decide(how);
 			} else holds.set(msg.id, { early: how }); // before the kernel asked (its microtasks after the commit)
+			break;
+		}
+		case "net-policy-update": {
+			const { id } = msg;
+			if (!instance) post({ t: "net-policy-result", id, ok: false, error: "updateNetPolicy: the kernel is not running" });
+			else void instance.updateNetPolicy(msg.spec, msg.opts).then(
+				(result) => post({ t: "net-policy-result", id, ok: true, result }),
+				(e) => post({ t: "net-policy-result", id, ok: false, error: (e as Error)?.message ?? String(e) }));
 			break;
 		}
 		case "profile": {
