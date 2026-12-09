@@ -43,6 +43,9 @@ const modes = [
 	{ id: "yield2", iterations: 200_000, what: "two runnable threads, unpinned, total sched_yield calls" },
 	{ id: "yield2pin", iterations: 200_000, what: "two runnable threads pinned to guest/host CPU 0, total sched_yield calls" },
 	{ id: "yield2cpu2", iterations: 200_000, what: "two runnable threads confined to guest/host CPUs 0-1, total sched_yield calls" },
+	{ id: "clock", iterations: 500_000, what: "clock_gettime monotonic control" },
+	{ id: "umshape", iterations: 2_097_152, what: "independent umkaos-shaped loop: one clock_gettime per 32-bit word, 512-byte stdout writes, sched_yield per block" },
+	{ id: "umshapenull", iterations: 2_097_152, what: "the same umkaos-shaped loop writing to /dev/null" },
 	{ id: "getpid", iterations: 500_000, what: "trivial syscall control" },
 	{ id: "spin", iterations: 5_000_000, what: "integer user-code control" },
 ] as const;
@@ -85,10 +88,11 @@ async function measureHost(dir: string): Promise<ConfigResult> {
 	for (let round = 0; round < rounds; round++) {
 		const measure = (mode: ModeId | "noop", iterations: number): number => {
 			const started = performance.now();
-			const run = spawnSync(bin, [mode, String(iterations)], { encoding: "utf8" });
+			const run = spawnSync(bin, [mode, String(iterations)], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
 			const ms = performance.now() - started;
 			if (run.status !== 0) throw new Error(`host ${mode} exited ${run.status}: ${run.stderr || run.stdout}`);
-			assert.match(run.stdout, new RegExp(`^${mode} ${iterations} `), `host ${mode} did not complete its iteration count`);
+			if (mode === "umshape" || mode === "umshapenull") assert.match(run.stdout, new RegExp(`${mode} ${iterations} [0-9]+\\n$`), `host ${mode} did not complete its iteration count`);
+			else assert.match(run.stdout, new RegExp(`^${mode} ${iterations} `), `host ${mode} did not complete its iteration count`);
 			return ms;
 		};
 		for (const mode of modes) {
@@ -118,7 +122,8 @@ async function measureGuest(dir: string, cpus: number): Promise<ConfigResult> {
 				const run = await vm.exec("/mnt/bench/sched-yield-a64", [mode, String(iterations)], { timeout: 120000 });
 				const ms = performance.now() - started;
 				assert.equal(run.exitCode, 0, `guest ${mode} stderr: ${run.stderr}`);
-				assert.match(run.stdout, new RegExp(`^${mode} ${iterations} `), `guest ${mode} did not complete its iteration count`);
+				if (mode === "umshape" || mode === "umshapenull") assert.match(run.stdout, new RegExp(`${mode} ${iterations} [0-9]+\\n$`), `guest ${mode} did not complete its iteration count`);
+				else assert.match(run.stdout, new RegExp(`^${mode} ${iterations} `), `guest ${mode} did not complete its iteration count`);
 				return ms;
 			};
 			for (const mode of modes) {
