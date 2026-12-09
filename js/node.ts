@@ -42,6 +42,8 @@ export { serveWasiPrograms } from "./node/wasi.ts";
 export { directBackend } from "./node/net.ts";
 export { tlsTerminateBackend } from "./node/net-tls.ts";
 export type { NetTlsCertificate, NetTlsEndpointMatch, NetTlsHttpAuditEvent, NetTlsTerminateBackendOptions } from "./node/net-tls.ts";
+export { startWispServer } from "./node/wisp-server.ts";
+export type { WispServer, WispServerOptions } from "./node/wisp-server.ts";
 
 /**
  * The bundled kernel: vmlinux32.wasm with the base initramfs, its command
