@@ -134,7 +134,7 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 				clearTimeout(timer);
 				for (const s of sockets) s.close();
 				ready = null; failedAt = performance.now();
-				if (!warned) log(`[net] wisp ${urls.length > 1 ? "servers" : "server"} ${urls.join(", ")} unavailable; guest network offline`);
+				if (!warned) log(`[net] wisp ${urls.length > 1 ? "servers" : "server"} ${urls.join(", ")} unavailable; guest network offline (check connectivity or configure another Wisp server)`);
 				warned = true;
 				reject(new Error("wisp server unavailable"));
 			};

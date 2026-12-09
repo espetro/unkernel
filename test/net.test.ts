@@ -419,12 +419,14 @@ test("Wisp backend: the fake address table evicts the least recently used name; 
 	real.close();
 });
 
-test("no Wisp server: TCP is reset", async () => {
-	const b = wispBackend("ws://127.0.0.1:1/");
+test("no Wisp server: TCP is reset and the diagnostic is actionable", async () => {
+	const logs: string[] = [];
+	const b = wispBackend("ws://127.0.0.1:1/", { log: (m) => logs.push(m) });
 	const { stack, out } = mkStack(b);
 	stack.send(tcp(40005, ip4("93.184.215.14"), 80, 100, 0, 2));
 	await until(() => out.length === 1);
 	assert.equal(out[0]!.flags, 4 | 16);
+	assert.ok(logs.some((m) => m.includes("guest network offline (check connectivity or configure another Wisp server)")), logs.join("\n"));
 });
 
 test("Wisp backend races several servers: a silent one loses", async () => {
