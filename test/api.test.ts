@@ -3018,7 +3018,7 @@ console.log(stdout.trim());
 				}
 			}
 		})();
-		assert.deepEqual(snap.ttys, [{ id: proc.sessionId, pid: proc.pid, pts: 0xffffffff, cols: 0, rows: 0, pty: false }]);
+		assert.deepEqual(snap.ttys, [{ id: proc.sessionId, pid: proc.pid, pts: 0xffffffff, cols: 0, rows: 0, pipes: true }]);
 		await proc.stdout.cancel();
 		await proc.stderr.cancel();
 		assert.deepEqual(await proc.ended, { type: "lost" }, "the old host's Subprocess ends with the kernel");

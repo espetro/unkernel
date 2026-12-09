@@ -311,8 +311,8 @@ export interface TtySessionSnapshot {
 	/** The size last set (0 for pipes). */
 	cols: number;
 	rows: number;
-	/** false: a pipes session; absent: a pty (as in snapshots written before pipes could detach). */
-	pty?: false;
+	/** true: a pipes session; absent: a pty (as in snapshots written before pipes could detach). */
+	pipes?: true;
 }
 
 /** What attach() takes. */
@@ -928,7 +928,7 @@ export function ttySessions(vsock: Vsock | undefined): TtySessionSnapshot[] {
 		id: s.sessionId!, pid: s.pid, pts: s.ptsNumber,
 		cols: s.pipes ? 0 : (s as PtySession).cols,
 		rows: s.pipes ? 0 : (s as PtySession).rows,
-		...(s.pipes ? { pty: false } : {}),
+		...(s.pipes ? { pipes: true } : {}),
 	}));
 }
 
