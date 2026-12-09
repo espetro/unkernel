@@ -9,7 +9,7 @@ import { renameSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
-import { readSnapshotChunks, writeSnapshotChunks, type SnapshotChunkWriteResult } from "../core/chunk-store-snapshot.ts";
+import { readSnapshotChunks, writeSnapshotChunks, type SnapshotChunkCompression, type SnapshotChunkWriteResult } from "../core/chunk-store-snapshot.ts";
 import type { KernelSnapshot } from "../core/snapshot.ts";
 import { FileChunkStoreBackend } from "./chunk-store-file.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
@@ -18,8 +18,14 @@ function cliSnapshotStore(dir: string): ChunkStore {
 	return new ChunkStore(new FileChunkStoreBackend(dir, "cli-snapshot-chunks", { sync: true }));
 }
 
-export async function writeCliSnapshotChunks(dir: string, snapshot: KernelSnapshot, signal?: AbortSignal): Promise<SnapshotChunkWriteResult> {
-	const result = await writeSnapshotChunks(cliSnapshotStore(dir), snapshot);
+export interface CliSnapshotChunkWriteOptions {
+	signal?: AbortSignal;
+	compression?: SnapshotChunkCompression;
+}
+
+export async function writeCliSnapshotChunks(dir: string, snapshot: KernelSnapshot, options: CliSnapshotChunkWriteOptions = {}): Promise<SnapshotChunkWriteResult> {
+	const result = await writeSnapshotChunks(cliSnapshotStore(dir), snapshot, { compression: options.compression });
+	const signal = options.signal;
 	// The caller may have given up while chunks were written. Those chunks are
 	// harmless orphans until latest commits the snapshot as visible state.
 	signal?.throwIfAborted();
