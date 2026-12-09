@@ -56,7 +56,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
-       [--restore FILE | --restore-chunks DIR [--restore-chunk-key KEY]]
+       [--restore FILE | --restore-chunks DIR [--restore-chunk-key KEY]] [--snapshot-compression none|deflate]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -287,7 +287,7 @@ the console input.
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
-and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. Restoring uses the same kernel (the
+and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. Restoring uses the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
@@ -331,6 +331,16 @@ const appendArg = opt("append");
 const restorePath = opt("restore");
 const restoreChunksDir = opt("restore-chunks");
 const restoreChunkKey = opt("restore-chunk-key");
+const snapshotCompressionArg = opt("snapshot-compression", "none");
+if (snapshotCompressionArg !== "none" && snapshotCompressionArg !== "deflate") {
+	process.stderr.write(`[host] unknown snapshot compression ${snapshotCompressionArg}; use none or deflate\n`);
+	process.exit(1);
+}
+if (snapshotCompressionArg === "deflate" && typeof CompressionStream !== "function") {
+	process.stderr.write("[host] this Node build has no CompressionStream for deflate snapshot chunks\n");
+	process.exit(1);
+}
+const snapshotCompression = snapshotCompressionArg;
 if (restorePath && restoreChunksDir) {
 	process.stderr.write("[host] --restore and --restore-chunks are alternative snapshot formats; choose one\n");
 	process.exit(1);
@@ -844,9 +854,9 @@ async function writeChunkSnapshot(dir: string, stop: boolean): Promise<void> {
 	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
 		// Given up meanwhile (the commit timed out): the kernel runs on, so latest must not change.
-		const result = await writeCliSnapshotChunks(dir, snap, signal);
+		const result = await writeCliSnapshotChunks(dir, snap, { signal, compression: snapshotCompression });
 		process.stderr.write(`\n[host] snapshot chunks: ${dir}, ${result.key}, ${(result.manifest.memoryBytes / 1048576).toFixed(1)} MiB memory, ` +
-			`${result.stats.writtenMemoryChunks} new/${result.stats.memoryChunks} nonzero chunks (${(result.stats.writtenMemoryBytes / 1048576).toFixed(1)} MiB written), ` +
+			`${result.stats.writtenMemoryChunks} new/${result.stats.memoryChunks} nonzero chunks (${(result.stats.writtenMemoryBytes / 1048576).toFixed(1)} MiB written, ${result.stats.compressedMemoryChunks} compressed/${(result.stats.memoryPayloadBytes / 1048576).toFixed(1)} MiB payload), ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, stored in ${(performance.now() - t - tSnap).toFixed(0)} ms\n`);
 	};
 	try {

@@ -191,8 +191,13 @@ test("CLI checkpoint helpers commit latest only after a complete manifest", asyn
 		assert.equal((await readCliSnapshotChunks(dir)).monotonicMs, changed.monotonicMs);
 		assert.equal((await readCliSnapshotChunks(dir, first.key)).monotonicMs, fixture().monotonicMs);
 
-		await assert.rejects(writeCliSnapshotChunks(dir, fixture(), AbortSignal.abort()), /aborted|abort/i);
-		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), second.key, "an aborted commit is not visible as latest");
+		const compressed = await writeCliSnapshotChunks(dir, fixture(), { compression: "deflate" });
+		assert.equal(compressed.manifest.schemaVersion, 2);
+		assert.ok(compressed.stats.compressedMemoryChunks > 0);
+		assert.deepEqual((await readCliSnapshotChunks(dir)).memory, fixture().memory);
+
+		await assert.rejects(writeCliSnapshotChunks(dir, fixture(), { signal: AbortSignal.abort() }), /aborted|abort/i);
+		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), compressed.key, "an aborted commit is not visible as latest");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
