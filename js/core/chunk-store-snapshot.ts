@@ -52,6 +52,30 @@ export interface SnapshotChunkWriteStats {
 	totalMs: number;
 }
 
+export interface SnapshotChunkIoOptions {
+	/** Maximum concurrent chunk reads/writes, 1-32. Default 8. */
+	concurrency?: number;
+}
+
+function ioConcurrency(options: SnapshotChunkIoOptions | undefined): number {
+	const concurrency = options?.concurrency ?? 8;
+	if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32) throw new RangeError("snapshot chunk concurrency must be an integer from 1 to 32");
+	return concurrency;
+}
+
+async function mapLimited<T, R>(values: T[], concurrency: number, fn: (value: T, index: number) => Promise<R>): Promise<R[]> {
+	const out = new Array<R>(values.length);
+	let next = 0;
+	await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+		for (;;) {
+			const at = next++;
+			if (at >= values.length) return;
+			out[at] = await fn(values[at]!, at);
+		}
+	}));
+	return out;
+}
+
 export interface SnapshotChunkWriteResult {
 	/** Content-addressed key of the manifest. Keep this value to restore the snapshot. */
 	key: string;
@@ -155,8 +179,9 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
  * memory chunk, one for console input when present, and one JSON manifest.
  * Unchanged chunks of repeated checkpoints deduplicate by content address.
  */
-export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot): Promise<SnapshotChunkWriteResult> {
+export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot, options: SnapshotChunkIoOptions = {}): Promise<SnapshotChunkWriteResult> {
 	if (snapshot.version !== 1) throw new Error(`unsupported snapshot version ${String(snapshot.version)}`);
+	const concurrency = ioConcurrency(options);
 	const totalStarted = performance.now();
 	const memory = snapshot.memory;
 	if (memory.byteLength % SNAPSHOT_MEMORY_CHUNK_BYTES) throw new Error(`snapshot memory must be whole ${SNAPSHOT_MEMORY_CHUNK_BYTES}-byte chunks`);
@@ -169,17 +194,20 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	}
 	const scanMs = performance.now() - scanStarted;
 	const writeStarted = performance.now();
-	const chunks: SnapshotChunkManifestChunk[] = [];
-	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
-	for (const index of nonzero) {
+	const writes = await mapLimited(nonzero, concurrency, async (index) => {
 		const bytes = memory.subarray(index * SNAPSHOT_MEMORY_CHUNK_BYTES, (index + 1) * SNAPSHOT_MEMORY_CHUNK_BYTES);
 		const put = await store.put(unsharedBytes(bytes));
+		return { index, key: put.key, reused: put.reused, bytes: bytes.byteLength };
+	});
+	const chunks: SnapshotChunkManifestChunk[] = [];
+	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
+	for (const put of writes) {
 		if (put.reused) reusedMemoryChunks++;
 		else {
 			writtenMemoryChunks++;
-			writtenMemoryBytes += bytes.byteLength;
+			writtenMemoryBytes += put.bytes;
 		}
-		chunks.push({ index, key: put.key });
+		chunks.push({ index: put.index, key: put.key });
 	}
 	let inputKey: string | undefined;
 	if (snapshot.input.byteLength) inputKey = (await store.put(unsharedBytes(snapshot.input))).key;
@@ -221,8 +249,9 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 }
 
 /** Read a snapshot stored by writeSnapshotChunks(). Every object, including the manifest, is digest-verified by ChunkStore.get(). */
-export async function readSnapshotChunks(store: ChunkStore, key: string): Promise<KernelSnapshot> {
+export async function readSnapshotChunks(store: ChunkStore, key: string, options: SnapshotChunkIoOptions = {}): Promise<KernelSnapshot> {
 	assertChunkKey(key);
+	const concurrency = ioConcurrency(options);
 	const encoded = await store.get(key);
 	let parsed: unknown;
 	try {
@@ -238,12 +267,12 @@ export async function readSnapshotChunks(store: ChunkStore, key: string): Promis
 	}
 	const memory = newSnapshotMemory(manifest.memoryBytes);
 	const used = new Uint8Array(Math.ceil(manifest.memoryBytes / SNAPSHOT_MEMORY_CHUNK_BYTES));
-	for (const chunk of manifest.chunks) {
+	await mapLimited(manifest.chunks, concurrency, async (chunk) => {
 		const bytes = await store.get(chunk.key);
 		if (bytes.byteLength !== SNAPSHOT_MEMORY_CHUNK_BYTES) bad(`chunk ${chunk.index} is ${bytes.byteLength} bytes, expected ${SNAPSHOT_MEMORY_CHUNK_BYTES}`);
 		memory.set(bytes, chunk.index * SNAPSHOT_MEMORY_CHUNK_BYTES);
 		used[chunk.index] = 1;
-	}
+	});
 	markSnapshotMemoryUsedChunks(memory, used);
 	return {
 		version: 1,
