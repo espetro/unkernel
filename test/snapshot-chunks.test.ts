@@ -289,8 +289,19 @@ test("CLI checkpoint helpers commit latest only after a complete manifest", asyn
 		assert.equal((await readCliSnapshotChunks(dir)).monotonicMs, changed.monotonicMs);
 		assert.equal((await readCliSnapshotChunks(dir, first.key)).monotonicMs, fixture().monotonicMs);
 
-		await assert.rejects(writeCliSnapshotChunks(dir, fixture(), AbortSignal.abort()), /aborted|abort/i);
-		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), second.key, "an aborted commit is not visible as latest");
+		const compressibleOverlay = new Uint8Array(4096).fill(1);
+		const overlaySnapshot = fixture();
+		overlaySnapshot.disks[0] = { ...overlaySnapshot.disks[0]!, overlay: new Map([[3, compressibleOverlay]]) };
+		const compressed = await writeCliSnapshotChunks(dir, overlaySnapshot, { compression: "deflate" });
+		assert.equal(compressed.manifest.schemaVersion, 2);
+		assert.ok(compressed.stats.compressedMemoryChunks > 0);
+		assert.equal(compressed.stats.compressedOverlayObjects, 1);
+		const compressedLoaded = await readCliSnapshotChunks(dir);
+		assert.deepEqual(compressedLoaded.memory, fixture().memory);
+		assert.deepEqual(compressedLoaded.disks[0]!.overlay!.get(3), compressibleOverlay);
+
+		await assert.rejects(writeCliSnapshotChunks(dir, fixture(), { signal: AbortSignal.abort() }), /aborted|abort/i);
+		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), compressed.key, "an aborted commit is not visible as latest");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
