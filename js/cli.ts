@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
+	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, writeCliSnapshotChunks,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -61,7 +61,8 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
-       [--restore FILE]
+       [--restore FILE | --restore-chunks DIR [--restore-chunk-key KEY]] [--snapshot-compression none|deflate]
+       [--checkpoint-chunks DIR [--checkpoint-interval SECONDS]]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -331,7 +332,7 @@ the console input.
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
-and --restore FILE resumes one instead of booting, with the same kernel (the
+and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. --checkpoint-chunks DIR writes the same chunked checkpoint every --checkpoint-interval SECONDS (default 60) while the machine runs, reusing unchanged memory chunks. Restoring uses the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
@@ -373,12 +374,50 @@ const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []))
 const initrdArg = opt("initrd");
 const appendArg = opt("append");
 const restorePath = opt("restore");
+const restoreChunksDir = opt("restore-chunks");
+const restoreChunkKey = opt("restore-chunk-key");
+const snapshotCompressionArg = opt("snapshot-compression", "none");
+if (snapshotCompressionArg !== "none" && snapshotCompressionArg !== "deflate") {
+	process.stderr.write(`[host] unknown snapshot compression ${snapshotCompressionArg}; use none or deflate\n`);
+	process.exit(1);
+}
+if (snapshotCompressionArg === "deflate" && typeof CompressionStream !== "function") {
+	process.stderr.write("[host] this Node build has no CompressionStream for deflate snapshot chunks\n");
+	process.exit(1);
+}
+const snapshotCompression = snapshotCompressionArg;
+const checkpointChunksDir = opt("checkpoint-chunks");
+const checkpointIntervalArg = opt("checkpoint-interval");
+const checkpointInterval = Number(checkpointIntervalArg ?? "60");
+if (!Number.isFinite(checkpointInterval) || checkpointInterval < 1) {
+	process.stderr.write(`[host] --checkpoint-interval requires at least 1 second, got ${checkpointIntervalArg}\n`);
+	process.exit(1);
+}
+if (!checkpointChunksDir && checkpointIntervalArg !== undefined) {
+	process.stderr.write("[host] --checkpoint-interval needs --checkpoint-chunks DIR\n");
+	process.exit(1);
+}
+if (restorePath && restoreChunksDir) {
+	process.stderr.write("[host] --restore and --restore-chunks are alternative snapshot formats; choose one\n");
+	process.exit(1);
+}
+if (restoreChunkKey && !restoreChunksDir) {
+	process.stderr.write("[host] --restore-chunk-key needs --restore-chunks DIR\n");
+	process.exit(1);
+}
 let restore: KernelSnapshot | undefined;
 if (restorePath) {
 	try {
 		restore = decodeSnapshot(new Uint8Array(readFileSync(restorePath)));
 	} catch (e) {
 		process.stderr.write(`[host] cannot load the snapshot ${path.relative(process.cwd(), restorePath) || restorePath}: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+} else if (restoreChunksDir) {
+	try {
+		restore = await readCliSnapshotChunks(restoreChunksDir, restoreChunkKey);
+	} catch (e) {
+		process.stderr.write(`[host] cannot load the chunked snapshot ${path.relative(process.cwd(), restoreChunksDir) || restoreChunksDir}: ${(e as Error).message}\n`);
 		process.exit(1);
 	}
 }
@@ -727,6 +766,7 @@ const net = !useNet || netSpec ? undefined : new NetStack({
 });
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
+else if (restoreChunksDir && restore) process.stderr.write(`[host] restoring chunked snapshot ${rel(restoreChunksDir)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
 
 const sizeOpt = opt("size")?.match(/^(\d+)x(\d+)$/);
 const consoleSize = sizeOpt ? { cols: Number(sizeOpt[1]), rows: Number(sizeOpt[2]) }
@@ -914,14 +954,17 @@ if (interactive) {
 	// "\n" = Enter, "^C" = Ctrl-C, "{N}" = wait N seconds before the rest,
 	// "{sync}" = request a sync, "{fb=FILE}" = save the display's frame,
 	// "{save=FILE}", "{suspend=FILE}" = save a snapshot (and stop),
+	// "{save-chunks=DIR}", "{suspend-chunks=DIR}" = save it content-addressed,
 	// {key=..}, {rel=..}, {btn=..}, {wheel=..}, {abs=..}, {abtn=..}, {awheel=..} = evdev input.
-	const parts = scripted.replace(/\\n/g, "\n").replace(/\^C/g, "\x03").split(/\{([\d.]+|sync|(?:fb|save|suspend|key|rel|btn|wheel|abs|abtn|awheel)=[^}]+)\}/);
+	const parts = scripted.replace(/\\n/g, "\n").replace(/\^C/g, "\x03").split(/\{([\d.]+|sync|(?:fb|save|save-chunks|suspend|suspend-chunks|key|rel|btn|wheel|abs|abtn|awheel)=[^}]+)\}/);
 	let at = Number(opt("input-delay", "0")) * 1000;
 	parts.forEach((p, i) => {
 		if (i % 2 && p === "sync") setTimeout(requestSync, at);
 		else if (i % 2 && p.startsWith("fb=")) setTimeout(() => void dumpFrame(p.slice(3)), at);
 		else if (i % 2 && p.startsWith("save=")) setTimeout(() => void saveSnapshot(p.slice(5), false), at);
+		else if (i % 2 && p.startsWith("save-chunks=")) setTimeout(() => void saveChunkSnapshot(p.slice(12), false), at);
 		else if (i % 2 && p.startsWith("suspend=")) setTimeout(() => void saveSnapshot(p.slice(8), true), at);
+		else if (i % 2 && p.startsWith("suspend-chunks=")) setTimeout(() => void saveChunkSnapshot(p.slice(15), true), at);
 		else if (i % 2 && /^(key|rel|btn|wheel|abs|abtn|awheel)=/.test(p)) setTimeout(() => injectInput(p), at);
 		else if (i % 2) at += Number(p) * 1000;
 		else if (p) setTimeout(() => vm.write(p), at);
@@ -937,11 +980,30 @@ if (interactive) {
 // file is in place, and runs on when it cannot be written. The exit waits
 // for the file.
 let snapshotWrite: Promise<void> | null = null;
-function saveSnapshot(file: string, stop: boolean): Promise<void> {
-	const p = (snapshotWrite ?? Promise.resolve()).then(() => writeSnapshot(file, stop));
+function queueSnapshotWrite(write: () => Promise<void>): Promise<void> {
+	const p = (snapshotWrite ?? Promise.resolve()).then(write);
 	snapshotWrite = p;
 	return p;
 }
+function saveSnapshot(file: string, stop: boolean): Promise<void> {
+	return queueSnapshotWrite(() => writeSnapshot(file, stop));
+}
+function saveChunkSnapshot(dir: string, stop: boolean): Promise<void> {
+	return queueSnapshotWrite(() => writeChunkSnapshot(dir, stop));
+}
+
+// Periodic checkpoints share the same ordered snapshot queue. A slow
+// checkpoint skips later ticks instead of letting them accumulate.
+let checkpointInFlight = false;
+function checkpointChunksNow(dir: string): void {
+	if (checkpointInFlight) return;
+	checkpointInFlight = true;
+	void saveChunkSnapshot(dir, false).finally(() => {
+		checkpointInFlight = false;
+	});
+}
+const checkpointTimer = checkpointChunksDir ? setInterval(() => checkpointChunksNow(checkpointChunksDir), checkpointInterval * 1000) : undefined;
+checkpointTimer?.unref();
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
 	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
@@ -960,6 +1022,30 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+	};
+	try {
+		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
+		else await persist(await vm.snapshot());
+	} catch (e) {
+		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
+	}
+}
+
+// {save-chunks=DIR}, {suspend-chunks=DIR}: snapshot into DIR as
+// content-addressed memory chunks, then atomically update DIR/latest with
+// the manifest key. The manifest is written before latest, so an interrupted
+// or aborted write can leave orphan chunks but cannot make latest name a
+// missing or partial snapshot.
+async function writeChunkSnapshot(dir: string, stop: boolean): Promise<void> {
+	const t = performance.now();
+	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
+		const tSnap = performance.now() - t;
+		// Given up meanwhile (the commit timed out): the kernel runs on, so latest must not change.
+		const result = await writeCliSnapshotChunks(dir, snap, { signal, compression: snapshotCompression });
+		process.stderr.write(`\n[host] snapshot chunks: ${dir}, ${result.key}, ${(result.manifest.memoryBytes / 1048576).toFixed(1)} MiB memory, ` +
+			`${result.stats.writtenMemoryChunks} new/${result.stats.memoryChunks} nonzero chunks (${(result.stats.writtenMemoryBytes / 1048576).toFixed(1)} MiB written, ${result.stats.compressedMemoryChunks} compressed/${(result.stats.memoryPayloadBytes / 1048576).toFixed(1)} MiB payload), ` +
+			`parked and copied in ${tSnap.toFixed(0)} ms, stored in ${(performance.now() - t - tSnap).toFixed(0)} ms\n`);
 	};
 	try {
 		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
@@ -1067,6 +1153,7 @@ function finish(res: ExitResult): void {
 }
 
 function finishNow(res: ExitResult): never {
+	if (checkpointTimer) clearInterval(checkpointTimer);
 	if (interactive) process.stdin.setRawMode(false);
 	sound.close(flag("stats") ? vm.stats().sound : undefined);
 	soundIn.close(flag("stats") ? vm.stats().soundIn : undefined);
