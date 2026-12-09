@@ -927,6 +927,24 @@ encoded and decode one just before its restore. The CLI's `--input
 '{save=FILE}'` and `--restore FILE` use it, and the page suspends a
 session with it.
 
+For repeated checkpoints, `writeSnapshotChunks()` stores the same snapshot
+semantically in a content-addressed `ChunkStore`: one object per nonzero
+64 KiB memory chunk, console input, and one strict JSON manifest. Unchanged memory chunks dedupe
+across checkpoints, and every read verifies SHA-256 before use:
+
+```js
+import { ChunkStore, FileChunkStoreBackend, readSnapshotChunks, writeSnapshotChunks } from "unkernel";
+
+const chunks = new ChunkStore(new FileChunkStoreBackend("snapshots"));
+let key;
+await vm.snapshot({ commit: async (snap) => { key = (await writeSnapshotChunks(chunks, snap)).key; } });
+const restored = await createKernel({ distro, restore: await readSnapshotChunks(chunks, key) });
+```
+
+The layout is a storage alternative to `encodeSnapshot()`, not a wire-format
+replacement: it trades hashing every used chunk on each checkpoint for
+content deduplication and digest-verified reads.
+
 ### Run it in a worker
 
 ```js
