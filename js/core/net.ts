@@ -1010,8 +1010,9 @@ export class NetStack implements NetDevice {
 			onClose: (err) => {
 				if (flow.closed) return;
 				this.udpClose(flow);
-				if ((err as { code?: string } | null)?.code === "ECONNREFUSED") {
-					this.icmpUnreachable(flow.quote, this.guest, ip, 3);
+				const code = (err as { code?: string } | null)?.code;
+				if (code === "ECONNREFUSED" || code === "EHOSTUNREACH") {
+					this.icmpUnreachable(flow.quote, this.guest, ip, code === "EHOSTUNREACH" ? 1 : 3);
 				} else if (err && (err.message ?? String(err)) !== this.udpError) {
 					this.udpError = err.message ?? String(err);
 					this.log?.(`[net] udp ${ip4str(ip)}:${port}: ${this.udpError}`);

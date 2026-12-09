@@ -26,6 +26,7 @@ export type { SigV4SignerOptions } from "./sigv4.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
+export { offlineBackend } from "./net-offline.ts";
 export { RemoteTunnel, TUNNEL_MTU } from "./net-tunnel.ts";
 export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
 // Tailscale: types only here; the client is imported on demand (its own chunk).
