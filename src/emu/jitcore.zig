@@ -965,9 +965,11 @@ pub const Region = struct {
     idx: [max_members]u32 = undefined,
     /// Member being emitted.
     cur: usize = 0,
-    /// Nesting levels of the dispatch loop and of the current member's loop.
+    /// Nesting levels of the dispatch loop and of the current member's loop,
+    /// and the number of members in the current dispatch loop (v1: rg.n, v2: cluster size).
     top: u32 = 0,
     self: u32 = 0,
+    cl_len: u32 = 0,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it) and its position in that function's `br_table`.
     cl: [max_members]u8 = undefined,
@@ -1413,10 +1415,19 @@ pub fn Jit(comptime I: type) type {
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
                 if (e.v2 and rg.cl[t] != rg.cl[rg.cur]) return e.transferV2(rg, t);
-                e.k64(2 * @as(u64, if (e.v2) rg.pos[t] else t));
-                e.set(l_next);
+                const cur_pos: u32 = if (e.v2) rg.pos[rg.cur] else @intCast(rg.cur);
+                const tgt_pos: u32 = if (e.v2) rg.pos[t] else @intCast(t);
                 e.site = 2;
                 I.sync(e);
+                if (tgt_pos > cur_pos) {
+                    // Forward edge inside the dispatch loop: break directly out of the
+                    // enclosing block that ends right before target's checkedEntry.
+                    e.op(W.br);
+                    e.uleb(e.nest - (rg.top + 2 * (rg.cl_len - tgt_pos)));
+                    return;
+                }
+                e.k64(2 * @as(u64, tgt_pos));
+                e.set(l_next);
                 e.op(W.br);
                 e.uleb(e.nest - rg.top);
             }
@@ -1513,7 +1524,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_add);
                     e.set(l_jl);
                 }
-                if (rg.memberAt(pc)) |t| e.toMember(rg, t);
+                if (rg.memberAt(pc)) |t| return e.toMember(rg, t);
                 e.statInc(Jx.region_out);
                 e.exit(pc, code_done_side);
                 e.brExit();
@@ -2561,6 +2572,7 @@ pub fn Jit(comptime I: type) type {
             const k = list.len;
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
+            rg.cl_len = @intCast(k);
             for (0..2 * k) |_| e.open(W.block, W.void_t);
             e.get(l_next);
             e.op(W.i32_wrap);
