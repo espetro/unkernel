@@ -12,8 +12,12 @@ Run the row for what you changed, and no more. `pnpm agent:check --
 <files>` or `pnpm agent:check -- --git origin/main` maps changed paths to
 the focused host-side rows and prints machine-readable validation gaps;
 with `--run` it executes only the host-side rows, never the kernel,
-toolchain or browser matrix. Its output is the agent-facing summary, not a
-substitute for the kernel rows when those areas change.
+toolchain or browser matrix. Stable areas use their package script; newer
+subsystem rows run the focused test files that exist in the checkout (a
+test-only change runs that test directly), so a branch gets its own tests
+without the router pretending missing tests ran.
+Its output is the agent-facing summary, not a substitute for the kernel
+rows when those areas change.
 
 | Change | Quick check |
 | --- | --- |
