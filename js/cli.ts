@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
 import type { DiskSpec, FileGenerationChunkStoreSigV4Spec, FileGenerationDiskSpec, NetSpec } from "./core/devices.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./core/net-policy-spec.ts";
 import type { TailscaleEvent } from "./core/tailscale/client.ts";
 import type { DisplayMode } from "./core/display.ts";
 import type { InputState } from "./core/input.ts";
@@ -35,7 +36,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
 	collectCliSnapshotChunkGarbage, decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, parseWispServerList, wispBackend, checkForUpdate, defaultCacheDir,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, parseWispServerList, wispBackend, checkForUpdate, defaultCacheDir, compileNetPolicySpec,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -56,7 +57,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
          [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
          [--data-chunk-store-sigv4 REGION (--data-chunk-store-sigv4-credentials-file FILE |
            --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV)]]]
-       [--no-net | --net-wisp URL[,URL...]] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL[,URL...]] [--net-policy FILE] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -183,6 +184,8 @@ values, cross the worker boundary.
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
+--net-policy FILE reads a declarative L4/DNS egress policy JSON document
+(js/core/net-policy-spec.ts); policy-load, denied and error audit events are logged.
 --net-wisp URL[,URL...] sends the guest's TCP and UDP through Wisp server(s) instead; several are raced and the fastest handshake wins.
 unkernel wisp-server runs a local Wisp server for browser instances; it prints
 a tokenized ws://127.0.0.1 URL and forwards TCP and UDP through this machine
@@ -997,6 +1000,25 @@ if (wispArg !== undefined && !wispServers?.length) {
 }
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
+const netPolicyPath = opt("net-policy");
+let netPolicy: NetPolicySpec | undefined;
+if (netPolicyPath) {
+	if (!useNet) {
+		process.stderr.write("[host] --net-policy needs the network; drop --no-net\n");
+		process.exit(1);
+	}
+	try {
+		netPolicy = JSON.parse(readFileSync(netPolicyPath, "utf8")) as NetPolicySpec;
+		compileNetPolicySpec(netPolicy);
+	} catch (e) {
+		process.stderr.write(`[host] --net-policy ${rel(netPolicyPath)}: ${(e as Error)?.message ?? e}\n`);
+		process.exit(1);
+	}
+}
+const onNetPolicyAudit = netPolicy && ((event: NetPolicyAuditEvent) => {
+	if (event.kind === "policy-load" || event.outcome === "denied" || event.outcome === "error")
+		log(`[net-policy] ${JSON.stringify(event)}`);
+});
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
 // Only a flag turns it on; TS_AUTHKEY in the environment is then a source for the key, never a switch.
 const tsStatePath = opt("tailscale-state");
@@ -1013,9 +1035,9 @@ const onTailscale = (e: TailscaleEvent) => {
 		chmodSync(tsStatePath, 0o600); // mode applies only to a new file
 	}
 };
-// With --worker (or --tailscale-*) the network is a spec.
-const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wispServers ? { kind: "wisp", servers: wispServers } : { kind: "direct" }, hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, tailscale }
+// With --worker, --tailscale-* or --net-policy the network is a spec.
+const netSpec: NetSpec | undefined = useNet && (worker || tailscale || netPolicy)
+	? { kind: "net", backend: wispServers ? { kind: "wisp", servers: wispServers } : { kind: "direct" }, hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, tailscale, ...(netPolicy ? { policy: netPolicy } : {}) }
 	: undefined;
 const net = !useNet || netSpec ? undefined : new NetStack({
 	backend: wispServers ? wispBackend(wispServers, { log }) : directBackend(),
@@ -1179,6 +1201,7 @@ try {
 		distro,
 		profile,
 		onTailscale,
+		onNetPolicyAudit: onNetPolicyAudit || undefined,
 	};
 	vm = worker ? await createKernelOn(nodePlatform(bundledKernelUrl), {
 		...common, worker: true, disks: diskSpecsOut, net: netSpec,

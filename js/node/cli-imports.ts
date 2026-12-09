@@ -26,6 +26,7 @@ export { collectCliSnapshotChunkGarbage } from "./snapshot-chunk-gc.ts";
 export { distroFetcher, isCheckout, defaultCacheDir } from "./distro-fetch.ts";
 export { checkForUpdate } from "./update-check.ts";
 export { parseWispServerList, wispBackend } from "../core/net-wisp.ts";
+export { compileNetPolicySpec } from "../core/net-policy-spec.ts";
 export { tailscaleArgs } from "./tailscale-args.ts";
 export { directBackend } from "./net.ts";
 export { startWispServer } from "./wisp-server.ts";
