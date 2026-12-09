@@ -641,8 +641,8 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	return snapshotFromParts(h, memory, used, input);
 }
 
-/** A byte part source for decodeSnapshotParts(): sync or async iteration, with arbitrary part boundaries. */
-export type SnapshotPartSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+/** A byte part source for decodeSnapshotParts(): sync or async iteration or a web ReadableStream, with arbitrary part boundaries. */
+export type SnapshotPartSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
 
 class PartQueue {
 	parts: Uint8Array[] = [];
@@ -703,11 +703,38 @@ class PartQueue {
 }
 
 function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
+	const stream = parts as ReadableStream<Uint8Array>;
+	if (typeof stream.getReader === "function") {
+		const reader = stream.getReader();
+		let released = false;
+		const release = async (cancel: boolean): Promise<void> => {
+			if (released) return;
+			released = true;
+			try {
+				if (cancel) await reader.cancel().catch(() => {});
+			} finally {
+				reader.releaseLock();
+			}
+		};
+		return {
+			next: async () => {
+				if (released) return { done: true, value: undefined };
+				const next = await reader.read();
+				if (next.done) await release(false);
+				return next;
+			},
+			return: async () => {
+				await release(true);
+				return { done: true, value: undefined };
+			},
+		};
+	}
 	const asyncIterable = parts as AsyncIterable<Uint8Array>;
 	if (typeof asyncIterable[Symbol.asyncIterator] === "function") return asyncIterable[Symbol.asyncIterator]();
 	const sync = (parts as Iterable<Uint8Array>)[Symbol.iterator]();
 	return {
 		next: async () => sync.next(),
+		...(sync.return ? { return: async () => sync.return!() } : {}),
 	};
 }
 
@@ -718,46 +745,54 @@ function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
  */
 export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<KernelSnapshot> {
 	const it = partIterator(parts);
-	const queue = new PartQueue();
-	const fill = async (n: number, what: string): Promise<void> => {
-		while (queue.bytes < n) {
-			const next = await it.next();
-			if (next.done) throw badSnapshot(`truncated ${what}`);
-			if (!(next.value instanceof Uint8Array)) throw badSnapshot("a byte part is not a Uint8Array");
-			queue.push(next.value);
+	let finished = false;
+	try {
+		const queue = new PartQueue();
+		const fill = async (n: number, what: string): Promise<void> => {
+			while (queue.bytes < n) {
+				const next = await it.next();
+				if (next.done) throw badSnapshot(`truncated ${what}`);
+				if (!(next.value instanceof Uint8Array)) throw badSnapshot("a byte part is not a Uint8Array");
+				queue.push(next.value);
+			}
+		};
+		const take = async (n: number, what: string): Promise<Uint8Array> => {
+			await fill(n, what);
+			return queue.take(n);
+		};
+		const magic = await take(MAGIC.length, "header");
+		if (decoder.decode(magic) !== MAGIC) throw new Error("not an unkernel snapshot");
+		const hlenBytes = await take(4, "header length");
+		const hlen = new DataView(hlenBytes.buffer, hlenBytes.byteOffset, hlenBytes.byteLength).getUint32(0, true);
+		if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
+		const h = parseSnapshotHeader(await take(hlen, "JSON header"));
+		const inputPart = await take(h.inputBytes, "console input");
+		const input = new Uint8Array(inputPart.byteLength);
+		input.set(inputPart);
+		const memory = newSnapshotMemory(h.memoryBytes);
+		const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
+		let previous = -1;
+		for (let i = 0; i < h.chunks; i++) {
+			const raw = await take(4 + CHUNK, "memory chunks");
+			const c = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
+			if (c >= h.memoryBytes / CHUNK) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
+			if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
+			memory.set(raw.subarray(4), c * CHUNK);
+			used[c] = 1;
+			previous = c;
 		}
-	};
-	const take = async (n: number, what: string): Promise<Uint8Array> => {
-		await fill(n, what);
-		return queue.take(n);
-	};
-	const magic = await take(MAGIC.length, "header");
-	if (decoder.decode(magic) !== MAGIC) throw new Error("not an unkernel snapshot");
-	const hlenBytes = await take(4, "header length");
-	const hlen = new DataView(hlenBytes.buffer, hlenBytes.byteOffset, hlenBytes.byteLength).getUint32(0, true);
-	if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
-	const h = parseSnapshotHeader(await take(hlen, "JSON header"));
-	const inputPart = await take(h.inputBytes, "console input");
-	const input = new Uint8Array(inputPart.byteLength);
-	input.set(inputPart);
-	const memory = newSnapshotMemory(h.memoryBytes);
-	const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
-	let previous = -1;
-	for (let i = 0; i < h.chunks; i++) {
-		const raw = await take(4 + CHUNK, "memory chunks");
-		const c = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
-		if (c >= h.memoryBytes / CHUNK) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
-		if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
-		memory.set(raw.subarray(4), c * CHUNK);
-		used[c] = 1;
-		previous = c;
+		if (queue.bytes) throw badSnapshot("trailing bytes");
+		for (;;) {
+			const end = await it.next();
+			if (end.done) {
+				finished = true;
+				break;
+			}
+			if (end.value instanceof Uint8Array && !end.value.length) continue;
+			throw badSnapshot("trailing byte parts");
+		}
+		return snapshotFromParts(h, memory, used, input);
+	} finally {
+		if (!finished) await it.return?.();
 	}
-	if (queue.bytes) throw badSnapshot("trailing bytes");
-	for (;;) {
-		const end = await it.next();
-		if (end.done) break;
-		if (end.value instanceof Uint8Array && !end.value.length) continue;
-		throw badSnapshot("trailing byte parts");
-	}
-	return snapshotFromParts(h, memory, used, input);
 }
