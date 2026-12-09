@@ -310,7 +310,7 @@ generation when a snapshot first includes it.
 The guest console (hvc0) gets the window size of stdout when it is a TTY, and
 follows its resizes; --size COLSxROWS sets a fixed size instead.
 
-Maintenance: unkernel snapshot-gc DIR [--dry-run] [--keep KEY]... [--force-lock] [--json]
+Maintenance: unkernel snapshot-gc DIR [--dry-run] [--keep KEY]... [--json]
 
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
@@ -326,7 +326,7 @@ const opt = (name: string, def?: string): string | undefined => {
 const flag = (name: string) => args.includes(`--${name}`);
 
 if (args[0] === "snapshot-gc") {
-	const gcUsage = "Usage: unkernel snapshot-gc DIR [--dry-run] [--keep sha256:KEY]... [--force-lock] [--json]\n";
+	const gcUsage = "Usage: unkernel snapshot-gc DIR [--dry-run] [--keep sha256:KEY]... [--json]\n";
 	if (args.includes("--help") || args.includes("-h")) {
 		process.stdout.write(gcUsage);
 		process.exit(0);
@@ -334,13 +334,11 @@ if (args[0] === "snapshot-gc") {
 	const dir = args[1];
 	const keep: string[] = [];
 	let dryRun = false;
-	let forceLock = false;
 	let json = false;
 	let valid = !!dir && !dir.startsWith("--");
 	for (let i = 2; valid && i < args.length; i++) {
 		const arg = args[i]!;
 		if (arg === "--dry-run") dryRun = true;
-		else if (arg === "--force-lock") forceLock = true;
 		else if (arg === "--json") json = true;
 		else if (arg === "--keep" && args[i + 1] && !args[i + 1]!.startsWith("--")) keep.push(args[++i]!);
 		else valid = false;
@@ -350,7 +348,7 @@ if (args[0] === "snapshot-gc") {
 		process.exit(1);
 	}
 	try {
-		const result = await collectCliSnapshotChunkGarbage(dir!, { keep, dryRun, forceLock });
+		const result = await collectCliSnapshotChunkGarbage(dir!, { keep, dryRun });
 		if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 		else process.stdout.write(
 			`${dir}: ${result.dryRun ? "would reclaim" : "reclaimed"} ${result.unreachableChunks} unreachable chunks (${(result.unreachableBytes / 1048576).toFixed(2)} MiB) and ${result.tempFiles} temporary files (${(result.tempBytes / 1048576).toFixed(2)} MiB); ` +
