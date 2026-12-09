@@ -57,6 +57,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE | --restore-chunks DIR [--restore-chunk-key KEY]] [--snapshot-compression none|deflate]
+       [--checkpoint-chunks DIR [--checkpoint-interval SECONDS]]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -287,7 +288,7 @@ the console input.
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
-and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. Restoring uses the same kernel (the
+and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. --checkpoint-chunks DIR writes the same chunked checkpoint every --checkpoint-interval SECONDS (default 60) while the machine runs, reusing unchanged memory chunks. Restoring uses the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
@@ -341,6 +342,17 @@ if (snapshotCompressionArg === "deflate" && typeof CompressionStream !== "functi
 	process.exit(1);
 }
 const snapshotCompression = snapshotCompressionArg;
+const checkpointChunksDir = opt("checkpoint-chunks");
+const checkpointIntervalArg = opt("checkpoint-interval");
+const checkpointInterval = Number(checkpointIntervalArg ?? "60");
+if (!Number.isFinite(checkpointInterval) || checkpointInterval < 1) {
+	process.stderr.write(`[host] --checkpoint-interval requires at least 1 second, got ${checkpointIntervalArg}\n`);
+	process.exit(1);
+}
+if (!checkpointChunksDir && checkpointIntervalArg !== undefined) {
+	process.stderr.write("[host] --checkpoint-interval needs --checkpoint-chunks DIR\n");
+	process.exit(1);
+}
 if (restorePath && restoreChunksDir) {
 	process.stderr.write("[host] --restore and --restore-chunks are alternative snapshot formats; choose one\n");
 	process.exit(1);
@@ -816,6 +828,19 @@ function saveSnapshot(file: string, stop: boolean): Promise<void> {
 function saveChunkSnapshot(dir: string, stop: boolean): Promise<void> {
 	return queueSnapshotWrite(() => writeChunkSnapshot(dir, stop));
 }
+
+// Periodic checkpoints share the same ordered snapshot queue. A slow
+// checkpoint skips later ticks instead of letting them accumulate.
+let checkpointInFlight = false;
+function checkpointChunksNow(dir: string): void {
+	if (checkpointInFlight) return;
+	checkpointInFlight = true;
+	void saveChunkSnapshot(dir, false).finally(() => {
+		checkpointInFlight = false;
+	});
+}
+const checkpointTimer = checkpointChunksDir ? setInterval(() => checkpointChunksNow(checkpointChunksDir), checkpointInterval * 1000) : undefined;
+checkpointTimer?.unref();
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
 	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
@@ -965,6 +990,7 @@ function finish(res: ExitResult): void {
 }
 
 function finishNow(res: ExitResult): never {
+	if (checkpointTimer) clearInterval(checkpointTimer);
 	if (interactive) process.stdin.setRawMode(false);
 	sound.close(flag("stats") ? vm.stats().sound : undefined);
 	soundIn.close(flag("stats") ? vm.stats().soundIn : undefined);
