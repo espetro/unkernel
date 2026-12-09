@@ -17,6 +17,8 @@ const C = SNAPSHOT_MEMORY_CHUNK_BYTES;
 const memoryBytes = Number(process.env.BENCH_MEMORY_BYTES ?? 128 * 1024 * 1024);
 const nonzeroChunks = Number(process.env.BENCH_NONZERO_CHUNKS ?? 256);
 const generations = Number(process.env.BENCH_GENERATIONS ?? 8);
+const concurrency = process.env.BENCH_CONCURRENCY === undefined ? undefined : Number(process.env.BENCH_CONCURRENCY);
+const ioOptions = concurrency === undefined ? {} : { concurrency };
 if (memoryBytes % C) throw new Error("BENCH_MEMORY_BYTES must be a multiple of 65536");
 const memoryChunkCount = memoryBytes / C;
 if (!Number.isInteger(nonzeroChunks) || nonzeroChunks < 1 || nonzeroChunks > memoryChunkCount) throw new Error("BENCH_NONZERO_CHUNKS outside the memory");
@@ -60,15 +62,15 @@ try {
 	const store = new ChunkStore(backend);
 	console.log(`snapshot chunk benchmark, ${new Date().toISOString().slice(0, 10)}`);
 	console.log(`${mib(memoryBytes)} memory; ${nonzeroChunks}/${memoryChunkCount} chunks nonzero (${mib(nonzeroChunks * C)} logical memory payload)`);
-	const first = await writeSnapshotChunks(store, snapshot);
+	const first = await writeSnapshotChunks(store, snapshot, ioOptions);
 	console.log(`first save: ${first.stats.totalMs.toFixed(1)} ms; wrote ${mib(first.stats.writtenMemoryBytes)} in ${first.stats.writtenMemoryChunks} memory chunks (scan ${first.stats.scanMs.toFixed(1)} ms, store ${first.stats.writeMs.toFixed(1)} ms)`);
-	const identical = await writeSnapshotChunks(store, snapshot);
+	const identical = await writeSnapshotChunks(store, snapshot, ioOptions);
 	console.log(`identical save: ${identical.stats.totalMs.toFixed(1)} ms; reused ${identical.stats.reusedMemoryChunks}/${identical.stats.memoryChunks} memory chunks and wrote ${identical.stats.writtenMemoryBytes} memory bytes`);
 	const times: number[] = [];
 	for (let generation = 0; generation < generations; generation++) {
 		memory[(generation % nonzeroChunks) * C + generation] = generation + 1;
 		snapshot.monotonicMs += 1;
-		const result = await writeSnapshotChunks(store, snapshot);
+		const result = await writeSnapshotChunks(store, snapshot, ioOptions);
 		assert.equal(result.stats.writtenMemoryChunks, 1);
 		assert.equal(result.stats.writtenMemoryBytes, C);
 		times.push(result.stats.totalMs);
@@ -76,8 +78,8 @@ try {
 	const standardPayload = nonzeroChunks * (C + 4);
 	console.log(`${generations} one-byte-changed generations: median ${median(times).toFixed(1)} ms; each wrote ${mib(C)} of new memory payload versus about ${mib(standardPayload)} in the whole-snapshot format (${(standardPayload / C).toFixed(0)}x memory-payload reduction before manifest/input overhead)`);
 	const readStarted = performance.now();
-	const finalWrite = await writeSnapshotChunks(store, snapshot);
-	const loaded = await readSnapshotChunks(store, finalWrite.key);
+	const finalWrite = await writeSnapshotChunks(store, snapshot, ioOptions);
+	const loaded = await readSnapshotChunks(store, finalWrite.key, ioOptions);
 	const readMs = performance.now() - readStarted;
 	assert.ok(Buffer.from(loaded.memory.buffer, loaded.memory.byteOffset, loaded.memory.byteLength).equals(Buffer.from(memory.buffer, memory.byteOffset, memory.byteLength)));
 	console.log(`digest-verified load: ${readMs.toFixed(1)} ms; backend usage ${JSON.stringify(await backend.usage?.())}`);
