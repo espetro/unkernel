@@ -18,6 +18,13 @@ test("a test-only change runs that test directly while still typechecking the SD
 	]);
 });
 
+
+test("kernel-dependent tests are not treated as host-side smoke tests merely because their prefix matches", () => {
+	const plan = planAgentChecks(["test/bluetooth.test.ts"]);
+	assert.equal(plan.checks.find((c) => c.id === "bluetooth")?.command, "pnpm test:bluetooth-host");
+	assert.equal(plan.checks.some((c) => c.command === "node --test test/bluetooth.test.ts"), false);
+});
+
 test("kernel inputs are explicit manual validation gaps rather than fake passes", () => {
 	const plan = planAgentChecks(["kernel/build.sh", "src/a64/jit.zig"]);
 	assert.equal(plan.checks.length, 0);

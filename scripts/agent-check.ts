@@ -89,10 +89,24 @@ export interface AgentCheckPlanOptions {
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const checkoutExists = (file: string): boolean => existsSync(resolve(repoRoot, file));
 
+const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts?: Record<string, string> };
+
+function packageTestFiles(command: string | undefined): string[] {
+	const name = command?.match(/^pnpm (test:[\w-]+)$/)?.[1];
+	const script = name ? packageJson.scripts?.[name] : undefined;
+	return script?.split(/\s+/).filter((token) => token.startsWith("test/") && token.endsWith(".test.ts")) ?? [];
+}
+
+function directHostTest(rule: AgentCheckRule, changedFile: string): boolean {
+	if (!changedFile.startsWith("test/") || !/\.test\.ts$/.test(changedFile) || rule.id === "sdk") return false;
+	return rule.testFiles?.includes(changedFile) === true || packageTestFiles(rule.command).includes(changedFile);
+}
+
 function ruleCommand(rule: AgentCheckRule, exists: (file: string) => boolean, changedFile?: string): string | undefined {
-	// A changed test validates itself first. Source changes use the area suite,
-	// or the subsystem test files present in this checkout.
-	if (rule.id !== "sdk" && changedFile?.startsWith("test/") && /\.test\.ts$/.test(changedFile) && exists(changedFile)) return `node --test ${changedFile}`;
+	// A declared host-side test validates itself first. Source changes use the
+	// area suite, or the subsystem test files present in this checkout. Tests
+	// outside those lists may need the kernel/device matrix and are not run here.
+	if (changedFile && directHostTest(rule, changedFile) && exists(changedFile)) return `node --test ${changedFile}`;
 	if (rule.command) return rule.command;
 	const tests = rule.testFiles?.filter(exists) ?? [];
 	return tests.length ? `node --test ${tests.join(" ")}` : undefined;
