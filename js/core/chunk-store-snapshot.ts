@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Semantic machine-snapshot storage in a content-addressed chunk store.
+// Unlike the streaming snapshot byte format, this layout stores every
+// nonzero 64 KiB memory chunk by its own digest, so repeated checkpoints of
+// one machine reuse unchanged memory. The small JSON manifest is itself
+// content-addressed; its key is the only value a caller has to keep.
+
+import { ChunkManifestError, ChunkStore, assertChunkKey, validChunkKey } from "./chunk-store.ts";
+import { isZeroBytes } from "./zero-scan.ts";
+import { markSnapshotMemoryUsedChunks, newSnapshotMemory, snapshotMemoryUsedChunks, type DeviceSnapshots, type KernelSnapshot } from "./snapshot.ts";
+import type { DiskSnapshotState } from "./block.ts";
+import type { TtySessionSnapshot } from "./tty.ts";
+
+export const SNAPSHOT_CHUNKS_SCHEMA_VERSION = 1 as const;
+export const SNAPSHOT_MEMORY_CHUNK_BYTES = 65536;
+
+export interface SnapshotChunkManifestChunk {
+	index: number;
+	key: string;
+}
+
+export interface SnapshotChunkManifest {
+	schemaVersion: typeof SNAPSHOT_CHUNKS_SCHEMA_VERSION;
+	snapshotVersion: 1;
+	fingerprint: string;
+	cpus: number;
+	memory64: boolean;
+	memoryBytes: number;
+	freeBytes: number;
+	monotonicMs: number;
+	consoleSize: number;
+	inputBytes: number;
+	inputKey?: string;
+	chunks: SnapshotChunkManifestChunk[];
+	disks: DiskSnapshotState[];
+	devices: DeviceSnapshots;
+	ttys?: TtySessionSnapshot[];
+}
+
+export interface SnapshotChunkWriteStats {
+	memoryBytes: number;
+	memoryChunks: number;
+	zeroChunks: number;
+	reusedMemoryChunks: number;
+	writtenMemoryChunks: number;
+	writtenMemoryBytes: number;
+	/** Time spent scanning memory chunks for zero content. */
+	scanMs: number;
+	/** Time spent in the store for memory chunks, console input and the manifest. */
+	writeMs: number;
+	totalMs: number;
+}
+
+export interface SnapshotChunkWriteResult {
+	/** Content-addressed key of the manifest. Keep this value to restore the snapshot. */
+	key: string;
+	manifest: SnapshotChunkManifest;
+	stats: SnapshotChunkWriteStats;
+}
+
+function bad(message: string): never {
+	throw new ChunkManifestError(`snapshot chunk manifest: ${message}`);
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown, min: number, field: string): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < min) bad(`${field} is not a finite number at least ${min}`);
+	return value;
+}
+
+function integer(value: unknown, min: number, field: string): number {
+	if (!Number.isSafeInteger(value) || (value as number) < min) bad(`${field} is not a safe integer at least ${min}`);
+	return value as number;
+}
+
+const MANIFEST_FIELDS = new Set(["schemaVersion", "snapshotVersion", "fingerprint", "cpus", "memory64", "memoryBytes", "freeBytes", "monotonicMs", "consoleSize", "inputBytes", "inputKey", "chunks", "disks", "devices", "ttys"]);
+const CHUNK_FIELDS = new Set(["index", "key"]);
+
+/** Strictly validate untrusted snapshot-manifest data. Device/disk payload shapes remain the snapshot format's shallow JSON data. */
+export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkManifest {
+	if (!object(value)) bad("not an object");
+	for (const key of Object.keys(value)) if (!MANIFEST_FIELDS.has(key)) bad(`unknown field ${JSON.stringify(key)}`);
+	if (value.schemaVersion !== SNAPSHOT_CHUNKS_SCHEMA_VERSION) bad(`unsupported schemaVersion ${String(value.schemaVersion)}`);
+	if (value.snapshotVersion !== 1) bad(`unsupported snapshotVersion ${String(value.snapshotVersion)}`);
+	if (typeof value.fingerprint !== "string" || !value.fingerprint) bad("fingerprint is not a non-empty string");
+	const cpus = integer(value.cpus, 1, "cpus");
+	if (value.memory64 !== true && value.memory64 !== false) bad("memory64 is not boolean");
+	const memoryBytes = integer(value.memoryBytes, SNAPSHOT_MEMORY_CHUNK_BYTES, "memoryBytes");
+	if (memoryBytes % SNAPSHOT_MEMORY_CHUNK_BYTES) bad(`memoryBytes is not a multiple of ${SNAPSHOT_MEMORY_CHUNK_BYTES}`);
+	const freeBytes = integer(value.freeBytes, 0, "freeBytes");
+	if (freeBytes > memoryBytes) bad("freeBytes exceeds memoryBytes");
+	const monotonicMs = finiteNumber(value.monotonicMs, 0, "monotonicMs");
+	const consoleSize = integer(value.consoleSize, 0, "consoleSize");
+	const inputBytes = integer(value.inputBytes, 0, "inputBytes");
+	let inputKey: string | undefined;
+	if (inputBytes === 0) {
+		if (value.inputKey !== undefined) bad("inputKey is present for empty input");
+	} else {
+		if (typeof value.inputKey !== "string" || !validChunkKey(value.inputKey)) bad("inputKey is not a valid chunk key");
+		inputKey = value.inputKey;
+	}
+	if (!Array.isArray(value.chunks)) bad("chunks is not an array");
+	const memoryChunks = memoryBytes / SNAPSHOT_MEMORY_CHUNK_BYTES;
+	const chunks: SnapshotChunkManifestChunk[] = [];
+	let previous = -1;
+	for (let i = 0; i < value.chunks.length; i++) {
+		const raw = value.chunks[i] as unknown;
+		if (!object(raw)) bad(`chunk ${i} is not an object`);
+		for (const key of Object.keys(raw)) if (!CHUNK_FIELDS.has(key)) bad(`chunk ${i} has unknown field ${JSON.stringify(key)}`);
+		const index = integer(raw.index, 0, `chunk ${i} index`);
+		if (index >= memoryChunks) bad(`chunk ${i} index ${index} is outside ${memoryChunks} memory chunks`);
+		if (index <= previous) bad("chunk indexes are not strictly ascending");
+		if (typeof raw.key !== "string" || !validChunkKey(raw.key)) bad(`chunk ${i} has an invalid key`);
+		chunks.push({ index, key: raw.key });
+		previous = index;
+	}
+	if (!Array.isArray(value.disks)) bad("disks is not an array");
+	if (!object(value.devices)) bad("devices is not an object");
+	let ttys: TtySessionSnapshot[] | undefined;
+	if (value.ttys !== undefined) {
+		if (!Array.isArray(value.ttys)) bad("ttys is not an array");
+		for (let i = 0; i < value.ttys.length; i++) if (!object(value.ttys[i]) || typeof (value.ttys[i] as Record<string, unknown>).id !== "string") bad(`tty ${i} is malformed`);
+		ttys = value.ttys as TtySessionSnapshot[];
+	}
+	return {
+		schemaVersion: SNAPSHOT_CHUNKS_SCHEMA_VERSION,
+		snapshotVersion: 1,
+		fingerprint: value.fingerprint,
+		cpus,
+		memory64: value.memory64,
+		memoryBytes,
+		freeBytes,
+		monotonicMs,
+		consoleSize,
+		inputBytes,
+		...(inputKey === undefined ? {} : { inputKey }),
+		chunks,
+		disks: value.disks as DiskSnapshotState[],
+		devices: value.devices as DeviceSnapshots,
+		...(ttys?.length ? { ttys } : {}),
+	};
+}
+
+/**
+ * Store a machine snapshot semantically: one object per nonzero 64 KiB
+ * memory chunk, one for console input when present, and one JSON manifest.
+ * Unchanged chunks of repeated checkpoints deduplicate by content address.
+ */
+export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot): Promise<SnapshotChunkWriteResult> {
+	if (snapshot.version !== 1) throw new Error(`unsupported snapshot version ${String(snapshot.version)}`);
+	const totalStarted = performance.now();
+	const memory = snapshot.memory;
+	if (memory.byteLength % SNAPSHOT_MEMORY_CHUNK_BYTES) throw new Error(`snapshot memory must be whole ${SNAPSHOT_MEMORY_CHUNK_BYTES}-byte chunks`);
+	const known = snapshotMemoryUsedChunks(memory);
+	const memoryChunkCount = memory.byteLength / SNAPSHOT_MEMORY_CHUNK_BYTES;
+	const scanStarted = performance.now();
+	const nonzero: number[] = [];
+	for (let index = 0; index < memoryChunkCount; index++) {
+		if ((!known || known[index]) && !isZeroBytes(memory, index * SNAPSHOT_MEMORY_CHUNK_BYTES, SNAPSHOT_MEMORY_CHUNK_BYTES)) nonzero.push(index);
+	}
+	const scanMs = performance.now() - scanStarted;
+	const writeStarted = performance.now();
+	const chunks: SnapshotChunkManifestChunk[] = [];
+	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
+	for (const index of nonzero) {
+		const bytes = memory.subarray(index * SNAPSHOT_MEMORY_CHUNK_BYTES, (index + 1) * SNAPSHOT_MEMORY_CHUNK_BYTES);
+		const put = await store.put(bytes);
+		if (put.reused) reusedMemoryChunks++;
+		else {
+			writtenMemoryChunks++;
+			writtenMemoryBytes += bytes.byteLength;
+		}
+		chunks.push({ index, key: put.key });
+	}
+	let inputKey: string | undefined;
+	if (snapshot.input.byteLength) inputKey = (await store.put(snapshot.input)).key;
+	const manifest: SnapshotChunkManifest = {
+		schemaVersion: SNAPSHOT_CHUNKS_SCHEMA_VERSION,
+		snapshotVersion: 1,
+		fingerprint: snapshot.fingerprint,
+		cpus: snapshot.cpus ?? 1,
+		memory64: snapshot.memory64,
+		memoryBytes: memory.byteLength,
+		freeBytes: snapshot.freeBytes ?? 0,
+		monotonicMs: snapshot.monotonicMs,
+		consoleSize: snapshot.consoleSize,
+		inputBytes: snapshot.input.byteLength,
+		...(inputKey === undefined ? {} : { inputKey }),
+		chunks,
+		disks: snapshot.disks,
+		devices: snapshot.devices,
+		...(snapshot.ttys?.length ? { ttys: snapshot.ttys } : {}),
+	};
+	const encoded = new TextEncoder().encode(JSON.stringify(manifest));
+	const key = (await store.put(encoded)).key;
+	const writeMs = performance.now() - writeStarted;
+	return {
+		key,
+		manifest,
+		stats: {
+			memoryBytes: memory.byteLength,
+			memoryChunks: nonzero.length,
+			zeroChunks: memoryChunkCount - nonzero.length,
+			reusedMemoryChunks,
+			writtenMemoryChunks,
+			writtenMemoryBytes,
+			scanMs,
+			writeMs,
+			totalMs: performance.now() - totalStarted,
+		},
+	};
+}
+
+/** Read a snapshot stored by writeSnapshotChunks(). Every object, including the manifest, is digest-verified by ChunkStore.get(). */
+export async function readSnapshotChunks(store: ChunkStore, key: string): Promise<KernelSnapshot> {
+	assertChunkKey(key);
+	const encoded = await store.get(key);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(encoded));
+	} catch {
+		bad("manifest JSON does not parse");
+	}
+	const manifest = validateSnapshotChunkManifest(parsed);
+	let input: Uint8Array = new Uint8Array();
+	if (manifest.inputBytes) {
+		input = await store.get(manifest.inputKey!);
+		if (input.byteLength !== manifest.inputBytes) bad(`input is ${input.byteLength} bytes, expected ${manifest.inputBytes}`);
+	}
+	const memory = newSnapshotMemory(manifest.memoryBytes);
+	const used = new Uint8Array(Math.ceil(manifest.memoryBytes / SNAPSHOT_MEMORY_CHUNK_BYTES));
+	for (const chunk of manifest.chunks) {
+		const bytes = await store.get(chunk.key);
+		if (bytes.byteLength !== SNAPSHOT_MEMORY_CHUNK_BYTES) bad(`chunk ${chunk.index} is ${bytes.byteLength} bytes, expected ${SNAPSHOT_MEMORY_CHUNK_BYTES}`);
+		memory.set(bytes, chunk.index * SNAPSHOT_MEMORY_CHUNK_BYTES);
+		used[chunk.index] = 1;
+	}
+	markSnapshotMemoryUsedChunks(memory, used);
+	return {
+		version: 1,
+		fingerprint: manifest.fingerprint,
+		cpus: manifest.cpus,
+		memory64: manifest.memory64,
+		memory,
+		freeBytes: manifest.freeBytes,
+		monotonicMs: manifest.monotonicMs,
+		consoleSize: manifest.consoleSize,
+		input,
+		disks: manifest.disks,
+		devices: manifest.devices,
+		...(manifest.ttys?.length ? { ttys: manifest.ttys } : {}),
+	};
+}
