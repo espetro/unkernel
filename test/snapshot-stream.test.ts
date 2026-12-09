@@ -112,6 +112,34 @@ test("streaming decoding accepts async parts and empty input", async () => {
 });
 
 
+test("streaming decoding accepts a web ReadableStream directly", async () => {
+	const snap = fixture();
+	const parts = split(encodeSnapshot(snap), [3, 1024, CHUNK + 5]);
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const part of parts) controller.enqueue(part);
+			controller.close();
+		},
+	});
+	const got = await decodeSnapshotParts(stream);
+	assertRoundTrip(snap, got);
+});
+
+test("a malformed web ReadableStream is cancelled when decoding rejects", async () => {
+	let cancelled = false;
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new Uint8Array(64));
+			controller.enqueue(encodeSnapshot(fixture()));
+		},
+		cancel() {
+			cancelled = true;
+		},
+	});
+	await assert.rejects(decodeSnapshotParts(stream), /not an unkernel snapshot/);
+	assert.equal(cancelled, true);
+});
+
 test("a Node file stream decodes through small real backpressure parts", async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "kwsnap-stream-"));
 	try {
