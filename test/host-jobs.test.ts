@@ -115,6 +115,34 @@ test("cancelling a running job aborts its cooperative signal", async () => {
 	await pumping;
 });
 
+
+test("the default pump starts long-running work without occupying the pumping caller", async () => {
+	const pump = new HostJobPump();
+	let finish!: () => void;
+	let settled = false;
+	const result = pump.submit(() => new Promise<void>((resolve) => { finish = resolve; }));
+	void result.then(() => { settled = true; }, () => { settled = true; });
+	await pump.pump();
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(settled, false, "pump() returned while the asynchronous job was still running");
+	finish();
+	await result;
+	for (let i = 0; i < 20 && !settled; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(settled, true);
+});
+
+test("an asynchronously failing launcher rejects a job that never started", async () => {
+	let rejectLauncher!: (error: unknown) => void;
+	const failure = new Error("schedule failed later");
+	const pump = new HostJobPump({ startJob: () => new Promise<void>((_, reject) => { rejectLauncher = reject; }) });
+	const result = pump.submit(() => 1);
+	await pump.pump();
+	rejectLauncher(failure);
+	await assert.rejects(result, (error: unknown) => error === failure);
+	for (let i = 0; i < 20 && pump.stats.launchFailed !== 1; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(pump.stats.launchFailed, 1);
+});
+
 test("job body failures settle the submitter without making run() itself fail", async () => {
 	const pump = new HostJobPump();
 	const failure = new Error("job broke");

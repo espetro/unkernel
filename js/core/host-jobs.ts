@@ -154,25 +154,33 @@ export class HostJobPump {
 		return this.#need.promise;
 	}
 
-	/** Start every queued job. With no custom starter this executes them concurrently here. */
+	/**
+	 * Start every queued job and return once their starters have been invoked,
+	 * not when the jobs finish. With no custom starter each job executes as an
+	 * independent asynchronous task here; long-running work must not occupy the
+	 * caller that is pumping guest I/O.
+	 */
 	async pump(): Promise<void> {
 		const tokens = this.#queue.splice(0);
-		await Promise.all(tokens.map(async (token) => {
+		for (const token of tokens) {
 			const job = this.#jobs.get(token);
-			if (!job || job.state !== "queued") return;
+			if (!job || job.state !== "queued") continue;
 			job.state = "starting";
-			try {
-				if (this.#startJob) await this.#startJob(token);
-				else await this.run(token);
-			} catch (error) {
+			const failed = (error: unknown) => {
 				if (this.#jobs.get(token) === job && job.state === "starting") {
 					this.#jobs.delete(token);
 					job.cleanup();
 					this.#launchFailed++;
 					job.reject(error);
 				}
+			};
+			try {
+				const started = this.#startJob ? this.#startJob(token) : this.run(token);
+				void Promise.resolve(started).catch(failed);
+			} catch (error) {
+				failed(error);
 			}
-		}));
+		}
 	}
 
 	/**
