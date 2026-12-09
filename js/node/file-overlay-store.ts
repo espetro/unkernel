@@ -219,6 +219,25 @@ export interface FileOverlayCompactionResult {
 	checkpointBytes: number;
 }
 
+function overlayIoConcurrency(value: number | undefined): number {
+	const concurrency = value ?? 8;
+	if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32) throw new RangeError("file overlay concurrency must be an integer from 1 to 32");
+	return concurrency;
+}
+
+async function mapLimited<T, R>(values: T[], concurrency: number, fn: (value: T, index: number) => Promise<R>): Promise<R[]> {
+	const out = new Array<R>(values.length);
+	let next = 0;
+	await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+		for (;;) {
+			const at = next++;
+			if (at >= values.length) return;
+			out[at] = await fn(values[at]!, at);
+		}
+	}));
+	return out;
+}
+
 /** File-backed OverlayStore using content-addressed chunks and atomic batch manifests. */
 export class FileOverlayStore implements OverlayStore {
 	readonly name: string;
@@ -234,11 +253,13 @@ export class FileOverlayStore implements OverlayStore {
 	#readOnly = false;
 	#writes: Promise<void> = Promise.resolve();
 	readonly sync: boolean;
+	#ioConcurrency: number;
 
-	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend; sync?: boolean; chunkStoreBinding?: string } = {}) {
+	constructor(dir: string, opts: { name?: string; chunks?: ChunkStore | ChunkStoreBackend; sync?: boolean; concurrency?: number; chunkStoreBinding?: string } = {}) {
 		this.dir = dir;
 		this.name = opts.name ?? `file-overlay:${dir}`;
 		this.sync = opts.sync ?? true;
+		this.#ioConcurrency = overlayIoConcurrency(opts.concurrency);
 		this.chunks = opts.chunks instanceof ChunkStore ? opts.chunks : new ChunkStore(opts.chunks ?? new FileChunkStoreBackend(join(dir, "chunks"), "file-overlay-chunks", { sync: this.sync }));
 		this.chunkStoreBinding = opts.chunkStoreBinding;
 	}
@@ -339,13 +360,14 @@ export class FileOverlayStore implements OverlayStore {
 			list.push([block, record]);
 			byKey.set(record.key, list);
 		}
-		for (const [key, spans] of byKey) {
+		const reads = await mapLimited([...byKey], this.#ioConcurrency, async ([key, spans]) => {
 			const data = await this.chunks.get(key);
-			for (const [block, record] of spans) {
+			return spans.map(([block, record]): [number, Uint8Array] => {
 				if (record.offset + record.bytes > data.byteLength) throw new Error(`file overlay block ${block} is outside its ${data.byteLength}-byte chunk`);
-				out.set(block, data.slice(record.offset, record.offset + record.bytes));
-			}
-		}
+				return [block, data.slice(record.offset, record.offset + record.bytes)];
+			});
+		});
+		for (const read of reads) for (const [block, data] of read) out.set(block, data);
 		return out;
 	}
 
@@ -375,7 +397,9 @@ export class FileOverlayStore implements OverlayStore {
 		}
 		// Pack one save's 4 KiB blocks into chunk-store objects. The batch
 		// manifest is still the atomic commit point, while the larger objects
-		// avoid one file write and one file read per block.
+		// avoid one file write and one file read per block. Packing order stays
+		// deterministic; only the content-addressed backend writes overlap.
+		const packs: Array<{ packed: Uint8Array; blocks: Array<[number, Uint8Array, number]> }> = [];
 		for (let at = 0; at < nonzero.length;) {
 			let bytes = 0;
 			let end = at;
@@ -384,19 +408,23 @@ export class FileOverlayStore implements OverlayStore {
 				end++;
 			}
 			const packed = new Uint8Array(bytes);
+			const packedBlocks: Array<[number, Uint8Array, number]> = [];
 			let offset = 0;
-			for (const [, data] of nonzero.slice(at, end)) {
+			for (const [block, data] of nonzero.slice(at, end)) {
 				packed.set(data, offset);
+				packedBlocks.push([block, data, offset]);
 				offset += data.byteLength;
 			}
-			const { key } = await this.chunks.put(packed);
-			offset = 0;
-			for (const [block, data] of nonzero.slice(at, end)) {
+			packs.push({ packed, blocks: packedBlocks });
+			at = end;
+		}
+		const keys = await mapLimited(packs, this.#ioConcurrency, async (pack) => (await this.chunks.put(pack.packed)).key);
+		for (let i = 0; i < packs.length; i++) {
+			const key = keys[i]!;
+			for (const [block, data, offset] of packs[i]!.blocks) {
 				batchPuts.push({ block, key, offset, bytes: data.byteLength });
 				records.push([block, { kind: "chunk", key, offset, bytes: data.byteLength }]);
-				offset += data.byteLength;
 			}
-			at = end;
 		}
 		const batchDels: number[] = [];
 		for (const block of dels) {
