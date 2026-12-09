@@ -20,6 +20,7 @@ export { distroFetcher, isCheckout } from "./distro-fetch.ts";
 export { wispBackend } from "../core/net-wisp.ts";
 export { tailscaleArgs } from "./tailscale-args.ts";
 export { directBackend } from "./net.ts";
+export { startWispServer } from "./wisp-server.ts";
 export { nodeFs } from "./nodefs.ts";
 export { nodePlatform } from "./platform.ts";
 export { cliSound, cliSoundIn } from "./sound.ts";
