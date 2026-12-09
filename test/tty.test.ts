@@ -952,7 +952,7 @@ test("detachable pipes: DETACH with PIPES, snapshot metadata, and attach() retur
 	c.send(OPENED(66, 0xffffffff, 1, FEAT_DETACH | FEAT_DETACH_PIPES | 7));
 	const s = await p;
 	assert.equal(s.sessionId, detachId);
-	assert.deepEqual(ttySessions(f.vsock), [{ id: detachId, pid: 66, pts: 0xffffffff, cols: 0, rows: 0, pty: false }]);
+	assert.deepEqual(ttySessions(f.vsock), [{ id: detachId, pid: 66, pts: 0xffffffff, cols: 0, rows: 0, pipes: true }]);
 
 	const g = fakeVsock();
 	const aP = attachPty(g.vsock, ttySessions(f.vsock)[0]!);
