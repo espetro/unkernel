@@ -37,7 +37,8 @@
   },
   "types": "./dist/node.d.mts",
   "bin": {
-    "unkernel": "./dist/cli.mjs"
+    "unkernel": "./dist/cli.mjs",
+    "unkernel-mcp": "./dist/mcp-cli.mjs"
   },
   "files": [
     "dist",
@@ -51,7 +52,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:net && pnpm test:host-jobs && pnpm test:tty && pnpm test:host-node && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:mcp && pnpm test:net && pnpm test:host-jobs && pnpm test:tty && pnpm test:host-node && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:update-check": "node --test test/update-check.test.ts",
     "test:try-spec": "node --test test/try-spec.test.ts",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
@@ -60,6 +61,7 @@
     "test:snapshot": "node --test test/snapshot-stream.test.ts test/snapshot-provenance.test.ts",
     "test:sandbox": "node --test test/sandbox.test.ts",
     "test:scan": "node --test test/scan.test.ts",
+    "test:mcp": "node --test test/mcp.test.ts",
     "test:net": "node --test test/net.test.ts test/net-policy.test.ts test/net-policy-spec.test.ts test/net-policy-ocsf.test.ts test/net-credentials.test.ts test/net-policy-diff.test.ts test/net-policy-proposal.test.ts test/net-policy-audit-chain.test.ts test/net-http11.test.ts test/net-tls.test.ts test/net-proxy.test.ts test/wisp-server.test.ts",
     "test:tty": "node --test test/tty.test.ts",
     "test:9p": "node --test test/9p.test.ts",

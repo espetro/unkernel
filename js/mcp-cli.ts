@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// unkernel's MCP server: one fixed-configuration Linux VM behind newline
+// delimited JSON-RPC on stdio. Logs never go to stdout, which is the MCP channel.
+
+import { readFileSync } from "node:fs";
+import * as nodeModule from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+nodeModule.enableCompileCache?.();
+
+const PACKAGE_ROOT = new URL("..", String(import.meta.url));
+const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
+const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("package.json", PACKAGE_ROOT)), "utf8")) as { version?: string };
+const {
+	UnkernelMcpServer, createKernelOn, distroFetcher, nodePlatform, serveMcpStdio,
+} = await import("./node/mcp-cli-imports.ts");
+
+function usage(): string {
+	return `unkernel-mcp: expose one unkernel VM as MCP tools on stdio
+
+Usage: unkernel-mcp [options]
+
+Options:
+  --distro NAME_OR_PATH   Boot a distro image: alpine/debian (downloaded as
+                          fetchDistro does) or a local/URL image. Default:
+                          the base shell.
+  --memory MiB            Kernel memory (default 2048).
+  --cpus N                vCPUs (default 1; worker mode is used).
+  --inline                Run the kernel on the MCP server thread instead of
+                          a worker. Not recommended.
+  --net direct            Give the guest direct host TCP/UDP networking.
+                          Default: no guest network interface.
+  --command-timeout MS    Default command timeout (default 120000).
+  --max-output BYTES      Maximum returned stdout/stderr bytes each
+                          (default 65536).
+  --help                  Show this help.
+
+MCP tools: unkernel_start_vm, unkernel_run_command, unkernel_vm_status,
+unkernel_reset_vm, unkernel_stop_vm.
+`;
+}
+
+function integerArg(name: string, value: string | undefined, min: number, max: number): number {
+	const n = Number(value);
+	if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error(`${name} must be an integer between ${min} and ${max}`);
+	return n;
+}
+
+async function main(): Promise<void> {
+	let distroArg: string | undefined;
+	let memoryMiB = 2048;
+	let cpus = 1;
+	let worker = true;
+	let directNet = false;
+	let commandTimeoutMs = 120000;
+	let maxOutputBytes = 65536;
+	for (let i = 2; i < process.argv.length; i++) {
+		const a = process.argv[i]!;
+		const value = () => process.argv[++i];
+		if (a === "--help") {
+			process.stdout.write(usage());
+			return;
+		}
+		if (a === "--distro") distroArg = value();
+		else if (a === "--memory") memoryMiB = integerArg("--memory", value(), 64, 65536);
+		else if (a === "--cpus") cpus = integerArg("--cpus", value(), 1, 16);
+		else if (a === "--inline") worker = false;
+		else if (a === "--net" && value() === "direct") directNet = true;
+		else if (a === "--net") throw new Error('--net must be "direct" (the default is no network)');
+		else if (a === "--command-timeout") commandTimeoutMs = integerArg("--command-timeout", value(), 1000, 3600000);
+		else if (a === "--max-output") maxOutputBytes = integerArg("--max-output", value(), 1024, 1048576);
+		else throw new Error(`unknown option ${a} (try --help)`);
+	}
+	if (distroArg !== undefined && !distroArg) throw new Error("--distro needs a name or path");
+	let distro: string | undefined;
+	let namedDistro: string | undefined;
+	if (distroArg && /^[a-z][a-z0-9-]*$/i.test(distroArg) && !distroArg.includes("/")) {
+		if (!["alpine", "debian"].includes(distroArg)) throw new Error(`unknown distro ${distroArg} (pass an image path for other images)`);
+		namedDistro = distroArg;
+	} else if (distroArg) {
+		distro = /^https?:/i.test(distroArg) ? distroArg : path.resolve(distroArg);
+	}
+	let distroLoad: Promise<string | undefined> | undefined;
+	const loadDistro = () => {
+		distroLoad ??= (async () => {
+			if (!namedDistro) return distro;
+			return distroFetcher(PACKAGE_ROOT)(namedDistro, {
+				onProgress: (p) => {
+					if (p.stage === "download") process.stderr.write(`\r[mcp] distro ${p.name}: ${((p.loaded ?? 0) / 1048576).toFixed(1)}/${((p.total ?? 0) / 1048576).toFixed(1)} MiB`);
+					if (p.stage === "done") process.stderr.write("\n");
+				},
+			});
+		})();
+		return distroLoad;
+	};
+	const platform = nodePlatform(bundledKernelUrl);
+	const server = new UnkernelMcpServer({
+		version: pkg.version,
+		commandTimeoutMs,
+		maxOutputBytes,
+		log: (msg) => process.stderr.write(`${msg}\n`),
+		createKernel: async () => createKernelOn(platform, {
+			worker,
+			distro: await loadDistro(),
+			memoryMiB,
+			cpus,
+			net: directNet ? { kind: "net", backend: { kind: "direct" } } : undefined,
+		}),
+	});
+	const closeStdio = serveMcpStdio(process.stdin, process.stdout, server, (msg) => process.stderr.write(`${msg}\n`));
+	let closing = false;
+	const shutdown = () => {
+		if (closing) return;
+		closing = true;
+		void server.close().catch((e) => process.stderr.write(`[mcp] shutdown: ${(e as Error).message}\n`)).finally(() => {
+			closeStdio();
+			process.stdin.pause();
+		});
+	};
+	process.on("SIGINT", shutdown);
+	process.on("SIGTERM", shutdown);
+	process.stderr.write("[mcp] unkernel MCP server ready on stdio\n");
+}
+
+main().catch((e) => {
+	process.stderr.write(`unkernel-mcp: ${(e as Error).message}\n`);
+	process.exit(1);
+});

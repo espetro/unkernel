@@ -25,6 +25,7 @@ Run the row for what you changed, and no more.
 | USB (kwusb, `js/core/usb*.ts`, `js/web/usb.ts`) | `pnpm test:usb` (the host's unit tests, `test/usb-host.test.ts`, and the kernel end to end, `test/usb.test.ts`: UP, and 2 CPUs in worker mode); `pnpm test:serial` and `pnpm typecheck` |
 | Block, ext4, data disk | `pnpm test:block` |
 | Snapshot encoding and persistence (`js/core/snapshot.ts`, the CLI's save/restore, `web/src/session.ts`) | `pnpm test:snapshot`; `pnpm typecheck:web`; optional: `node test/snapshot-stream-bench.ts --quick` |
+| MCP server (`js/node/mcp.ts`, `js/mcp-cli.ts`) | `pnpm typecheck`; `pnpm test:mcp`; optional: `node test/mcp-bench.ts --quick` |
 | SDK (`js/`) | `pnpm typecheck`; `pnpm test:api` |
 | The SDK's Wasm SIMD module (`js/core/simd.zig`, `simd.ts`: zero-block scan, frame conversion, checksum sums) | `pnpm test:simd` (rebuilds the embedded bytes and compares when Zig 0.16 is on PATH); then `pnpm test:block`, `pnpm test:net`, `pnpm test:display` |
 | The page's desktop core (`web/src/core/`; `wm.ts`, `wmsnap.ts`) | `pnpm typecheck:web`; `node --test web/test/desktop.test.ts` |
