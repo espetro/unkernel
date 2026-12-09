@@ -84,6 +84,18 @@ test("repeated and nearby checkpoints deduplicate unchanged memory chunks", asyn
 	assert.equal(backend.chunks.size, before + 2);
 });
 
+
+test("snapshot chunks accept shared memory by copying digest input", async () => {
+	const shared = fixture();
+	const memory = new Uint8Array(new SharedArrayBuffer(shared.memory.byteLength));
+	memory.set(shared.memory);
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, { ...shared, memory });
+	const loaded = await readSnapshotChunks(store, written.key);
+	assert.deepEqual(loaded.memory, shared.memory);
+	assert.deepEqual(loaded.input, shared.input);
+});
+
 test("missing and malformed snapshot objects fail strictly", async () => {
 	const store = new ChunkStore(new MemoryChunkStoreBackend());
 	await assert.rejects(readSnapshotChunks(store, `sha256:${"0".repeat(64)}`), /chunk sha256:0+ is missing/);
