@@ -265,6 +265,12 @@ page somewhere else, build it with `KW_WISP=wss://your-proxy/` (several,
 comma-separated; a path such as `/wisp/` is on the page's own origin) or
 point `?wisp=` at your own proxy.
 
+`npx unkernel wisp-server` runs a small local one on this machine and prints
+its tokenized `ws://127.0.0.1` URL; paste it there (or pass it to
+`wispBackend()`) while the process runs. Anyone with the URL can use the
+machine's network, so do not share it or bind the server beyond loopback
+without meaning to.
+
 | Browser | Status |
 | --- | --- |
 | Chrome / Edge 137+ (desktop and Android) | ✅ works |
