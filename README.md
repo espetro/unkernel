@@ -943,7 +943,8 @@ const restored = await createKernel({ distro, restore: await readSnapshotChunks(
 
 The layout is a storage alternative to `encodeSnapshot()`, not a wire-format
 replacement: it trades hashing every used chunk on each checkpoint for
-content deduplication and digest-verified reads.
+content deduplication and digest-verified reads. Chunk IO uses bounded
+parallelism (8 at a time; pass `{ concurrency }` to either function, 1-32).
 
 ### Run it in a worker
 
