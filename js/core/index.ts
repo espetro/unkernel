@@ -36,7 +36,7 @@ export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
 // Tailscale: types only here; the client is imported on demand (its own chunk).
 export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
 export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
-export { wispBackend } from "./net-wisp.ts";
+export { parseWispServerList, wispBackend } from "./net-wisp.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
 export { fetchRoutes } from "./net-fetch.ts";
 export type { FetchRoute, FetchRoutesBackend, FetchRoutesOptions } from "./net-fetch.ts";

@@ -230,7 +230,7 @@
 //                                      package, pinned download and command, and run it in the
 //                                      guest only once confirmed (try.ts, js/core/try-spec.ts)
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
-import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, parseWispServerList, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
 
@@ -717,7 +717,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 	const append = params.get("append");
 	const root = params.get("root") === "initramfs" ? "initramfs" : null;
 	const wispParam = params.get("wisp");
-	const wisp = wispParam && wispParam !== "0" ? wispParam.split(",").map((s) => s.trim()).filter(Boolean) : null;
+	const wisp = wispParam && wispParam !== "0" ? parseWispServerList(wispParam) : null;
 	// Worker mode by default where shared memory works (input and frames then
 	// skip the worker's message queue); a default worker that failed to start
 	// falls back to the page's thread for one load (boot.ts bootUpOnce()).

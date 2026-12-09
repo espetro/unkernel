@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
 	collectCliSnapshotChunkGarbage, decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend, checkForUpdate, defaultCacheDir,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, parseWispServerList, wispBackend, checkForUpdate, defaultCacheDir,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -56,7 +56,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
          [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
          [--data-chunk-store-sigv4 REGION (--data-chunk-store-sigv4-credentials-file FILE |
            --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV)]]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL[,URL...]] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -183,7 +183,7 @@ values, cross the worker boundary.
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
---net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+--net-wisp URL[,URL...] sends the guest's TCP and UDP through Wisp server(s) instead; several are raced and the fastest handshake wins.
 unkernel wisp-server runs a local Wisp server for browser instances; it prints
 a tokenized ws://127.0.0.1 URL and forwards TCP and UDP through this machine
 until Ctrl-C. Anyone with the URL can use this machine's network while the
@@ -989,7 +989,12 @@ if (dataPath) {
 }
 
 const log = (m: string) => process.stderr.write(m + "\n");
-const wisp = opt("net-wisp");
+const wispArg = opt("net-wisp");
+const wispServers = wispArg === undefined ? undefined : parseWispServerList(wispArg);
+if (wispArg !== undefined && !wispServers?.length) {
+	process.stderr.write("[host] --net-wisp needs at least one URL\n");
+	process.exit(1);
+}
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
@@ -1010,11 +1015,11 @@ const onTailscale = (e: TailscaleEvent) => {
 };
 // With --worker (or --tailscale-*) the network is a spec.
 const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, tailscale }
+	? { kind: "net", backend: wispServers ? { kind: "wisp", servers: wispServers } : { kind: "direct" }, hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, tailscale }
 	: undefined;
 const net = !useNet || netSpec ? undefined : new NetStack({
-	backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
-	hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, log,
+	backend: wispServers ? wispBackend(wispServers, { log }) : directBackend(),
+	hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, log,
 });
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
