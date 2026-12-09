@@ -24,6 +24,8 @@ export { SigV4RequestSigner, sigV4Fetch } from "./sigv4.ts";
 export type { HttpChunkStoreBackendOptions, HttpChunkStoreFetch, HttpChunkStoreHeaders } from "./chunk-store-http.ts";
 export type { SigV4SignerOptions } from "./sigv4.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
+export { ManualSandboxProvider, MemorySandboxInstance, RoutedSandboxInstance, SANDBOX_CAPABILITY, SANDBOX_SCHEMA_VERSION, SandboxClosedError, SandboxPlacementError, SandboxRouter, SandboxUnsupportedError, UnkernelSandboxProvider } from "./sandbox.ts";
+export type { SandboxAuditEvent, SandboxExecRequest, SandboxExecResult, SandboxInstance, SandboxOperation, SandboxPlacement, SandboxPlacementMode, SandboxProvider, SandboxSnapshotReference, SandboxStartRequest, UnkernelSandboxKernel } from "./sandbox.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
 export { offlineBackend } from "./net-offline.ts";
