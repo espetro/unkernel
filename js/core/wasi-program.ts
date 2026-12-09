@@ -99,6 +99,39 @@ const R_SHUTDOWN = 42;
 const R_SPAWN = 43;
 const R_ALLOCATE = 44;
 
+/**
+ * Stable host-side WASI failure codes. They are part of the text kwwasi
+ * writes to stderr (`kwwasi: CODE: detail`) and of the owner's structured
+ * counters, so operators and agents do not have to match unstable prose.
+ */
+export const WASI_FAILURE = {
+	StartInvalid: "KWASI_START_INVALID",
+	ThreadOrphan: "KWASI_THREAD_ORPHAN",
+	ProtocolVersion: "KWASI_PROTOCOL_VERSION",
+	ModuleTooLarge: "KWASI_MODULE_TOO_LARGE",
+	ModuleMissing: "KWASI_MODULE_MISSING",
+	ModuleInvalid: "KWASI_MODULE_INVALID",
+	ImportUnsupported: "KWASI_IMPORT_UNSUPPORTED",
+	StartMissing: "KWASI_START_MISSING",
+	Memory64Unsupported: "KWASI_MEMORY64_UNSUPPORTED",
+	MemoryUnsupported: "KWASI_MEMORY_UNSUPPORTED",
+	ThreadsMemoryMissing: "KWASI_THREADS_MEMORY_MISSING",
+	ThreadStartMissing: "KWASI_THREAD_START_MISSING",
+	SharedMemoryUnavailable: "KWASI_SHARED_MEMORY_UNAVAILABLE",
+	SharedMemoryCreateFailed: "KWASI_SHARED_MEMORY_CREATE_FAILED",
+	WorkerStartFailed: "KWASI_WORKER_START_FAILED",
+	WorkerEnded: "KWASI_WORKER_ENDED",
+	InstantiateFailed: "KWASI_INSTANTIATE_FAILED",
+	MemoryExportMissing: "KWASI_MEMORY_EXPORT_MISSING",
+	Trap: "KWASI_TRAP",
+} as const;
+export type WasiFailureCode = (typeof WASI_FAILURE)[keyof typeof WASI_FAILURE];
+
+/** Failure detail with its stable code in the machine-readable position after `kwwasi:`. */
+export function wasiFailureMessage(code: WasiFailureCode, detail: string): string {
+	return `${code}: ${detail}`;
+}
+
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
 /**
@@ -409,7 +442,7 @@ export type WasiFromProgram =
 	/** `at`: when the worker began to wait for it (hostClockNs()); `slept`: its sleeps' time so far (ns), for WasiExecStats.busyMs. */
 	| { t: "request"; frame: Uint8Array; at: bigint; slept: bigint }
 	/** The program ended: kwwasi exits with `code` and writes `msg` (if any) to stderr. `failed`: a trap or an error. */
-	| { t: "exit"; code: number; msg: string; failed: boolean }
+	| { t: "exit"; code: number; msg: string; failed: boolean; failure?: WasiFailureCode }
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
 	| { t: "log"; msg: string };
@@ -519,8 +552,8 @@ class Program {
 		Atomics.store(w, CH_WAITING, 0n);
 	}
 
-	#exit(code: number, msg = "", failed = false): void {
-		this.#port.post({ t: "exit", code, msg, failed });
+	#exit(code: number, msg = "", failed = false, failure?: WasiFailureCode): void {
+		this.#port.post({ t: "exit", code, msg, failed, ...(failure === undefined ? {} : { failure }) });
 	}
 
 	/**
@@ -547,11 +580,11 @@ class Program {
 			this.memory = start.memory ?? (start.memoryType && new WebAssembly.Memory(start.memoryType));
 			instance = await WebAssembly.instantiate(module, this.imports(module));
 		} catch (e) {
-			return this.#exit(126, `kwwasi: ${name}: ${(e as Error)?.message ?? e}`);
+			return this.#exit(126, `kwwasi: ${wasiFailureMessage(WASI_FAILURE.InstantiateFailed, `${name}: ${(e as Error)?.message ?? e}`)}`, true, WASI_FAILURE.InstantiateFailed);
 		}
 		if (!this.memory) {
 			const memory = instance.exports.memory;
-			if (!(memory instanceof WebAssembly.Memory)) return this.#exit(126, `kwwasi: ${name}: exports no memory`);
+			if (!(memory instanceof WebAssembly.Memory)) return this.#exit(126, `kwwasi: ${wasiFailureMessage(WASI_FAILURE.MemoryExportMissing, `${name}: exports no memory`)}`, true, WASI_FAILURE.MemoryExportMissing);
 			this.memory = memory;
 		}
 		try {
@@ -569,7 +602,7 @@ class Program {
 		} catch (e) {
 			if (e instanceof ProcExit) return this.#exit(e.code);
 			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
-			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
+			this.#exit(134, `kwwasi: ${wasiFailureMessage(WASI_FAILURE.Trap, `${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`)}`, true, WASI_FAILURE.Trap);
 		}
 	}
 

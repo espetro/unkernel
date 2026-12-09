@@ -61,7 +61,7 @@ import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
 	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, H_CPU, hostClockNs, OP_DATA, OP_END,
 	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
-	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram, WASI_FAILURE, wasiFailureMessage, type WasiFailureCode,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
@@ -113,6 +113,9 @@ export interface WasiExecStats {
 	started: number;
 	running: number;
 	failed: number;
+	/** Programs refused before a worker started, and every stable failure code seen (including runtime failures). */
+	rejected: number;
+	failureCodes: Partial<Record<WasiFailureCode, number>>;
 	/** wasi-threads threads running now (besides their programs' own). */
 	threads: number;
 	/** Requests made to kwwasi. */
@@ -120,6 +123,12 @@ export interface WasiExecStats {
 	/** Modules kwwasi sent (it sends none the host has), and compiled modules kept. */
 	received: number;
 	cached: number;
+	/** Settled module-identity lookups and hits (a hit needs no module bytes from kwwasi). */
+	moduleLookups: number;
+	moduleHits: number;
+	/** compile() calls after module bytes arrived, and hits of the same bytes already compiled. */
+	compileLookups: number;
+	compileHits: number;
 	/** Worker threads alive (running a program or idle), and the idle ones. */
 	workers: number;
 	idle: number;
@@ -228,7 +237,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const maxModule = opts.maxModuleBytes ?? 256 << 20;
 	const busy = new Busy();
 	const stats: WasiExecStats = {
-		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
+		started: 0, running: 0, threads: 0, failed: 0, rejected: 0, failureCodes: {}, requests: 0, received: 0, cached: 0, moduleLookups: 0, moduleHits: 0, compileLookups: 0, compileHits: 0, workers: 0, idle: 0, channels: 0,
 		get busyMs() { return busy.ms(); },
 	};
 	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
@@ -280,6 +289,11 @@ interface RunContext {
 	programs: Map<string, Program>;
 	/** The best guest-minus-host monotonic offset of recent STARTs (programClock()). */
 	clockBest?: { offset: bigint; at: bigint };
+}
+
+function countWasiFailure(stats: WasiExecStats, code: WasiFailureCode, rejected = false): void {
+	stats.failureCodes[code] = (stats.failureCodes[code] ?? 0) + 1;
+	if (rejected) stats.rejected++;
 }
 
 /** How long the best START's clock offset is kept (ns; programClock()). */
@@ -397,7 +411,8 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
  * Bounded by count and bytes, least recently used first; at most
  * ID_LIMIT identities.
  */
-class ModuleCache {
+/** @internal Exported for focused unit tests; not part of the package entrypoints. */
+export class ModuleCache {
 	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
 	#bytes = 0;
 	#ids = new Map<string, Promise<string | undefined>>();
@@ -421,6 +436,7 @@ class ModuleCache {
 	 * for that one.
 	 */
 	async acquire(id: string): Promise<{ module: Compiled } | { claim: (key: string | undefined) => void }> {
+		this.#stats.moduleLookups++;
 		for (;;) {
 			const p = this.#ids.get(id);
 			if (!p) {
@@ -443,7 +459,10 @@ class ModuleCache {
 			const key = await p;
 			const e = key ? this.#touch(key) : undefined;
 			const module = e && (await e.module.catch(() => undefined));
-			if (module) return { module };
+			if (module) {
+				this.#stats.moduleHits++;
+				return { module };
+			}
 			if (this.#ids.get(id) === p) this.#ids.delete(id);
 		}
 	}
@@ -459,12 +478,16 @@ class ModuleCache {
 
 	/** Compile `bytes`, or share the module compiled from the same bytes. */
 	async compile(bytes: Uint8Array): Promise<{ key: string; module: Promise<Compiled> }> {
+		this.#stats.compileLookups++;
 		const subtle = globalThis.crypto?.subtle;
 		const key = subtle
 			? Array.from(new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource)), (b) => b.toString(16).padStart(2, "0")).join("")
 			: `#${++this.#serial}`;
 		const had = this.#touch(key);
-		if (had) return { key, module: had.module };
+		if (had) {
+			this.#stats.compileHits++;
+			return { key, module: had.module };
+		}
 		let memory: MemoryImport | undefined;
 		try {
 			memory = importedMemory(bytes);
@@ -530,11 +553,15 @@ async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
 	if ((op !== OP_START && op !== OP_THREAD) || len > MAX_FRAME) {
+		countWasiFailure(ctx.stats, WASI_FAILURE.StartInvalid);
 		ctx.log(`[wasi] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
 	const payload = await reader.exact(len);
-	if (!payload) return conn.reset();
+	if (!payload) {
+		countWasiFailure(ctx.stats, WASI_FAILURE.StartInvalid);
+		return conn.reset();
+	}
 	return op === OP_START ? runProgram(conn, reader, payload, ctx) : attachThread(conn, reader, payload, ctx);
 }
 
@@ -545,6 +572,7 @@ function attachThread(conn: VsockConnection, reader: ByteReader, t: Uint8Array, 
 		? ctx.programs.get(hex(t.subarray(4, 4 + WASI_TOKEN_BYTES)))
 		: undefined;
 	if (!prog || prog.ended) {
+		countWasiFailure(ctx.stats, WASI_FAILURE.ThreadOrphan);
 		ctx.log("[wasi] a thread of no running program; connection reset");
 		return conn.reset();
 	}
@@ -559,6 +587,10 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	const host = hostClockNs();
 	let prog: Program | undefined;
 	const link = new Link(conn, reader, ctx, "", () => prog?.end());
+	const reject = (code: WasiFailureCode, detail: string): void => {
+		countWasiFailure(ctx.stats, code, true);
+		link.exit(126, `kwwasi: ${wasiFailureMessage(code, detail)}`);
+	};
 	const sv = view(start);
 	let at = 0;
 	const u32 = () => {
@@ -577,7 +609,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	try {
 		const version = u32();
 		if (version !== WASI_PROTOCOL_VERSION)
-			return link.exit(126, `kwwasi: protocol version ${version}, the host speaks ${WASI_PROTOCOL_VERSION}`);
+			return reject(WASI_FAILURE.ProtocolVersion, `protocol version ${version}, the host speaks ${WASI_PROTOCOL_VERSION}`);
 		const argc = u32(), envc = u32(), npre = u32();
 		identity = start.slice(at, at + IDENTITY);
 		size = Number(sv.getBigUint64(at, true));
@@ -592,12 +624,13 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			preopens.push([fd, str()]);
 		}
 	} catch (e) {
+		countWasiFailure(ctx.stats, WASI_FAILURE.StartInvalid);
 		ctx.log(`[wasi] bad START frame: ${(e as Error).message}`);
 		return conn.reset();
 	}
 	const name = utf8d.decode(args[0] ?? new Uint8Array());
 	link.name = name;
-	if (size > ctx.maxModule) return link.exit(126, `kwwasi: ${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
+	if (size > ctx.maxModule) return reject(WASI_FAILURE.ModuleTooLarge, `${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
 
 	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD).
 	const token = new Uint8Array(WASI_TOKEN_BYTES);
@@ -614,6 +647,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			link.send(new Enc().u32(1).bytes(token).frame(OP_MODULE));
 			const bytes = await receiveModule(reader, size, identity);
 			if (!bytes) {
+				countWasiFailure(ctx.stats, WASI_FAILURE.ModuleMissing, true);
 				ctx.log(`[wasi] ${name}: kwwasi did not send the module; connection reset`);
 				return conn.reset();
 			}
@@ -622,7 +656,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			try {
 				compiled = await c.module;
 			} catch (e) {
-				return link.exit(126, `kwwasi: ${name}: not a valid WebAssembly module: ${(e as Error).message}`);
+				return reject(WASI_FAILURE.ModuleInvalid, `${name}: not a valid WebAssembly module: ${(e as Error).message}`);
 			}
 			if (bytes.same) key = c.key;
 		} finally {
@@ -636,22 +670,22 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
 		else {
-			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ` +
+			return reject(WASI_FAILURE.ImportUnsupported, `${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ` +
 				"and for wasi-threads wasi.thread-spawn and env.memory, are provided");
 		}
 	}
 	const exports = WebAssembly.Module.exports(module);
 	const hasStart = exports.some((e) => e.name === "_start" && e.kind === "function");
-	if (!hasStart) return link.exit(126, `kwwasi: ${name}: no _start export (not a WASI command)`);
-	if (compiled.memory?.own) return link.exit(126, `kwwasi: ${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
+	if (!hasStart) return reject(WASI_FAILURE.StartMissing, `${name}: no _start export (not a WASI command)`);
+	if (compiled.memory?.own) return reject(WASI_FAILURE.Memory64Unsupported, `${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
 	const mem = memoryImport ? compiled.memory : undefined;
-	if (memoryImport && (!mem || mem.memory64)) return link.exit(126, `kwwasi: ${name}: imports a memory this host cannot make (${mem ? "64-bit" : "unreadable limits"})`);
-	if (threads && !mem?.shared) return link.exit(126, `kwwasi: ${name}: imports wasi.thread-spawn but no shared env.memory (wasi-threads needs one)`);
+	if (memoryImport && (!mem || mem.memory64)) return reject(mem?.memory64 ? WASI_FAILURE.Memory64Unsupported : WASI_FAILURE.MemoryUnsupported, `${name}: imports a memory this host cannot make (${mem ? "64-bit" : "unreadable limits"})`);
+	if (threads && !mem?.shared) return reject(WASI_FAILURE.ThreadsMemoryMissing, `${name}: imports wasi.thread-spawn but no shared env.memory (wasi-threads needs one)`);
 	if (threads && !exports.some((e) => e.name === "wasi_thread_start" && e.kind === "function"))
-		return link.exit(126, `kwwasi: ${name}: imports wasi.thread-spawn but exports no wasi_thread_start`);
+		return reject(WASI_FAILURE.ThreadStartMissing, `${name}: imports wasi.thread-spawn but exports no wasi_thread_start`);
 	// Threads share their memory and block on their own channels: SharedArrayBuffer, so the shared path only.
 	if (mem?.shared && !ctx.shared) {
-		return link.exit(126, `kwwasi: ${name}: ${threads ? "a wasi-threads module" : "a module with a shared memory"} needs SharedArrayBuffer ` +
+		return reject(WASI_FAILURE.SharedMemoryUnavailable, `${name}: ${threads ? "a wasi-threads module" : "a module with a shared memory"} needs SharedArrayBuffer ` +
 			"(Node, or a cross-origin isolated page), and this host passes requests as messages");
 	}
 	let memory: WebAssembly.Memory | undefined;
@@ -659,7 +693,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		try {
 			memory = new WebAssembly.Memory({ initial: mem.initial, maximum: mem.maximum, shared: true } as WebAssembly.MemoryDescriptor);
 		} catch (e) {
-			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
+			return reject(WASI_FAILURE.SharedMemoryCreateFailed, `${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
 		}
 	}
 	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock }, memory);
@@ -967,7 +1001,8 @@ class Program {
 		try {
 			worker = ctx.pool.take();
 		} catch (e) {
-			const msg = `kwwasi: ${this.name}: cannot start a worker: ${(e as Error)?.message ?? e}`;
+			countWasiFailure(ctx.stats, WASI_FAILURE.WorkerStartFailed, !thread);
+			const msg = `kwwasi: ${wasiFailureMessage(WASI_FAILURE.WorkerStartFailed, `${this.name}: cannot start a worker: ${(e as Error)?.message ?? e}`)}`;
 			if (thread) {
 				link.conn.reset();
 				this.end({ code: 126, msg });
@@ -998,6 +1033,7 @@ class Program {
 					link.queue(m.frame, (body) => worker.ep.post({ t: "reply", body }, [body.buffer as ArrayBuffer]), m.at, m.slept);
 				} else if (m.t === "exit") {
 					link.busyEnd();
+					if (m.failure) countWasiFailure(ctx.stats, m.failure);
 					if (m.failed) ctx.stats.failed++;
 					link.after(() => this.end({ code: m.code, msg: m.msg }, worker));
 				} else if (m.t === "done") {
@@ -1009,7 +1045,8 @@ class Program {
 			gone: (e) => {
 				if (this.ended) return;
 				ctx.stats.failed++;
-				this.end({ code: 134, msg: `kwwasi: ${this.name}: ${e ? (e as Error)?.message ?? e : "its worker ended"}` });
+				countWasiFailure(ctx.stats, WASI_FAILURE.WorkerEnded);
+				this.end({ code: 134, msg: `kwwasi: ${wasiFailureMessage(WASI_FAILURE.WorkerEnded, `${this.name}: ${e ? (e as Error)?.message ?? e : "its worker ended"}`)}` });
 			},
 		};
 		void link.conn.closed.then(() => {
