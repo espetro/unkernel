@@ -66,7 +66,7 @@
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
     "test:distro-fetch": "node --test test/distro-fetch.test.ts",
-    "test:shim": "node --test test/shim-download-retry.test.ts",
+    "test:shim": "node --test test/shim-download-retry.test.ts test/shim-mirror-fallback.test.ts",
     "test:gl-gpu": "node --test test/gl-gpu.test.ts",
     "test:vk": "node --test test/vk.test.ts",
     "test:va": "node --test test/va.test.ts test/va-h264.test.ts test/va-decoders.test.ts test/va-av1.test.ts test/va-frames.test.ts test/va-enc.test.ts test/va-camera.test.ts",
