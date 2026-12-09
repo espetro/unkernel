@@ -686,6 +686,31 @@ it is killed. What the function returns ends it: nothing or a number is
 its exit status, a string or bytes go to its stdout, `{ signal: "TERM" }`
 kills it, and a throw prints the message and exits 1.
 
+On Node, `hostNodeCommand()` runs Node.js scripts on the host through a
+workspace mounted into the guest. This is explicit acceleration for trusted
+code, not sandboxed guest Node.js: the process is the host user's process,
+with the host filesystem and network. Mount the same directory with
+`nodeFs()` so relative paths and ordinary file arguments mean the same files
+on both sides:
+
+```js
+import { createKernel, hostNodeCommand, nodeFs } from "unkernel";
+
+const hostRoot = "/absolute/path/to/workspace";
+const vm = await createKernel({
+  mounts: { "/workspace": nodeFs(hostRoot) },
+  commands: { node: hostNodeCommand({ guestRoot: "/workspace", hostRoot }) },
+});
+await vm.exec("node", ["server.js"], { cwd: "/workspace" });
+```
+
+The working directory must be under `guestRoot`. Absolute arguments under it
+are rewritten to `hostRoot`; absolute arguments outside it are rejected.
+The host process gets the guest environment, not this process's environment,
+unless `inheritEnv: true` is explicit. The guest's emulated Node.js remains
+the compatible fallback for arbitrary filesystem, network and process
+behavior.
+
 ### Mount host files
 
 ```js

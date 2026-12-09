@@ -51,7 +51,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:net && pnpm test:host-jobs && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:net && pnpm test:host-jobs && pnpm test:tty && pnpm test:host-node && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:update-check": "node --test test/update-check.test.ts",
     "test:try-spec": "node --test test/try-spec.test.ts",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
@@ -94,6 +94,7 @@
     "start:web": "pnpm -C web start",
     "typecheck:web": "pnpm -C web typecheck",
     "test:web": "node web/test/headless.mjs",
+    "test:host-node": "node --test test/host-node-command.test.ts",
     "bench:chunk-store-s3": "node test/chunk-store-s3-bench.ts",
     "bench:node-runtime": "node test/node-runtime-bench.ts",
     "bench:curl-runtime": "node test/curl-runtime-bench.ts"
