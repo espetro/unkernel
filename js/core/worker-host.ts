@@ -88,10 +88,18 @@ function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], Arra
 			transfer.push(copy.buffer);
 			return { ...s, template: copy };
 		}
-		if (s.kind === "http" && !hasScheme(s.url)) {
-			const url = platform.absoluteUrl?.(s.url);
-			if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${s.url} for the worker`);
-			return { ...s, url };
+		if (s.kind === "http") {
+			const absolute = (part: string) => {
+				if (hasScheme(part)) return part;
+				const url = platform.absoluteUrl?.(part);
+				if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${part} for the worker`);
+				return url;
+			};
+			return {
+				...s,
+				...(s.url ? { url: absolute(s.url) } : {}),
+				...(s.parts ? { parts: s.parts.map(absolute) } : {}),
+			};
 		}
 		return { ...s };
 	});

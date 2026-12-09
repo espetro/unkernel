@@ -10,7 +10,7 @@ export { SNAPSHOT_PROVENANCE_SCHEMA_VERSION, SnapshotProvenanceError, createSnap
 export type { SnapshotProvenance } from "./snapshot-provenance.ts";
 export { readSnapshotChunks, validateSnapshotChunkManifest, writeSnapshotChunks } from "./chunk-store-snapshot.ts";
 export type { SnapshotChunkManifest, SnapshotChunkManifestChunk, SnapshotChunkIoOptions, SnapshotChunkWriteResult, SnapshotChunkWriteStats } from "./chunk-store-snapshot.ts";
-export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";
+export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, HttpPartsBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";
 export type { BlockDevice, BlockStats, CowDiskOptions, CowDiskStats, DiskBase, DiskSnapshotState, DistroHeader, HttpBaseOptions, HttpBaseStats, MaybePromise, OverlayStore, StoreIndex } from "./block.ts";
 export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
 export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeader, OpfsSyncFile } from "./opfs-disk.ts";

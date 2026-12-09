@@ -15,17 +15,17 @@
 // passes mode "snapshot" when another tab holds it (IndexedDB only; with
 // OPFS it attaches no data disk then).
 
-import { BaseDisk, CowDisk, HttpBase } from "../core/block.ts";
+import { BaseDisk, CowDisk } from "../core/block.ts";
 import { bundledBoot } from "../core/kernel.ts";
-import { coreDevices, extendDevices, type DataDiskSpec, type DeviceContext, type DeviceRegistry, type HttpDiskSpec } from "../core/devices.ts";
+import { coreDevices, extendDevices, openHttpDiskBase, type DataDiskSpec, type DeviceContext, type DeviceRegistry, type HttpDiskSpec } from "../core/devices.ts";
 import { IdbStore, openDataDisk } from "./disk.ts";
 
 export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
 			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, log: ctx.log };
-			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
-			const base = await HttpBase.open(spec.url, opts);
+			if (spec.readOnly) return new BaseDisk(await openHttpDiskBase(spec, { ...opts, strict: true }));
+			const base = await openHttpDiskBase(spec, opts);
 			const store = spec.persist && typeof indexedDB !== "undefined" ? new IdbStore(spec.persist, { log: ctx.log }) : null;
 			return new CowDisk(base, { store, log: ctx.log, onError: (e) => ctx.onDiskError(ctx.index, e) }).open({ onMismatch: "clear" });
 		},

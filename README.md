@@ -1033,7 +1033,7 @@ const vm = await createKernel({
 
 The kernel runs in a worker thread or Web Worker, with the same API. Disks
 and network specs are given as plain data, which the worker builds: `{ kind:
-"file", path }` on Node, `{ kind: "http", url }` and `{ kind: "data",
+"file", path }` on Node, `{ kind: "http", url }` (or `parts` with `partSize`) and `{ kind: "data",
 template: "bundled" }` in browsers; network backends are `{ kind:
 "direct" }` on Node, `{ kind: "offline" }`, or `{ kind: "wisp", servers }`.
 A custom NetBackend object works too: it stays on the calling thread and is

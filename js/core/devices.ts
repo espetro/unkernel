@@ -35,7 +35,7 @@
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
-import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
+import { BaseDisk, CowDisk, F_RO, HttpBase, HttpPartsBase, type BlockDevice, type CowDiskStats, type DiskBase, type HttpBaseOptions } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
@@ -73,8 +73,12 @@ export interface FileDiskSpec extends SpecCommon {
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
 export interface HttpDiskSpec extends SpecCommon {
 	kind: "http";
-	/** An absolute URL (a relative one is resolved against the page before it crosses to a worker). */
-	url: string;
+	/** An absolute URL (a relative one is resolved against the page before it crosses to a worker). Exactly one of `url` or `parts`. */
+	url?: string;
+	/** Ordered fixed-size files making one image, for static hosts with per-file size limits. Requires `partSize`; the last part may be shorter. */
+	parts?: string[];
+	/** Bytes in every part except perhaps the last when `parts` is used. */
+	partSize?: number;
 	chunkSize?: number;
 	/** Browsers: keep the overlay in IndexedDB under this name (openHttpDisk's `name`); else it is in memory. */
 	persist?: string;
@@ -262,13 +266,24 @@ export interface DeviceRegistry {
 	backends: Record<string, (spec: never, ctx: DeviceContext) => NetBackend>;
 }
 
+/** Open the single or multipart HTTP base described by a spec, validating its shape once for every platform registry. */
+export async function openHttpDiskBase(spec: HttpDiskSpec, opts: HttpBaseOptions = {}): Promise<DiskBase> {
+	if (spec.parts !== undefined) {
+		if (spec.url !== undefined) throw new BootError("support", 'disk "http": use exactly one of url or parts');
+		if (spec.partSize === undefined) throw new BootError("support", 'disk "http": parts requires partSize');
+		return HttpPartsBase.open(spec.parts, spec.partSize, opts);
+	}
+	if (!spec.url) throw new BootError("support", 'disk "http": url is required');
+	return HttpBase.open(spec.url, opts);
+}
+
 /** The universal kinds: "http" disks with the overlay in memory, and Wisp. */
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
 			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, log: ctx.log };
-			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
-			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
+			if (spec.readOnly) return new BaseDisk(await openHttpDiskBase(spec, { ...opts, strict: true }));
+			return new CowDisk(await openHttpDiskBase(spec, opts), { log: ctx.log });
 		},
 	},
 	backends: {

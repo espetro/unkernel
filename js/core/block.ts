@@ -1162,6 +1162,12 @@ export interface HttpBaseOptions {
 	 */
 	readAhead?: number | false;
 	/**
+	 * @internal Bytes of the opening Range request. Composite images use one
+	 * byte for shards after the first: their first chunk is fetched only if
+	 * the logical image reads there. Default `chunkSize`.
+	 */
+	probeBytes?: number;
+	/**
 	 * Every range must come from the image open() saw: the same total size
 	 * and, when open() got one, the same ETag (or Last-Modified). A range of
 	 * a changed image then fails (EIO in the guest) instead of mixing two
@@ -1254,16 +1260,17 @@ export class HttpBase implements DiskBase {
 	 * prefetch, if any, starts (see HttpBaseOptions.prefetch), and the
 	 * background tier waits for its turn (HttpBaseOptions.background).
 	 */
-	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, log, probeBytes = chunkSize }: HttpBaseOptions = {}): Promise<HttpBase> {
+		if (!Number.isSafeInteger(probeBytes) || probeBytes <= 0 || probeBytes > chunkSize) throw new Error(`${url}: invalid probeBytes ${probeBytes}`);
 		// The one request that asks the server (a cached copy is revalidated):
 		// its validator is what every later, cached response is held to.
-		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
+		const r = await fetch(url, { headers: { range: `bytes=0-${probeBytes - 1}` }, cache: "no-cache" });
 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
 		if (r.status !== 206) {
 			void r.body?.cancel().catch(() => {});
 			throw new Error(`${url}: server does not support Range requests`);
 		}
-		const size = rangeSize(r, 0, chunkSize, url);
+		const size = rangeSize(r, 0, probeBytes, url);
 		const head = new Uint8Array(await r.arrayBuffer());
 		const b = new HttpBase();
 		b.url = url;
@@ -1287,6 +1294,11 @@ export class HttpBase implements DiskBase {
 			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
 		if (bg > n) void b.#background(n, bg, validator, boot);
 		return b;
+	}
+
+	/** @internal Warm [start, end) into this base's chunk cache for a composite multipart prefetch or background tier. */
+	warm(start: number, end: number, count: (n: number) => void): Promise<void> {
+		return this.#stream(start, end, this.#seen, "multipart prefetch", count);
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
@@ -1603,6 +1615,168 @@ export class HttpBase implements DiskBase {
 		} finally {
 			for (const c of [...settle.keys()]) done(c);
 		}
+	}
+}
+
+/**
+ * One logical HTTP image split into ordered fixed-size files. Each part is
+ * a strict HttpBase, so validators stay per file while the composite identity
+ * changes when any part changes. The first implementation opens all parts at
+ * once (one small Range probe per file); it is meant for a handful of large
+ * CDN/static-hosting files, not thousands of shards.
+ */
+export class HttpPartsBase implements DiskBase {
+	readonly parts: HttpBase[];
+	readonly partSize: number;
+	readonly size: number;
+	readonly identity: string;
+	/** The composite image's distro header, if its first bytes carry one. */
+	readonly header: DistroHeader | null;
+	#warmLogical: { from: number; to: number; go: () => void } | null = null;
+	#prefetchTarget = 0;
+	#backgroundTarget = 0;
+
+	private constructor(parts: HttpBase[], partSize: number) {
+		this.parts = parts;
+		this.partSize = partSize;
+		this.size = parts.reduce((n, part) => n + part.size, 0);
+		this.identity = `multipart ${parts.length} ${this.size}\n${parts.map((part) => part.identity).join("\n")}`;
+		const head = parts[0]?.chunks.get(0);
+		this.header = head ? readDistroHeader(head, this.size) : null;
+	}
+
+	static async open(urls: string[], partSize: number, opts: HttpBaseOptions = {}): Promise<HttpPartsBase> {
+		if (!urls.length) throw new Error("multipart HTTP disk: no parts");
+		if (!Number.isSafeInteger(partSize) || partSize <= 0) throw new Error(`multipart HTTP disk: invalid partSize ${partSize}`);
+		// A part's own distro header cannot describe the composite image. Open
+		// without per-part automatic prefetch/background, then apply the
+		// composite prefetch sequentially across shard boundaries.
+		const parts = await Promise.all(urls.map((url, i) => HttpBase.open(url, {
+			...opts,
+			...(i > 0 ? { probeBytes: 1 } : {}),
+			prefetch: false,
+			background: false,
+		})));
+		for (let i = 0; i < parts.length - 1; i++) {
+			if (parts[i]!.size !== partSize) throw new Error(`multipart HTTP disk: part ${i} is ${parts[i]!.size} bytes, partSize is ${partSize}`);
+		}
+		if (parts.at(-1)!.size > partSize) throw new Error(`multipart HTTP disk: last part is ${parts.at(-1)!.size} bytes, larger than partSize ${partSize}`);
+		const base = new HttpPartsBase(parts, partSize);
+		const n = opts.prefetch === false ? 0 : Math.min(base.size, Math.max(0, opts.prefetch ?? base.header?.prefetch ?? 0));
+		base.#prefetchTarget = n;
+		const boot = n > 0 ? base.#prefetchLogical(n) : Promise.resolve();
+		const bg = opts.background === false || (opts.prefetch === false && opts.background === undefined) ? 0
+			: Math.min(base.size, Math.max(0, opts.background ?? base.header?.background ?? 0));
+		base.#backgroundTarget = bg;
+		if (bg > n) void base.#backgroundLogical(n, bg, boot);
+		return base;
+	}
+
+	async #prefetchLogical(n: number): Promise<void> {
+		for (let i = 0; i < this.parts.length; i++) {
+			const end = Math.min(this.parts[i]!.size, n - i * this.partSize);
+			if (end <= 0) break;
+			const part = this.parts[i]!;
+			part.stats.prefetch = Math.min(part.size, Math.ceil(end / part.chunkSize) * part.chunkSize);
+			part.stats.prefetchState = "running";
+			try {
+				await part.warm(0, end, (k) => { part.stats.prefetchBytes += k; });
+				part.stats.prefetchState = "done";
+			} catch (e) {
+				part.stats.prefetchState = "failed";
+				part.log(`[host] ${part.url}: multipart prefetch failed (${(e as Error)?.message ?? e}); reading lazily`);
+				break;
+			}
+		}
+	}
+
+	async #backgroundLogical(from: number, to: number, boot: Promise<void>): Promise<void> {
+		for (const part of this.parts) if (part.stats.backgroundState === "none") part.stats.backgroundState = "waiting";
+		if ((globalThis as { navigator?: { connection?: { saveData?: boolean } } }).navigator?.connection?.saveData) {
+			for (const part of this.parts) part.stats.backgroundState = "skipped";
+			return;
+		}
+		await new Promise<void>((go) => { this.#warmLogical = { from, to, go }; });
+		await boot;
+		let failed = false;
+		for (let pos = from; pos < to && !failed;) {
+			const i = Math.floor(pos / this.partSize);
+			const part = this.parts[i]!;
+			const partEnd = Math.min(part.size, to - i * this.partSize);
+			const piece = part.maxChunks * part.chunkSize;
+			part.stats.background = Math.max(part.stats.background, Math.min(part.size, Math.ceil(partEnd / part.chunkSize) * part.chunkSize));
+			part.stats.backgroundState = "running";
+			try {
+				for (let a = Math.max(0, pos - i * this.partSize); a < partEnd; a += piece)
+					await part.warm(a, Math.min(partEnd, a + piece), (k) => { part.stats.backgroundBytes += k; });
+				if (part.stats.backgroundState === "running") part.stats.backgroundState = "done";
+				pos = i * this.partSize + partEnd;
+			} catch (e) {
+				part.stats.backgroundState = "failed";
+				part.log(`[host] ${part.url}: multipart background fetch failed (${(e as Error)?.message ?? e}); reading lazily`);
+				failed = true;
+			}
+		}
+		for (const part of this.parts) if (part.stats.backgroundState === "waiting") part.stats.backgroundState = "skipped";
+	}
+
+	/** Aggregate fetch counters of the parts. */
+	get stats(): HttpBaseStats {
+		const out: HttpBaseStats = {
+			requests: 0, bytes: 0, lazyRequests: 0, prefetch: 0, prefetchBytes: 0, prefetchState: "none",
+			background: 0, backgroundBytes: 0, backgroundState: "none", aheadRequests: 0, aheadBytes: 0,
+		};
+		for (const part of this.parts) {
+			const s = part.stats;
+			out.requests += s.requests;
+			out.bytes += s.bytes;
+			out.lazyRequests += s.lazyRequests;
+			out.prefetch += s.prefetch;
+			out.prefetchBytes += s.prefetchBytes;
+			out.background = Math.max(out.background, s.background);
+			out.backgroundBytes += s.backgroundBytes;
+			out.aheadRequests += s.aheadRequests;
+			out.aheadBytes += s.aheadBytes;
+			if (s.prefetchState === "failed") out.prefetchState = "failed";
+			else if (s.prefetchState === "running" && out.prefetchState !== "failed") out.prefetchState = "running";
+			else if (s.prefetchState === "done" && out.prefetchState === "none") out.prefetchState = "done";
+			if (s.backgroundState === "failed") out.backgroundState = "failed";
+			else if (s.backgroundState === "running" && out.backgroundState !== "failed") out.backgroundState = "running";
+			else if (s.backgroundState === "waiting" && out.backgroundState === "none") out.backgroundState = "waiting";
+			else if (s.backgroundState === "done" && out.backgroundState === "none") out.backgroundState = "done";
+			else if (s.backgroundState === "skipped" && out.backgroundState === "none") out.backgroundState = "skipped";
+		}
+		if (this.#prefetchTarget) out.prefetch = this.#prefetchTarget;
+		if (this.#backgroundTarget) out.background = this.#backgroundTarget;
+		return out;
+	}
+
+	read(off: number, len: number): MaybePromise<Uint8Array> {
+		if (len <= 0) return new Uint8Array(0);
+		const warm = this.#warmLogical;
+		if (warm && off < warm.to && off + len > warm.from) {
+			this.#warmLogical = null;
+			warm.go();
+		}
+		const first = Math.floor(off / this.partSize);
+		const last = Math.floor((off + len - 1) / this.partSize);
+		if (first === last) return this.parts[first]!.read(off - first * this.partSize, len);
+		const reads: Array<Uint8Array | Promise<Uint8Array>> = [];
+		const spans: Array<{ at: number }> = [];
+		for (let p = first; p <= last; p++) {
+			const partStart = p * this.partSize;
+			const start = Math.max(off, partStart);
+			const end = Math.min(off + len, partStart + this.partSize);
+			reads.push(this.parts[p]!.read(start - partStart, end - start));
+			spans.push({ at: start - off });
+		}
+		const assemble = (pieces: Uint8Array[]) => {
+			const out = new Uint8Array(len);
+			for (let i = 0; i < pieces.length; i++) out.set(pieces[i]!, spans[i]!.at);
+			return out;
+		};
+		if (reads.every((r) => !(r instanceof Promise))) return assemble(reads as Uint8Array[]);
+		return Promise.all(reads).then(assemble);
 	}
 }
 
