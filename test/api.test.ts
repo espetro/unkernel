@@ -25,7 +25,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { availableParallelism, tmpdir } from "node:os";
+import { availableParallelism, networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -1308,6 +1308,39 @@ console.log(stdout.trim());
 			vm.write("poweroff\n");
 			assert.equal((await vm.exited).code, 0);
 		});
+	});
+
+	test("worker mode: a local Wisp server carries a multi-MiB download intact", async (t) => {
+		const address = Object.values(networkInterfaces()).flat()
+			.find((item) => item && !item.internal && item.family === "IPv4")?.address;
+		if (!address) return t.skip("no non-loopback IPv4 address on this host");
+		const payload = Buffer.alloc(4 * 1024 * 1024);
+		for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + (i >> 8)) & 255;
+		const digest = createHash("sha256").update(payload).digest("hex");
+		const origin = createServer((_req, res) => {
+			res.writeHead(200, { "content-length": payload.length, "content-type": "application/octet-stream" });
+			res.end(payload);
+		});
+		await new Promise<void>((resolve) => origin.listen(0, address, resolve));
+		const originPort = (origin.address() as AddressInfo).port;
+		const server = await sdk.startWispServer({ token: "large-download-test" });
+		try {
+			const vm = await boot(t, { worker: true, log: () => {}, net: { kind: "net", backend: { kind: "wisp", servers: [server.url] } } });
+			const { s, waitFor } = screen(vm);
+			await waitFor(PROMPT);
+			const at = s.text.length;
+			vm.write(`/usr/lib/kw/net wait; wget -q -T 20 -O /tmp/wisp-large.bin http://${address}:${originPort}/payload && sha256sum /tmp/wisp-large.bin; echo wisp-large-rc=$?\n`);
+			await waitFor(/^wisp-large-rc=/m, at, 90000);
+			const output = s.text.slice(at);
+			assert.ok(output.includes(digest), output);
+			assert.ok(output.includes("wisp-large-rc=0"), output);
+			vm.write("poweroff\n");
+			assert.equal((await vm.exited).code, 0);
+		} finally {
+			origin.closeAllConnections();
+			await new Promise<void>((resolve) => origin.close(() => resolve()));
+			await server.close();
+		}
 	});
 
 	for (const { worker, name } of MODES) test(`Wisp networking through UNKERNEL_TEST_WISP (${name})`, { skip: !process.env.UNKERNEL_TEST_WISP && "set UNKERNEL_TEST_WISP=wss://... (needs internet)" }, async (t) => {
