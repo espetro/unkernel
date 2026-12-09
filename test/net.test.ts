@@ -12,7 +12,7 @@ import dgram from "node:dgram";
 import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
 import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
-import { wispBackend } from "../js/core/net-wisp.ts";
+import { parseWispServerList, wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
@@ -448,6 +448,11 @@ test("Wisp backend races several servers: a silent one loses", async () => {
 		silent.closeAllConnections();
 		silent.close();
 	}
+});
+
+test("parseWispServerList trims comma-separated endpoints and drops empty entries", () => {
+	assert.deepEqual(parseWispServerList("wss://a.example/, wss://b.example/,,wss://c.example/"), ["wss://a.example/", "wss://b.example/", "wss://c.example/"]);
+	assert.deepEqual(parseWispServerList(" , "), []);
 });
 
 test("Wisp backend: close() during the handshake gives up at once", async () => {

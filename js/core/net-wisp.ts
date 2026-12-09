@@ -30,6 +30,11 @@
 
 import { UDP_QUEUE, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramSocket } from "./net.ts";
 
+/** Parse a comma-separated Wisp server list, as accepted by the CLI and page settings. */
+export function parseWispServerList(value: string): string[] {
+	return value.split(",").map((server) => server.trim()).filter(Boolean);
+}
+
 export interface WispBackendOptions {
 	log?: (msg: string) => void;
 	/**
