@@ -91,7 +91,8 @@
     "typecheck:web": "pnpm -C web typecheck",
     "test:web": "node web/test/headless.mjs",
     "bench:chunk-store-s3": "node test/chunk-store-s3-bench.ts",
-    "bench:node-runtime": "node test/node-runtime-bench.ts"
+    "bench:node-runtime": "node test/node-runtime-bench.ts",
+    "bench:curl-runtime": "node test/curl-runtime-bench.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
