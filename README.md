@@ -163,6 +163,9 @@ Projects already shipping on unkernel include:
   Codex in a browser-tab Linux VM.
 - [unContainer](https://github.com/iddar/uncontainer) gives CI jobs and
   coding agents ephemeral or per-worktree Linux environments.
+- [LayerFS on unkernel](https://github.com/Ephemeral-AI-Lab/layerfs-unkernel)
+  serves versioned writable Workspaces to a browser-hosted Linux guest through
+  FUSE, with LayerFS running as browser wasm and state in OPFS.
 - [hermes-unkernel-plugin](https://github.com/khayyamsaleem/hermes-unkernel-plugin)
   runs Hermes Agent terminal, file and code-execution tools in an unkernel
   guest.
