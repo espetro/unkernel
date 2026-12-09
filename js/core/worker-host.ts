@@ -5,7 +5,8 @@
 // proxy the console, sync, stop, stats, the disks' state, the display,
 // evdev and sound over messages (worker-protocol.ts; the devices' owner
 // side is worker-devices.ts). Disks and the network cross as specs
-// (devices.ts) and are built in the worker. The kernel's memory is not shared;
+// (devices.ts) and are built in the worker; a custom NetBackend instead stays
+// here and is proxied (net-proxy.ts). The kernel's memory is not shared;
 // everything is copied or transferred, except that where SharedArrayBuffer can
 // be posted (Node; cross-origin isolated pages) console and evdev input,
 // frames, shm reads and vsock packets for the guest use the shared transport
@@ -49,11 +50,13 @@ import { createSoundInRing } from "./sound-in-ring.ts";
 import { ConsoleOutput, errorText } from "./output.ts";
 import { SHARED_SNAPSHOT_BYTES, SnapshotCommitError, newSnapshotMemory, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotTransfer, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, WorkerSource } from "./worker-protocol.ts";
+import type { NetBackend } from "./net.ts";
+import { serveNetBackend, type NetBackendServer } from "./net-proxy.ts";
 
 /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
 const STOP_GRACE_MS = 12000;
 const SPEC_HINT = 'pass a spec instead: { kind: "file", path } on Node, { kind: "data", template: "bundled" } or { kind: "http", url } in browsers';
-const NET_HINT = 'pass a spec instead: { kind: "net", backend: { kind: "direct" } } on Node, { kind: "net", backend: { kind: "offline" } }, or { kind: "net", backend: { kind: "wisp", servers } }';
+const NET_HINT = 'pass a NetBackend object (it then runs on this thread), or a spec: { kind: "net", backend: { kind: "direct" } } on Node, { kind: "net", backend: { kind: "offline" } }, or { kind: "net", backend: { kind: "wisp", servers } }';
 const STATS_INTERVAL_MS = 500;
 /** Packets for the guest whose connection a snapshot's commit can tell (more on the way than this fails it). */
 const VSOCK_SENT_RING = 8192;
@@ -68,8 +71,10 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 	const d = opts.distro;
 	if (d !== undefined && typeof d !== "string" && !(d instanceof URL) && !isDiskSpec(d))
 		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url })`);
-	if (opts.net && !isNetSpec(opts.net))
-		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
+	if (opts.net && !isNetSpec(opts.net) && !isNetBackendObject(opts.net))
+		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice object, which cannot cross to the worker; ${NET_HINT}`);
+	if (isNetSpec(opts.net) && opts.net.backend.kind === "owner")
+		throw new BootError("support", `createKernel({ worker: true }): net backend "owner" is internal; pass the NetBackend object itself`);
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
 }
@@ -147,6 +152,10 @@ function displayNow(opt: DisplayOption | undefined, log: (msg: string) => void):
 	}
 }
 
+function isNetBackendObject(x: unknown): x is NetBackend {
+	return typeof x === "object" && x !== null && typeof (x as NetBackend).connect === "function" && typeof (x as NetBackend).lookup === "function";
+}
+
 /** The options WorkerKernel takes over from createKernel(). */
 export interface WorkerKernelOptions {
 	onOutput?: (bytes: Uint8Array) => void;
@@ -154,6 +163,8 @@ export interface WorkerKernelOptions {
 	log: (msg: string) => void;
 	onDiskError?: (index: number, error: unknown) => void;
 	onNetPolicyAudit?: (event: NetPolicyAuditEvent) => void;
+	/** @internal createKernel's custom NetBackend, kept on this owner thread and proxied to the worker (net-proxy.ts). */
+	netBackend?: NetBackend;
 	display?: DisplayOption;
 	onDisplay?: (mode: DisplayMode | null) => void;
 	onInput?: (state: InputState) => void;
@@ -270,6 +281,7 @@ export class WorkerKernel implements KernelHandle {
 	#serial: SerialHost | undefined;
 	#bluetooth: BluetoothHost | undefined;
 	#usb: UsbRemote | undefined;
+	#netServer: NetBackendServer | undefined;
 	#shmCalls = new Map<number, { resolve: (v: ShmCallResult) => void; reject: (e: Error) => void }>();
 	#nextShm = 1;
 	/** shm writes on their way: reads go as messages meanwhile, behind them. */
@@ -312,6 +324,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#onDisplay = opts.onDisplay;
 		this.#onInput = opts.onInput;
 		const post = (m: ToWorker, transfer?: ArrayBuffer[]) => { if (!this.#result) endpoint.post(m, transfer); };
+		if (opts.netBackend) this.#netServer = serveNetBackend(opts.netBackend, (event, transfer) => post({ t: "net-proxy-event", event }, transfer));
 		if (opts.shared) this.#shared = new SharedOwner(opts.shared, post);
 		if (opts.console) {
 			// Every CPU's console output, read here as it is written (console-ring.ts).
@@ -469,6 +482,9 @@ export class WorkerKernel implements KernelHandle {
 		}
 		case "net-policy-audit":
 			try { this.#onNetPolicyAudit?.(m.event); } catch {}
+			break;
+		case "net-proxy-command":
+			this.#netServer?.handle(m.command);
 			break;
 		case "disk-result": {
 			const op = this.#diskOps.get(m.id);
@@ -725,6 +741,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#serial?.shutdown();
 		this.#bluetooth?.shutdown();
 		this.#usb?.shutdown();
+		this.#netServer?.close();
 		if (!this.#isStarted) this.#rejectStarted(new BootError("boot", res.reason, { cause: res.error }));
 		this.#out.close();
 		// A sync still unanswered was not confirmed by a flush (the worker answers its own
@@ -1291,8 +1308,9 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const cameraCodecs = typeof opts.camera === "object" ? cameraSourceCodecs(opts.camera) : [];
 	const cameraChunks = shared && cameraCodecs.length ? createChunkRing() : undefined;
 	const endpoint = platform.spawnWorker!();
+	const netBackend = opts.net && isNetBackendObject(opts.net) ? opts.net : undefined;
 	const vm = new WorkerKernel(endpoint, {
-		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError, onNetPolicyAudit: opts.onNetPolicyAudit,
+		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError, onNetPolicyAudit: opts.onNetPolicyAudit, netBackend,
 		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
@@ -1333,8 +1351,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			: toWorkerDisks([typeof opts.distro === "string" || opts.distro instanceof URL
 				? distroSpecOf(opts.distro, platform.distroSpec) : readOnlySpec(opts.distro as DiskSpec)], platform)[0][0];
 		const [restore, restoreTransfer] = toWorkerRestore(opts.restore, !!opts.transferRestore);
-		// net.tailscale: the node runs here; the worker's NetStack passes its packets (attachTailscale()).
-		let net = opts.net as NetSpec | undefined;
+		// A custom backend stays here (net-proxy.ts); net.tailscale runs here too.
+		let net: NetSpec | undefined = netBackend
+			? { kind: "net", backend: { kind: "owner", udp: !!netBackend.udp, ping: !!netBackend.ping } }
+			: opts.net as NetSpec | undefined;
 		if (net?.tailscale) {
 			tailscale = await startTailscale(platform.tailscale, net.tailscale, opts.onTailscale, log);
 			net = { ...net };

@@ -44,14 +44,14 @@ export function udp(sport: number, dst: number, dport: number, payload: Uint8Arr
 }
 
 export function tcp(sport: number, dst: number, dport: number, seq: number, ack: number, flags: number,
-	payload = new Uint8Array(0), opts: number[] = []): Uint8Array {
+	payload = new Uint8Array(0), opts: number[] = [], src = GUEST): Uint8Array {
 	const hl = 20 + opts.length;
 	const t = new Uint8Array(hl + payload.length);
 	const dv = new DataView(t.buffer);
 	dv.setUint16(0, sport); dv.setUint16(2, dport); dv.setUint32(4, seq); dv.setUint32(8, ack);
 	t[12] = (hl / 4) << 4; t[13] = flags; dv.setUint16(14, 65535);
 	t.set(opts, 20); t.set(payload, hl);
-	return ipv4(6, GUEST, dst, t);
+	return ipv4(6, src, dst, t);
 }
 
 export interface Parsed {

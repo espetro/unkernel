@@ -30,6 +30,7 @@ import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
 import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
 import type { NetPolicyUpdateOptions, NetPolicyUpdateResult } from "./net-policy-declarative.ts";
+import type { NetProxyCommand, NetProxyEvent } from "./net-proxy.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -239,7 +240,9 @@ export type ToWorker =
 	/** The profile so far (KernelHandle.profile()); answered by "profile-result" with the same id. */
 	| { t: "profile"; id: number }
 	/** Replace the network spec's declarative policy (KernelHandle.updateNetPolicy()); answered by "net-policy-result". */
-	| { t: "net-policy-update"; id: number; spec: NetPolicySpec; opts?: NetPolicyUpdateOptions };
+	| { t: "net-policy-update"; id: number; spec: NetPolicySpec; opts?: NetPolicyUpdateOptions }
+	/** Owner-hosted custom NetBackend: an event or answer for the worker's proxy (net-proxy.ts; data transferred). */
+	| { t: "net-proxy-event"; event: NetProxyEvent };
 
 /** Worker -> owner. Output, log and progress keep their order relative to "started" and "exit". */
 export type FromWorker =
@@ -256,6 +259,8 @@ export type FromWorker =
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
 	/** A declarative network policy audit event (NetSpec.policy). */
 	| { t: "net-policy-audit"; event: NetPolicyAuditEvent }
+	/** Owner-hosted custom NetBackend: a command from the worker's proxy (net-proxy.ts; data transferred). */
+	| { t: "net-proxy-command"; command: NetProxyCommand }
 	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string }
 	/** A program opened the display or changed its mode, or the last one closed it (null). */
 	| { t: "display"; mode: DisplayMode | null }
