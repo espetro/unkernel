@@ -106,6 +106,73 @@ test("bounded parallel snapshot chunk IO preserves chunk order and validates con
 	await assert.rejects(readSnapshotChunks(store, written.key, { concurrency: 33 }), /concurrency/);
 });
 
+
+async function deflateForTest(bytes: Uint8Array): Promise<Uint8Array> {
+	const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream("deflate") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>);
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+test("deflate-compressed chunks shrink compressible memory and round-trip exactly", async () => {
+	const backend = new MemoryChunkStoreBackend();
+	const store = new ChunkStore(backend);
+	const written = await writeSnapshotChunks(store, fixture(), { compression: "deflate", concurrency: 2 });
+	assert.equal(written.manifest.schemaVersion, 2);
+	assert.equal(written.stats.compressedMemoryChunks, 2);
+	assert.equal(written.stats.memoryPayloadBytes, written.manifest.chunks.reduce((n, chunk) => n + backend.chunks.get(chunk.key)!.byteLength, 0));
+	assert.ok(written.stats.memoryPayloadBytes < 1024, `payload ${written.stats.memoryPayloadBytes} should be far below two raw chunks`);
+	assert.equal(written.manifest.chunks.every((chunk) => chunk.encoding === "deflate"), true);
+	const loaded = await readSnapshotChunks(store, written.key, { concurrency: 2 });
+	assert.deepEqual(loaded.memory, fixture().memory);
+	assert.deepEqual(loaded.input, fixture().input);
+
+	const second = await writeSnapshotChunks(store, fixture(), { compression: "deflate" });
+	assert.equal(second.stats.reusedMemoryChunks, 2);
+	assert.equal(second.stats.writtenMemoryBytes, 0);
+});
+
+test("incompressible chunks stay raw and schema-1 compatible even when compression is requested", async () => {
+	const snapshot = fixture();
+	let seed = 0x12345678;
+	for (const base of [0, 2 * C]) {
+		for (let i = 0; i < C; i++) {
+			seed = (seed * 1664525 + 1013904223) >>> 0;
+			snapshot.memory[base + i] = seed >>> 24;
+		}
+	}
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate" });
+	assert.equal(written.manifest.schemaVersion, 1);
+	assert.equal(written.stats.compressedMemoryChunks, 0);
+	assert.equal(written.manifest.chunks.find((chunk) => chunk.index === 0)?.encoding, undefined);
+	assert.deepEqual((await readSnapshotChunks(store, written.key)).memory, snapshot.memory);
+});
+
+test("compressed payload validation rejects overflow and corrupt deflate data", async () => {
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const oversized = await store.put(await deflateForTest(new Uint8Array(C + 1)));
+	const manifest = {
+		schemaVersion: 2,
+		snapshotVersion: 1,
+		fingerprint: "kernel",
+		cpus: 1,
+		memory64: false,
+		memoryBytes: C,
+		freeBytes: 0,
+		monotonicMs: 0,
+		consoleSize: 0,
+		inputBytes: 0,
+		chunks: [{ index: 0, key: oversized.key, encoding: "deflate" }],
+		disks: [],
+		devices: {},
+	};
+	const key = (await store.put(new TextEncoder().encode(JSON.stringify(manifest)))).key;
+	await assert.rejects(readSnapshotChunks(store, key), /decompresses beyond/);
+
+	const truncated = await store.put((await deflateForTest(new Uint8Array(C))).slice(0, 5));
+	const corruptKey = (await store.put(new TextEncoder().encode(JSON.stringify({ ...manifest, chunks: [{ index: 0, key: truncated.key, encoding: "deflate" }] })))).key;
+	await assert.rejects(readSnapshotChunks(store, corruptKey), /deflate|decompresses/);
+});
+
 test("missing and malformed snapshot objects fail strictly", async () => {
 	const store = new ChunkStore(new MemoryChunkStoreBackend());
 	await assert.rejects(readSnapshotChunks(store, `sha256:${"0".repeat(64)}`), /chunk sha256:0+ is missing/);
@@ -132,6 +199,8 @@ test("snapshot manifest validation rejects malformed input strictly", () => {
 		devices: {},
 	});
 	assert.equal(valid.chunks[0]!.index, 1);
+	const compressed = validateSnapshotChunkManifest({ ...valid, schemaVersion: 2, chunks: [{ index: 1, key: `sha256:${"a".repeat(64)}`, encoding: "deflate" }] });
+	assert.equal(compressed.chunks[0]?.encoding, "deflate");
 	const key = `sha256:${"b".repeat(64)}`;
 	const base = { ...valid, chunks: [{ index: 0, key }] } as Record<string, unknown>;
 	for (const bad of [
@@ -143,5 +212,8 @@ test("snapshot manifest validation rejects malformed input strictly", () => {
 		{ ...base, chunks: [{ index: 2, key }] },
 		{ ...base, chunks: [{ index: 0, key }, { index: 0, key }] },
 		{ ...base, chunks: [{ index: 0, key, extra: 1 }] },
+		{ ...base, chunks: [{ index: 0, key, encoding: "deflate" }] },
+		{ ...base, schemaVersion: 2, inputEncoding: "deflate" },
+		{ ...base, schemaVersion: 2, chunks: [{ index: 0, key, encoding: "gzip" }] },
 	]) assert.throws(() => validateSnapshotChunkManifest(bad), ChunkManifestError);
 });
