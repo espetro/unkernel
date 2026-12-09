@@ -691,8 +691,8 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	return snapshotFromParts(h, memory, used, input, disks);
 }
 
-/** A byte part source for decodeSnapshotParts(): sync or async iteration, with arbitrary part boundaries. */
-export type SnapshotPartSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+/** A byte part source for decodeSnapshotParts(): sync or async iteration or a web ReadableStream, with arbitrary part boundaries. */
+export type SnapshotPartSource = Iterable<Uint8Array> | AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
 
 class PartQueue {
 	parts: Uint8Array[] = [];
@@ -753,6 +753,32 @@ class PartQueue {
 }
 
 function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
+	const stream = parts as ReadableStream<Uint8Array>;
+	if (typeof stream.getReader === "function") {
+		const reader = stream.getReader();
+		let released = false;
+		const release = async (cancel: boolean): Promise<void> => {
+			if (released) return;
+			released = true;
+			try {
+				if (cancel) await reader.cancel().catch(() => {});
+			} finally {
+				reader.releaseLock();
+			}
+		};
+		return {
+			next: async () => {
+				if (released) return { done: true, value: undefined };
+				const next = await reader.read();
+				if (next.done) await release(false);
+				return next;
+			},
+			return: async () => {
+				await release(true);
+				return { done: true, value: undefined };
+			},
+		};
+	}
 	const asyncIterable = parts as AsyncIterable<Uint8Array>;
 	if (typeof asyncIterable[Symbol.asyncIterator] === "function") return asyncIterable[Symbol.asyncIterator]();
 	const sync = (parts as Iterable<Uint8Array>)[Symbol.iterator]();
@@ -836,5 +862,6 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 		return snapshotFromParts(h, memory, used, input, disks);
 	} finally {
 		if (!finished) await it.return?.();
+
 	}
 }
