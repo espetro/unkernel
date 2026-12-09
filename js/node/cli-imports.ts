@@ -18,7 +18,7 @@ export { FakeGattCentral, fakeDemoPeripheral } from "../core/bluetooth-gatt.ts";
 export { VirtualLeController } from "../core/bluetooth-le.ts";
 export { FakeUsbBackend } from "../core/usb-fake.ts";
 export { formatProfile, symbolizeProfile } from "../core/profile.ts";
-export { createImageFromKwsparse, openDisk } from "./disk.ts";
+export { createImageFromKwsparse, openDisk, parseByteSize } from "./disk.ts";
 export { openFileGenerationDataDisk } from "./generation-disk.ts";
 export { fileGenerationChunkStoreOptions } from "./devices.ts";
 export { readCliSnapshotChunks, writeCliSnapshotChunks } from "./snapshot-chunks-cli.ts";

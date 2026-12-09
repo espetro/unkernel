@@ -33,7 +33,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
 const {
-	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
+	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
 	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend, checkForUpdate, defaultCacheDir,
 } = await import("./node/cli-imports.ts");
@@ -49,7 +49,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
-       [--data FILE [--data-template FILE.kwsparse.gz]]
+       [--data FILE [--data-template FILE.kwsparse.gz] [--disk-size SIZE]]
        [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
          [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
          [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
@@ -133,8 +133,11 @@ kwdata that the page keeps in IndexedDB; the base mounts it at /data) after the
 --distro and --disk disks: wda without them. If FILE does not exist it is
 created (sparse, 4 GiB) from the data disk template: --data-template, else the kernel's bundled
 one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.gz
-(kernel/build.sh datadisk). An existing FILE is used in place, like --disk
-(--snapshot applies too).
+(kernel/build.sh datadisk). --disk-size SIZE makes a newly created image larger
+(bytes, or K/M/G/T in powers of 1024: 512M, 20G); the guest grows the file
+system to the device at boot. It never shrinks the template. An existing FILE
+is used in place, like --disk (--snapshot applies too), and --disk-size then
+only prints a warning.
 
 --data-generations DIR attaches the same template-backed data disk through a
 file-backed copy-on-write generation catalog instead of a plain image: the
@@ -773,6 +776,20 @@ const addDisk = async (arg: string) => {
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
+const diskSizeArg = opt("disk-size");
+if (diskSizeArg && !dataPath) {
+	process.stderr.write("[host] --disk-size requires --data\n");
+	process.exit(1);
+}
+let dataDiskSize: number | undefined;
+if (diskSizeArg) {
+	try {
+		dataDiskSize = parseByteSize(diskSizeArg);
+	} catch (e) {
+		process.stderr.write(`[host] --disk-size: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
 const dataGenerationsDir = opt("data-generations");
 const dataGeneration = opt("data-generation", "main") ?? "main";
 const dataChunkStoreUrl = opt("data-chunk-store-url");
@@ -885,8 +902,10 @@ if (dataGenerationsDir) {
 if (dataPath) {
 	if (!existsSync(dataPath)) {
 		const template = resolveDataTemplate("--data");
-		const r = await createImageFromKwsparse(dataPath, template.bytes);
+		const r = await createImageFromKwsparse(dataPath, template.bytes, { size: dataDiskSize });
 		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${template.from}\n`);
+	} else if (dataDiskSize !== undefined) {
+		process.stderr.write(`[host] --disk-size: ${dataPath} already exists; the flag does not resize it\n`);
 	}
 	await addDisk(dataPath);
 	process.stderr.write(`[host] data disk: ${dataPath} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
