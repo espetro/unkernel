@@ -505,4 +505,3 @@ export function filterNetPolicyAnswers(spec: CompiledNetPolicySpec, answers: str
 		return ip !== undefined && guardFor(ip, spec.guards) === undefined;
 	});
 }
-
