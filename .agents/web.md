@@ -165,7 +165,9 @@ deploying the page needs no kernel toolchain.
   addresses, `*.vercel.app`). The kernels and the Vulkan translator are
   their `.wasm.gz` (the mirror sends files as they are; the SDK gunzips a
   body that starts with gzip's magic, `js/core/load.ts`), the GL renderer
-  and the images as they are, and nothing goes into the output;
+  and the images as they are, and nothing goes into the output unless
+  `KW_EMBED_KERNEL=1` embeds the kernels and renderers (not the images)
+  for a static host the mirror does not know;
   `page.json`'s ABI must be this checkout's. The GitHub API gives the
   newest release (60 requests an hour per IP without `GITHUB_TOKEN` or
   `GH_TOKEN`; on any API failure the build follows `github.com`'s

@@ -102,7 +102,7 @@
     "bench:chunk-store-s3": "node test/chunk-store-s3-bench.ts",
     "bench:node-runtime": "node test/node-runtime-bench.ts",
     "bench:curl-runtime": "node test/curl-runtime-bench.ts",
-    "build:web:cf": "NITRO_PRESET=cloudflare-pages pnpm -C web build",
+    "build:web:cf": "KW_LOCAL=0 KW_EMBED_KERNEL=1 NITRO_PRESET=cloudflare-pages pnpm -C web build",
     "cf-pages-build": "pnpm build:web:cf"
   },
   "devDependencies": {

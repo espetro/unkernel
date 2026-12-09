@@ -166,6 +166,8 @@ export interface PageSource {
 	 * With it, base is "" and the images' url is the mirror's (file "").
 	 */
 	remote: PageRemote | null;
+	/** A release asset by name, where the source is a release (a build can embed selected files). */
+	downloadRelease?: (name: string) => Promise<Uint8Array>;
 }
 
 /** The URLs a page loads from the release mirror (page.json's files under /<tag>/). */
@@ -438,6 +440,22 @@ async function releaseSource(why: string): Promise<PageSource> {
 	const url = (name: string) => `${MIRROR}/${encodeURIComponent(r.tag)}/${name}`;
 	// The gzipped copy where there is one (the SDK gunzips it).
 	const pick = (f: PageFile) => url(f.gz?.file ?? f.file);
+	const pageFiles = new Map<string, PageFile>();
+	const addFile = (f: PageFile) => {
+		pageFiles.set(f.file, f);
+		if (f.gz) pageFiles.set(f.gz.file, { ...f.gz, file: f.gz.file });
+	};
+	addFile(j.kernel);
+	if (j.kernelSmp) addFile(j.kernelSmp);
+	if (j.vk) addFile(j.vk);
+	for (const f of j.gl ?? []) addFile(f);
+	const releaseFile = async (name: string) => {
+		const meta = pageFiles.get(name);
+		if (!meta) throw new Error(`release ${r.tag}: ${PAGE_ASSET} does not list ${name}`);
+		const bytes = await download(r, name, why);
+		if (bytes.length !== meta.size || sha256(bytes) !== meta.sha256) throw new Error(`release ${r.tag}: ${name}: ${bytes.length} bytes, sha256 ${sha256(bytes)}; ${PAGE_ASSET} says ${meta.size} bytes, sha256 ${meta.sha256}`);
+		return bytes;
+	};
 	const gl = j.gl?.find((f) => f.file === GL_FILES[0]) ?? null;
 	const distros = entries.map((d) => ({
 		name: d.name, url: url(d.file), size: d.size, file: "", sha256: d.sha256, ...(d.image ? { imageId: d.image } : {}),
@@ -449,6 +467,7 @@ async function releaseSource(why: string): Promise<PageSource> {
 		glWhy: gl ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${GL_FILES.join(" and ")}`,
 		vkWhy: j.vk ? `release ${r.tag} on the mirror` : `release ${r.tag} has no ${VK_FILE}`,
 		remote: { kernel: pick(j.kernel), kernelSmp: j.kernelSmp ? pick(j.kernelSmp) : null, gl: gl ? url(gl.file) : null, vk: j.vk ? pick(j.vk) : null },
+		downloadRelease: releaseFile,
 	};
 }
 

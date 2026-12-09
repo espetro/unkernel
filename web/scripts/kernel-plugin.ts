@@ -27,7 +27,9 @@
 // lists the images by their served names (servedName()), which the app
 // copies into its output itself (the page: unkernel:distro-images in its
 // vite.config.ts); `buildImages: false` lists none. A release's files are
-// the mirror's URLs in both, and nothing is emitted.
+// the mirror's URLs in both, and nothing is emitted unless KW_EMBED_KERNEL=1
+// embeds the kernels and renderers (not the distro images) for a static host.
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -91,24 +93,45 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			const s = await pageSource(dev);
 			let up: string, smp = "null";
 			const abs = (u: string) => `new URL(${JSON.stringify(u)})`;
+			const asset = (name: string, source: Uint8Array) =>
+				`new URL(import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: "asset", name, source })}, import.meta.url)`;
+			const truthy = (v: string | undefined) => !!v && v !== "0" && v !== "false";
+			const embedRelease = !dev && truthy(process.env.KW_EMBED_KERNEL) && s.remote && s.downloadRelease;
+			const releaseAsset = async (url: string, name: string) => {
+				const file = decodeURIComponent(url.split("/").pop() ?? "");
+				if (!file) throw new Error(`[kernel] no release file in ${url}`);
+				return asset(name, await s.downloadRelease!(file));
+			};
 			if (s.remote) {
-				up = abs(s.remote.kernel);
-				if (wantSmp && s.remote.kernelSmp) smp = abs(s.remote.kernelSmp);
+				if (embedRelease) {
+					up = await releaseAsset(s.remote.kernel, "unkernel.wasm");
+					if (wantSmp && s.remote.kernelSmp) smp = await releaseAsset(s.remote.kernelSmp, "unkernel-smp.wasm");
+				} else {
+					up = abs(s.remote.kernel);
+					if (wantSmp && s.remote.kernelSmp) smp = abs(s.remote.kernelSmp);
+				}
 			} else if (dev) {
 				const files = await splitBase(s.base);
 				up = `new URL(${JSON.stringify(`/@fs${files.up}`)}, import.meta.url)`;
 				if (wantSmp && files.smp) smp = `new URL(${JSON.stringify(`/@fs${files.smp}`)}, import.meta.url)`;
 			} else {
 				const split = await baseSplit(s.base);
-				const asset = (name: string, source: Uint8Array) =>
-					`new URL(import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: "asset", name, source })}, import.meta.url)`;
 				up = asset("unkernel.wasm", split.up);
 				if (wantSmp && split.smp) smp = asset("unkernel-smp.wasm", split.smp);
 			}
 			let gl = "null";
 			// Against the location, not import.meta.url, which Vite would turn into an /@fs/ path.
 			if (!wantGl) { /* left out */ }
-			else if (!s.gl && s.remote?.gl) gl = abs(s.remote.gl);
+			else if (!s.gl && s.remote?.gl) {
+				if (embedRelease && s.downloadRelease) {
+					const [mjsBytes, wasmBytes] = await Promise.all([s.downloadRelease(GL_FILES[0]), s.downloadRelease(GL_FILES[1])]);
+					const h = createHash("sha256").update(mjsBytes).update(wasmBytes).digest("hex");
+					const dir = `assets/virgl-${h.slice(0, 16)}`;
+					const ref = this.emitFile({ type: "asset", fileName: `${dir}/${GL_FILES[0]}`, source: mjsBytes });
+					this.emitFile({ type: "asset", fileName: `${dir}/${GL_FILES[1]}`, source: wasmBytes });
+					gl = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
+				} else gl = abs(s.remote.gl);
+			}
 			else if (s.gl && dev) gl = `new URL("/_gl/${GL_FILES[0]}", globalThis.location.href)`;
 			else if (s.gl) {
 				// Fixed names in a directory named by their content: virgl.mjs loads ./virgl.wasm.
@@ -119,7 +142,14 @@ export function kernelPlugin(options: KernelPluginOptions = {}): Plugin {
 			}
 			let vk = "null";
 			if (!wantVk) { /* left out */ }
-			else if (!s.vk && s.remote?.vk) vk = abs(s.remote.vk);
+			else if (!s.vk && s.remote?.vk) {
+				if (embedRelease && s.downloadRelease) {
+					const file = decodeURIComponent(s.remote.vk.split("/").pop() ?? VK_FILE);
+					const bytes = await s.downloadRelease!(file);
+					const ref = this.emitFile({ type: "asset", fileName: `assets/kwvk-naga-${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}.wasm`, source: bytes });
+					vk = `new URL(import.meta.ROLLUP_FILE_URL_${ref}, import.meta.url)`;
+				} else vk = abs(s.remote.vk);
+			}
 			else if (s.vk && dev) vk = `new URL("/_vk/${VK_FILE}", globalThis.location.href)`;
 			else if (s.vk) {
 				const ref = this.emitFile({ type: "asset", fileName: `assets/kwvk-naga-${s.vk.sha256.slice(0, 16)}.wasm`, source: await readFile(s.vk.wasm) });
