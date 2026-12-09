@@ -63,6 +63,30 @@ export interface SnapshotChunkWriteStats {
 	totalMs: number;
 }
 
+export interface SnapshotChunkIoOptions {
+	/** Maximum concurrent chunk reads/writes, 1-32. Default 8. */
+	concurrency?: number;
+}
+
+function ioConcurrency(options: SnapshotChunkIoOptions | undefined): number {
+	const concurrency = options?.concurrency ?? 8;
+	if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32) throw new RangeError("snapshot chunk concurrency must be an integer from 1 to 32");
+	return concurrency;
+}
+
+async function mapLimited<T, R>(values: T[], concurrency: number, fn: (value: T, index: number) => Promise<R>): Promise<R[]> {
+	const out = new Array<R>(values.length);
+	let next = 0;
+	await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+		for (;;) {
+			const at = next++;
+			if (at >= values.length) return;
+			out[at] = await fn(values[at]!, at);
+		}
+	}));
+	return out;
+}
+
 export interface SnapshotChunkWriteResult {
 	/** Content-addressed key of the manifest. Keep this value to restore the snapshot. */
 	key: string;
@@ -192,8 +216,9 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
  * input when present, and one JSON manifest. Unchanged chunks/objects of
  * repeated checkpoints deduplicate by content address.
  */
-export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot): Promise<SnapshotChunkWriteResult> {
+export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot, options: SnapshotChunkIoOptions = {}): Promise<SnapshotChunkWriteResult> {
 	if (snapshot.version !== 1) throw new Error(`unsupported snapshot version ${String(snapshot.version)}`);
+	const concurrency = ioConcurrency(options);
 	const totalStarted = performance.now();
 	const memory = snapshot.memory;
 	if (memory.byteLength % SNAPSHOT_MEMORY_CHUNK_BYTES) throw new Error(`snapshot memory must be whole ${SNAPSHOT_MEMORY_CHUNK_BYTES}-byte chunks`);
@@ -206,38 +231,46 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	}
 	const scanMs = performance.now() - scanStarted;
 	const writeStarted = performance.now();
-	const chunks: SnapshotChunkManifestChunk[] = [];
-	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
-	for (const index of nonzero) {
+	const writes = await mapLimited(nonzero, concurrency, async (index) => {
 		const bytes = memory.subarray(index * SNAPSHOT_MEMORY_CHUNK_BYTES, (index + 1) * SNAPSHOT_MEMORY_CHUNK_BYTES);
 		const put = await store.put(unsharedBytes(bytes));
+		return { index, key: put.key, reused: put.reused, bytes: bytes.byteLength };
+	});
+	const chunks: SnapshotChunkManifestChunk[] = [];
+	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
+	for (const put of writes) {
 		if (put.reused) reusedMemoryChunks++;
 		else {
 			writtenMemoryChunks++;
-			writtenMemoryBytes += bytes.byteLength;
+			writtenMemoryBytes += put.bytes;
 		}
-		chunks.push({ index, key: put.key });
+		chunks.push({ index: put.index, key: put.key });
 	}
 	let inputKey: string | undefined;
 	if (snapshot.input.byteLength) inputKey = (await store.put(unsharedBytes(snapshot.input))).key;
 	let overlayObjects = 0, overlayBytes = 0, reusedOverlayObjects = 0, writtenOverlayObjects = 0, writtenOverlayBytes = 0;
-	const disks: SnapshotChunkManifestDisk[] = [];
-	for (const disk of snapshot.disks) {
+	const overlayWrites = await mapLimited(snapshot.disks, concurrency, async (disk) => {
 		const { overlay, ...state } = disk;
-		if (overlay === undefined) {
-			disks.push(state);
-			continue;
-		}
+		if (overlay === undefined) return { state };
 		const encodedOverlay = encodeOverlay(overlay);
 		const put = await store.put(encodedOverlay);
+		return { state, encodedBytes: encodedOverlay.byteLength, key: put.key, reused: put.reused };
+	});
+	const disks: SnapshotChunkManifestDisk[] = [];
+	for (const write of overlayWrites) {
+		const encodedBytes = write.encodedBytes;
+		if (write.key === undefined || encodedBytes === undefined) {
+			disks.push(write.state);
+			continue;
+		}
 		overlayObjects++;
-		overlayBytes += encodedOverlay.byteLength;
-		if (put.reused) reusedOverlayObjects++;
+		overlayBytes += encodedBytes;
+		if (write.reused) reusedOverlayObjects++;
 		else {
 			writtenOverlayObjects++;
-			writtenOverlayBytes += encodedOverlay.byteLength;
+			writtenOverlayBytes += encodedBytes;
 		}
-		disks.push({ ...state, overlayKey: put.key, overlayBytes: encodedOverlay.byteLength });
+		disks.push({ ...write.state, overlayKey: write.key, overlayBytes: encodedBytes });
 	}
 	const manifest: SnapshotChunkManifest = {
 		schemaVersion: SNAPSHOT_CHUNKS_SCHEMA_VERSION,
@@ -282,8 +315,9 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 }
 
 /** Read a snapshot stored by writeSnapshotChunks(). Every object, including the manifest, is digest-verified by ChunkStore.get(). */
-export async function readSnapshotChunks(store: ChunkStore, key: string): Promise<KernelSnapshot> {
+export async function readSnapshotChunks(store: ChunkStore, key: string, options: SnapshotChunkIoOptions = {}): Promise<KernelSnapshot> {
 	assertChunkKey(key);
+	const concurrency = ioConcurrency(options);
 	const encoded = await store.get(key);
 	let parsed: unknown;
 	try {
@@ -299,20 +333,16 @@ export async function readSnapshotChunks(store: ChunkStore, key: string): Promis
 	}
 	const memory = newSnapshotMemory(manifest.memoryBytes);
 	const used = new Uint8Array(Math.ceil(manifest.memoryBytes / SNAPSHOT_MEMORY_CHUNK_BYTES));
-	for (const chunk of manifest.chunks) {
+	await mapLimited(manifest.chunks, concurrency, async (chunk) => {
 		const bytes = await store.get(chunk.key);
 		if (bytes.byteLength !== SNAPSHOT_MEMORY_CHUNK_BYTES) bad(`chunk ${chunk.index} is ${bytes.byteLength} bytes, expected ${SNAPSHOT_MEMORY_CHUNK_BYTES}`);
 		memory.set(bytes, chunk.index * SNAPSHOT_MEMORY_CHUNK_BYTES);
 		used[chunk.index] = 1;
-	}
+	});
 	markSnapshotMemoryUsedChunks(memory, used);
-	const disks: DiskSnapshotState[] = [];
-	for (const disk of manifest.disks) {
+	const disks = await mapLimited(manifest.disks, concurrency, async (disk): Promise<DiskSnapshotState> => {
 		const { overlayKey, overlayBytes, ...state } = disk;
-		if (overlayKey === undefined) {
-			disks.push(state);
-			continue;
-		}
+		if (overlayKey === undefined) return state;
 		const encodedOverlay = await store.get(overlayKey);
 		if (encodedOverlay.byteLength !== overlayBytes) bad(`disk ${state.name} overlay is ${encodedOverlay.byteLength} bytes, expected ${overlayBytes}`);
 		let overlay: Map<number, Uint8Array>;
@@ -321,8 +351,8 @@ export async function readSnapshotChunks(store: ChunkStore, key: string): Promis
 		} catch (error) {
 			bad(`disk ${state.name} overlay is invalid: ${(error as Error).message}`);
 		}
-		disks.push({ ...state, overlay });
-	}
+		return { ...state, overlay };
+	});
 	return {
 		version: 1,
 		fingerprint: manifest.fingerprint,
