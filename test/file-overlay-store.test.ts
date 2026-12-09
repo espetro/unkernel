@@ -96,6 +96,37 @@ test("file overlay packs one save into large chunks and groups reads by chunk", 
 	}
 });
 
+test("file overlay validates IO concurrency and keeps packed batch order deterministic", async () => {
+	const dir = await tempdir();
+	try {
+		assert.throws(() => new FileOverlayStore(dir, { concurrency: 0 }), /concurrency/);
+		assert.throws(() => new FileOverlayStore(dir, { concurrency: 33 }), /concurrency/);
+		const blocks: Array<[number, Uint8Array]> = [];
+		for (let i = 0; i < 520; i++) {
+			const data = fill(i % 251);
+			data[0] = i & 0xff;
+			blocks.push([i, data]);
+		}
+		const batches: string[] = [];
+		for (const concurrency of [1, 8]) {
+			const store = new FileOverlayStore(join(dir, `c${concurrency}`), { concurrency });
+			await store.open("base");
+			await store.save(blocks, []);
+			batches.push(await readFile(join(dir, `c${concurrency}`, "batches", "000000000001.json"), "utf8"));
+			const reopened = new FileOverlayStore(join(dir, `c${concurrency}`), { concurrency });
+			await reopened.open("base");
+			const got = await reopened.getBlocks(blocks.map(([block]) => block));
+			assert.equal(got.size, blocks.length);
+			const want = fill(519 % 251);
+			want[0] = 519 & 0xff;
+			assert.deepEqual(got.get(519), want);
+		}
+		assert.equal(batches[0], batches[1]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("file overlay refuses or clears identity mismatches explicitly", async () => {
 	const dir = await tempdir();
 	try {
