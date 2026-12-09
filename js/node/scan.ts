@@ -61,6 +61,8 @@ interface Facts {
 		lifecycleScripts: string[];
 		nodeBuiltinImports: string[];
 		scriptcEvidence: boolean;
+		missingDeclaredEntrypoint?: string;
+		compileTimeJsSpecifiers: number;
 	};
 	pythonProject?: {
 		typedEvidence: boolean;
@@ -253,7 +255,7 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const pkgPath = path.join(root, "package.json");
 	if (!files.includes(pkgPath)) return;
 	facts.forms.add("node-package");
-	facts.nodePackage = { typeScript: false, nativeDependencies: [], lockfileNativeDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false };
+	facts.nodePackage = { typeScript: false, nativeDependencies: [], lockfileNativeDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false, compileTimeJsSpecifiers: 0 };
 	const data = await readLimited(pkgPath, facts, maxBytes);
 	if (!data) return;
 	let pkg: Record<string, unknown>;
@@ -272,25 +274,43 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const scripts = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? pkg.scripts as Record<string, unknown> : {};
-	const lifecycleScripts = ["preinstall", "install", "postinstall"].filter((name) => typeof scripts[name] === "string");
+	const lifecycleScripts = ["preinstall", "install", "postinstall", "prepare"].filter((name) => typeof scripts[name] === "string");
 	const tsFiles = files.filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"));
 	const jsFiles = files.filter((f) => /\.[cm]?jsx?$/.test(f));
 	const nodeImports = new Set<string>();
 	const importRe = /(?:from\s*|import\s*\(?\s*|require\s*\(\s*)["'](node:[^"']+)["']/g;
+	const compileTimeJsRe = /(?:from\s*|import\s*\(?\s*|export\s+[^"']*from\s*)["'](\.{1,2}\/[^"']+)\.js["']/g;
+	const fileSet = new Set(files);
+	let compileTimeJsSpecifiers = 0;
 	for (const file of [...tsFiles, ...jsFiles]) {
 		if (path.basename(file).endsWith(".d.ts")) continue;
 		const src = await readLimited(file, facts, maxBytes);
 		if (!src) break;
-		for (const match of src.toString("utf8").matchAll(importRe)) nodeImports.add(match[1]!);
+		const text = src.toString("utf8");
+		for (const match of text.matchAll(importRe)) nodeImports.add(match[1]!);
+		for (const match of text.matchAll(compileTimeJsRe)) {
+			const resolvedJs = path.resolve(path.dirname(file), `${match[1]}.js`);
+			const resolvedTs = path.resolve(path.dirname(file), `${match[1]}.ts`);
+			if (!fileSet.has(resolvedJs) && fileSet.has(resolvedTs)) compileTimeJsSpecifiers++;
+		}
 	}
 	const scriptcEvidence = Boolean(allDeps.scriptc || files.includes(path.join(root, "scriptc.config.ts")) || Object.values(scripts).some((v) => typeof v === "string" && v.includes("scriptc")));
-	facts.nodePackage = { typeScript: tsFiles.length > 0 || files.includes(path.join(root, "tsconfig.json")), nativeDependencies, lockfileNativeDependencies: transitiveNativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence };
+	const typeScript = tsFiles.length > 0 || files.includes(path.join(root, "tsconfig.json"));
+	let missingDeclaredEntrypoint: string | undefined;
+	if (typeScript && typeof pkg.main === "string" && pkg.main.startsWith("./")) {
+		const declared = path.resolve(root, pkg.main);
+		const sourceFallback = ["src/index.ts", "src/main.ts", "source/index.ts", "source/main.ts"].some((candidate) => fileSet.has(path.join(root, candidate)));
+		if (!fileSet.has(declared) && sourceFallback) missingDeclaredEntrypoint = pkg.main;
+	}
+	facts.nodePackage = { typeScript, nativeDependencies, lockfileNativeDependencies: transitiveNativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence, missingDeclaredEntrypoint, compileTimeJsSpecifiers };
 	diag(facts, "UKSCAN101", "info", "node", "Node/JavaScript package detected", undefined, pkgPath);
 	if (nativeDependencies.length) diag(facts, "UKSCAN102", "warning", "node", `native or prebuilt runtime dependency risk: ${nativeDependencies.join(", ")}`, "Bolo/browser execution needs a wasm or pure-JS replacement; unkernel needs aarch64 Linux builds");
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
 	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
+	if (missingDeclaredEntrypoint) diag(facts, "UKSCAN110", "warning", "node", `declared package entrypoint is missing while TypeScript source is present: ${missingDeclaredEntrypoint}`, "prebuild the package or treat direct source execution as an explicit migration adaptation, not as unmodified application evidence");
+	if (compileTimeJsSpecifiers) diag(facts, "UKSCAN111", "warning", "node", `compile-time relative .js specifiers in TypeScript source: ${compileTimeJsSpecifiers}`, "direct Node type-stripping cannot resolve these source files; compiler output or an explicit specifier migration is required");
 	if (nodeImports.size) diag(facts, "UKSCAN105", "warning", "node", `Node builtin imports observed: ${[...nodeImports].slice(0, 8).join(", ")}${nodeImports.size > 8 ? ", …" : ""}`, "scriptc coverage depends on each builtin subset; Bolo is usually the lower-risk browser-Node route");
 	const networkImports = [...nodeImports].filter((name) => ["node:net", "node:http", "node:https", "node:http2", "node:tls", "node:dgram", "node:dns"].includes(name));
 	if (networkImports.length) diag(facts, "UKSCAN107", "warning", "node", `network API evidence: ${networkImports.join(", ")}`, "inbound listeners, raw sockets and exact TLS behavior need explicit adapter validation; unsupported cases route to unkernel networking or remote-native");
@@ -648,7 +668,12 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 		const node = facts.nodePackage!;
 		const nativeRisk = node.nativeDependencies.length > 0 || node.lockfileNativeDependencies.length > 0;
 		const lifecycleRisk = node.lifecycleScripts.length > 0;
-		put("bolo", nativeRisk || lifecycleRisk ? "fallback" : "feasible", nativeRisk || lifecycleRisk ? "native dependencies or install scripts need browser-safe replacements" : "Node/JS browser runtime is the closest semantic fit, subject to API coverage validation");
+		const unbuiltTypeScriptRisk = Boolean(node.missingDeclaredEntrypoint) || node.compileTimeJsSpecifiers > 0;
+		const boloRiskReasons = [
+			...(nativeRisk || lifecycleRisk ? ["native dependencies or install scripts need browser-safe replacements"] : []),
+			...(unbuiltTypeScriptRisk ? ["unbuilt TypeScript entrypoint/specifiers need compiler or module-specifier migration evidence"] : []),
+		];
+		put("bolo", boloRiskReasons.length ? "fallback" : "feasible", boloRiskReasons.length ? boloRiskReasons.join("; ") : "Node/JS browser runtime is the closest semantic fit, subject to API coverage validation");
 		let scriptcFit: ScanFit = "fallback";
 		let scriptcReason = "JavaScript can be evaluated after TypeScript migration or direct subset coverage";
 		if (node.scriptcEvidence) {
