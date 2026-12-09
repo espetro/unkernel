@@ -312,21 +312,52 @@ export default defineConfig({
 					if (!output) throw new Error("[kernel] Nitro gave no output directory for the images");
 					const dir = path.join(output.publicDir, "distros");
 					await rm(dir, { recursive: true, force: true });
-					if (s.remote) return console.log(`[kernel] distro images: on the release mirror, none in the output`);
-					await mkdir(dir, { recursive: true });
-					for (const d of s.distros) {
-						const to = path.join(dir, servedName(d));
-						await copyFile(d.file, to);
-						const st = await stat(d.file);
-						await utimes(to, st.atime, st.mtime);
+					if (s.remote) console.log(`[kernel] distro images: on the release mirror, none in the output`);
+					else {
+						await mkdir(dir, { recursive: true });
+						for (const d of s.distros) {
+							const to = path.join(dir, servedName(d));
+							await copyFile(d.file, to);
+							const st = await stat(d.file);
+							await utimes(to, st.atime, st.mtime);
+						}
+						console.log(`[kernel] distro images in ${path.relative(process.cwd(), dir)}/: ${s.distros.map((d) => `${servedName(d)} (${(d.size / 1048576).toFixed(1)} MiB)`).join(", ")}`);
 					}
-					console.log(`[kernel] distro images in ${path.relative(process.cwd(), dir)}/: ${s.distros.map((d) => `${servedName(d)} (${(d.size / 1048576).toFixed(1)} MiB)`).join(", ")}`);
 					if (output.preset.startsWith("vercel")) await vercelImmutable(path.join(output.dir, "config.json"));
+					if (output.preset.startsWith("cloudflare-pages")) await cloudflarePagesDistroAssets(output.dir);
 				},
 			},
 		},
 	],
 });
+
+/**
+ * Cloudflare Pages: distro images are static files, even though there are
+ * enough public files that Nitro's generated _routes.json can omit their
+ * prefix. Their build-time names are content-addressed, so they are immutable
+ * there too (server/range.ts does this on Node; the hit-phase route on Vercel).
+ */
+async function cloudflarePagesDistroAssets(dir: string): Promise<void> {
+	const routesFile = path.join(dir, "_routes.json");
+	try {
+		const routes = JSON.parse(await readFile(routesFile, "utf8")) as { include?: string[]; exclude?: string[] };
+		const exclude = routes.exclude ??= [];
+		if (!exclude.includes("/distros/*")) exclude.unshift("/distros/*");
+		await writeFile(routesFile, `${JSON.stringify(routes, null, 2)}\n`);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+	}
+	const headersFile = path.join(dir, "_headers");
+	let headers = "";
+	try { headers = await readFile(headersFile, "utf8"); } catch {}
+	if (/^\/distros\/\*\n/im.test(headers)) {
+		headers = headers.replace(/^(\/distros\/\*\n)(?=(?:  .+\n)+)/im, `$1  cache-control: ${IMMUTABLE}\n`);
+	} else {
+		headers += `${headers && !headers.endsWith("\n") ? "\n" : ""}/distros/*\n  cache-control: ${IMMUTABLE}\n  cross-origin-resource-policy: same-origin\n`;
+	}
+	await writeFile(headersFile, headers);
+	console.log(`[kernel] ${path.relative(process.cwd(), dir)}: /distros/ static and immutable for Cloudflare Pages`);
+}
 
 /**
  * Vercel (Build Output API v3): the images' Cache-Control. Nitro's route

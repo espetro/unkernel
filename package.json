@@ -101,7 +101,8 @@
     "test:host-node": "node --test test/host-node-command.test.ts",
     "bench:chunk-store-s3": "node test/chunk-store-s3-bench.ts",
     "bench:node-runtime": "node test/node-runtime-bench.ts",
-    "bench:curl-runtime": "node test/curl-runtime-bench.ts"
+    "bench:curl-runtime": "node test/curl-runtime-bench.ts",
+    "build:web:cf": "NITRO_PRESET=cloudflare-pages pnpm -C web build"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
