@@ -8,7 +8,16 @@ CLI exit codes: 0 = power off, 1 = halt or boot failure, 2 = restart,
 
 ## Quick checks
 
-Run the row for what you changed, and no more.
+Run the row for what you changed, and no more. `pnpm agent:check --
+<files>` or `pnpm agent:check -- --git origin/main` maps changed paths to
+the focused host-side rows and prints machine-readable validation gaps;
+with `--run` it executes only the host-side rows, never the kernel,
+toolchain or browser matrix. Stable areas use their package script; newer
+subsystem rows run the focused test files that exist in the checkout (a
+change to a declared host-side test runs that test directly), so a branch
+gets its own tests without the router pretending missing tests ran.
+Its output is the agent-facing summary, not a substitute for the kernel
+rows when those areas change.
 
 | Change | Quick check |
 | --- | --- |
@@ -37,6 +46,7 @@ Run the row for what you changed, and no more.
 | Sandbox fallback SPI (`js/core/sandbox.ts`) | `pnpm typecheck`; `pnpm test:sandbox`; optional: `node test/sandbox-bench.ts` |
 | Network | `pnpm test:net` |
 | Migration scanner (`js/node/scan.ts`, the CLI's `scan` subcommand) | `pnpm typecheck`; `pnpm test:scan`; optional: `node test/scan-bench.ts` |
+| Agent check router (`scripts/agent-check.ts`, `test/agent-check.test.ts`) | `pnpm test:agent-check`; `pnpm typecheck` |
 | SMP code (`CONFIG_SMP` paths, per-CPU data, IPIs, CPU parking, `js/core/cpu.ts`; kernel/smp.md) | `kernel/build.sh smp` (after `kernel`, so that the bundle carries the patch); kwtest with `--cpus 2` (the SMP kernel from the bundle) and once with `--kernel vendor/build/kernel-smp/vmlinux32.wasm --initrd base-test` (one CPU); `zig build test -Dkwemu-atomics=true` after a kwemu change |
 | Bundle and kernel patch (`bundle.mjs`, `kwdiff.mjs`, `kpatch.ts`, `kremap.ts`) | `KPATCH_UP=vendor/build/kernel/vmlinux32.wasm KPATCH_SMP=vendor/build/kernel-smp/vmlinux32.wasm pnpm test:kpatch` |
 | Page (`web/`) | `pnpm typecheck:web`; `node --test web/test/open.test.ts`; `pnpm build:web` |
@@ -196,7 +206,14 @@ it if a cut-off run left it a draft. Caches: the
 toolchain, the kernel tree and builds, and the downloads; the workflow's
 header lists their keys.
 
-Not in the workflow, so only the full matrix covers them: kwtest without
+`.github/workflows/pr-smoke.yml` runs on pull requests: it installs the
+host-side dependencies and runs `scripts/agent-check.ts --git <base> --run`,
+uploading the JSON result. It covers focused host-side suites selected from
+the diff. It does not build the kernel or toolchain, so kernel/emulator,
+browser and full API validation remain explicit manual gaps in the result.
+
+Not in the release workflow, and in PR smoke only when the diff selects
+them, so only the full matrix covers them unconditionally: kwtest without
 the JIT on 2 CPUs, the api tests with `UNKERNEL_TEST_CPUS=2`, `zig build
 test`, the block and net tests, the page (`web/test/`), and
 `fetchDistro()` and the page's build against a real release.
