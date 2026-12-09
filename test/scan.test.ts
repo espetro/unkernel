@@ -106,6 +106,29 @@ test("a pure TypeScript Node package routes to Bolo and evaluates scriptc", asyn
 	}
 });
 
+test("prepare hooks and unbuilt TypeScript module specifiers are explicit migration evidence", async () => {
+	const dir = tempdir();
+	try {
+		mkdirSync(path.join(dir, "src"));
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({
+			name: "unbuilt-ts-app",
+			type: "module",
+			main: "./dist/commonjs/index.js",
+			scripts: { prepare: "tshy" },
+		}));
+		writeFileSync(path.join(dir, "src", "index.ts"), "import { value } from './dep.js';\nconsole.log(value);\n");
+		writeFileSync(path.join(dir, "src", "dep.ts"), "export const value = 1;\n");
+		const report = await scanWorkload(dir);
+		for (const code of ["UKSCAN103", "UKSCAN110", "UKSCAN111"]) assert.ok(codes(report).includes(code), `${code}: ${JSON.stringify(report.diagnostics)}`);
+		assert.match(report.diagnostics.find((d) => d.code === "UKSCAN103")?.message ?? "", /prepare/);
+		assert.equal(route(report, "bolo").fit, "fallback");
+		assert.match(route(report, "bolo").reasons.join(" "), /install scripts/);
+		assert.match(route(report, "bolo").reasons.join(" "), /unbuilt TypeScript/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("native dependencies and install scripts demote Bolo and explain the risk", async () => {
 	const dir = tempdir();
 	try {
