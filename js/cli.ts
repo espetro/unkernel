@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, writeCliSnapshotChunks,
+	collectCliSnapshotChunkGarbage, decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, writeCliSnapshotChunks,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -292,7 +292,9 @@ and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspen
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
-defaults to the snapshot's; another count is refused). --mount directories survive
+defaults to the snapshot's; another count is refused). unkernel snapshot-gc DIR
+deletes objects no longer reachable from DIR/latest and any --keep keys while
+holding the store lock; use --dry-run first when in doubt. --mount directories survive
 (without --worker), with the guest's open files on them: pass the same
 --mount options again (a file deleted meanwhile gives "Stale file handle").
 Other vsock sessions (--forward connections) and the guest's TCP connections
@@ -308,6 +310,8 @@ generation when a snapshot first includes it.
 The guest console (hvc0) gets the window size of stdout when it is a TTY, and
 follows its resizes; --size COLSxROWS sets a fixed size instead.
 
+Maintenance: unkernel snapshot-gc DIR [--dry-run] [--keep KEY]... [--force-lock] [--json]
+
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
 
@@ -315,15 +319,54 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
 const args = process.argv.slice(2);
-if (args.includes("--help") || args.includes("-h")) {
-	process.stdout.write(`${USAGE}\n`);
-	process.exit(0);
-}
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
 	return i >= 0 ? args[i + 1] : def;
 };
 const flag = (name: string) => args.includes(`--${name}`);
+
+if (args[0] === "snapshot-gc") {
+	const gcUsage = "Usage: unkernel snapshot-gc DIR [--dry-run] [--keep sha256:KEY]... [--force-lock] [--json]\n";
+	if (args.includes("--help") || args.includes("-h")) {
+		process.stdout.write(gcUsage);
+		process.exit(0);
+	}
+	const dir = args[1];
+	const keep: string[] = [];
+	let dryRun = false;
+	let forceLock = false;
+	let json = false;
+	let valid = !!dir && !dir.startsWith("--");
+	for (let i = 2; valid && i < args.length; i++) {
+		const arg = args[i]!;
+		if (arg === "--dry-run") dryRun = true;
+		else if (arg === "--force-lock") forceLock = true;
+		else if (arg === "--json") json = true;
+		else if (arg === "--keep" && args[i + 1] && !args[i + 1]!.startsWith("--")) keep.push(args[++i]!);
+		else valid = false;
+	}
+	if (!valid) {
+		process.stderr.write(gcUsage);
+		process.exit(1);
+	}
+	try {
+		const result = await collectCliSnapshotChunkGarbage(dir!, { keep, dryRun, forceLock });
+		if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+		else process.stdout.write(
+			`${dir}: ${result.dryRun ? "would reclaim" : "reclaimed"} ${result.unreachableChunks} unreachable chunks (${(result.unreachableBytes / 1048576).toFixed(2)} MiB) and ${result.tempFiles} temporary files (${(result.tempBytes / 1048576).toFixed(2)} MiB); ` +
+			`kept ${result.chunksKept} chunks (${(result.bytesKept / 1048576).toFixed(2)} MiB) from ${result.roots.length} root${result.roots.length === 1 ? "" : "s"} in ${result.durationMs.toFixed(1)} ms\n`,
+		);
+		process.exit(0);
+	} catch (error) {
+		process.stderr.write(`[host] snapshot chunk GC failed: ${(error as Error).message}\n`);
+		process.exit(1);
+	}
+}
+
+if (args.includes("--help") || args.includes("-h")) {
+	process.stdout.write(`${USAGE}\n`);
+	process.exit(0);
+}
 
 const positional = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
 const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []));

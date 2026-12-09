@@ -17,6 +17,7 @@ export { FakeUsbBackend } from "../core/usb-fake.ts";
 export { formatProfile, symbolizeProfile } from "../core/profile.ts";
 export { createImageFromKwsparse, openDisk } from "./disk.ts";
 export { readCliSnapshotChunks, writeCliSnapshotChunks } from "./snapshot-chunks-cli.ts";
+export { collectCliSnapshotChunkGarbage } from "./snapshot-chunk-gc.ts";
 export { distroFetcher, isCheckout } from "./distro-fetch.ts";
 export { wispBackend } from "../core/net-wisp.ts";
 export { tailscaleArgs } from "./tailscale-args.ts";
