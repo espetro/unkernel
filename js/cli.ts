@@ -13,7 +13,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
-import type { DiskSpec, NetSpec } from "./core/devices.ts";
+import type { DiskSpec, FileGenerationChunkStoreSigV4Spec, FileGenerationDiskSpec, NetSpec } from "./core/devices.ts";
 import type { TailscaleEvent } from "./core/tailscale/client.ts";
 import type { DisplayMode } from "./core/display.ts";
 import type { InputState } from "./core/input.ts";
@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -50,6 +50,11 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
+       [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
+         [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
+         [--data-chunk-store-header HEADER=ENVVAR]... [--data-chunk-store-headers-file FILE]
+         [--data-chunk-store-sigv4 REGION (--data-chunk-store-sigv4-credentials-file FILE |
+           --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV)]]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
@@ -125,6 +130,45 @@ created (sparse, 4 GiB) from the data disk template: --data-template, else the k
 one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.gz
 (kernel/build.sh datadisk). An existing FILE is used in place, like --disk
 (--snapshot applies too).
+
+--data-generations DIR attaches the same template-backed data disk through a
+file-backed copy-on-write generation catalog instead of a plain image: the
+template is seeded into the catalog once, guest writes become records in
+--data-generation ID (default "main"), and a format mismatch is refused
+rather than clearing history. The catalog is created on first use and one
+writer holds its advisory lock until close/exit; fork, rewind, flatten and
+collect generations with the SDK's file-overlay functions.
+--snapshot keeps this boot's writes in memory without writing a generation.
+It cannot be combined with --data.
+
+--data-chunk-store-url URL stores the catalog's content-addressed chunk bytes
+in an HTTP object endpoint while catalog metadata and batch manifests stay in DIR.
+--data-chunk-store-id ID is required with it: a stable, non-secret binding id
+that makes reopening with another backend fail instead of splitting chunks.
+--data-chunk-store-prefix overrides the object key prefix.
+--data-chunk-store-list-objects enables S3 ListObjectsV2 enumeration for
+ownership-checked external garbage collection; use it only when the endpoint
+implements that API and the object namespace is dedicated to this catalog.
+--data-chunk-store-header HEADER=ENVVAR (repeatable) reads a header value from
+ENVVAR when the disk opens, so the secret is not part of the command or the
+worker-crossing spec.
+--data-chunk-store-headers-file FILE (outside DIR) reads {"schemaVersion":1,"headers":{...}}
+when the disk opens and again if object credentials are rejected, allowing an
+external agent to rotate object-store credentials without reopening the disk.
+Replace FILE atomically when rotating it.
+--data-chunk-store-sigv4 REGION signs object requests with AWS Signature
+Version 4. It needs --data-chunk-store-sigv4-access-key-env ENV and
+--data-chunk-store-sigv4-secret-key-env ENV; optional flags are
+--data-chunk-store-sigv4-session-token-env ENV and
+--data-chunk-store-sigv4-service SERVICE (default s3, also used for R2).
+Instead of credential environment variables,
+--data-chunk-store-sigv4-credentials-file FILE (outside DIR) reads a strict
+JSON credential file when the disk opens and again if object credentials are
+rejected; rotate it atomically.
+--data-chunk-store-sigv4-unsigned-payload uses UNSIGNED-PAYLOAD over HTTPS,
+avoiding a second hash of large object bodies but removing them from the
+signature. Environment variable names and credential-file paths, not secret
+values, cross the worker boundary.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -507,6 +551,20 @@ function downloadProgress(): (p: FetchDistroProgress) => void {
 }
 process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bundled" : initrdPath === "none" ? "none" : rel(initrdPath)}` +
 	`${distro ? `, distro ${/^https?:/.test(distro) ? distro : rel(distro)}` : ""}\n`);
+function resolveDataTemplate(what: string): { bytes: Uint8Array; from: string } {
+	const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
+	if (tplPath) {
+		if (!existsSync(tplPath)) {
+			process.stderr.write(`[host] ${what}: no template ${rel(tplPath)} (kernel/build.sh datadisk)\n`);
+			process.exit(1);
+		}
+		return { bytes: readFileSync(tplPath), from: rel(tplPath) };
+	}
+	if (bundled.datadisk) return { bytes: bundled.datadisk, from: "the bundled template" };
+	process.stderr.write(`[host] ${what}: no bundled template and no vendor/build/disk/kwdata.kwsparse.gz (kernel/build.sh datadisk)\n`);
+	process.exit(1);
+}
+
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
@@ -520,15 +578,120 @@ const addDisk = async (arg: string) => {
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
+const dataGenerationsDir = opt("data-generations");
+const dataGeneration = opt("data-generation", "main") ?? "main";
+const dataChunkStoreUrl = opt("data-chunk-store-url");
+const dataChunkStoreId = opt("data-chunk-store-id");
+const dataChunkStorePrefix = opt("data-chunk-store-prefix");
+const dataChunkStoreListObjects = flag("data-chunk-store-list-objects");
+const dataChunkStoreHeaderArgs = args.flatMap((a, i) => (a === "--data-chunk-store-header" ? [args[i + 1] ?? ""] : []));
+const dataChunkStoreHeadersFile = opt("data-chunk-store-headers-file");
+const dataChunkStoreSigv4Region = opt("data-chunk-store-sigv4");
+const dataChunkStoreSigv4AccessEnv = opt("data-chunk-store-sigv4-access-key-env");
+const dataChunkStoreSigv4SecretEnv = opt("data-chunk-store-sigv4-secret-key-env");
+const dataChunkStoreSigv4SessionEnv = opt("data-chunk-store-sigv4-session-token-env");
+const dataChunkStoreSigv4Service = opt("data-chunk-store-sigv4-service");
+const dataChunkStoreSigv4CredentialsFile = opt("data-chunk-store-sigv4-credentials-file");
+const dataChunkStoreSigv4UnsignedPayload = flag("data-chunk-store-sigv4-unsigned-payload");
+const usesDataChunkStore = args.some((a) => a.startsWith("--data-chunk-store"));
+if (usesDataChunkStore && !dataGenerationsDir) {
+	process.stderr.write("[host] --data-chunk-store-* needs --data-generations DIR\n");
+	process.exit(1);
+}
+if (usesDataChunkStore && (!dataChunkStoreUrl || !dataChunkStoreId)) {
+	process.stderr.write("[host] --data-chunk-store-url URL and --data-chunk-store-id ID are required together\n");
+	process.exit(1);
+}
+const usesSigv4 = args.some((a) => a.startsWith("--data-chunk-store-sigv4"));
+if (usesSigv4 && (!dataChunkStoreSigv4Region || (!dataChunkStoreSigv4CredentialsFile && (!dataChunkStoreSigv4AccessEnv || !dataChunkStoreSigv4SecretEnv)))) {
+	process.stderr.write("[host] --data-chunk-store-sigv4 REGION needs --data-chunk-store-sigv4-credentials-file FILE or both --data-chunk-store-sigv4-access-key-env ENV and --data-chunk-store-sigv4-secret-key-env ENV\n");
+	process.exit(1);
+}
+if (dataChunkStoreSigv4CredentialsFile && (dataChunkStoreSigv4AccessEnv || dataChunkStoreSigv4SecretEnv || dataChunkStoreSigv4SessionEnv)) {
+	process.stderr.write("[host] --data-chunk-store-sigv4-credentials-file cannot be combined with SigV4 credential environment variables\n");
+	process.exit(1);
+}
+let dataChunkStoreSigning: FileGenerationChunkStoreSigV4Spec | undefined;
+if (usesSigv4) {
+	const sigv4Base = {
+		kind: "sigv4" as const,
+		region: dataChunkStoreSigv4Region!,
+		...(dataChunkStoreSigv4Service === undefined ? {} : { service: dataChunkStoreSigv4Service }),
+		...(dataChunkStoreSigv4UnsignedPayload ? { unsignedPayload: true as const } : {}),
+	};
+	dataChunkStoreSigning = dataChunkStoreSigv4CredentialsFile ? {
+		...sigv4Base,
+		credentialsFile: dataChunkStoreSigv4CredentialsFile,
+	} : {
+		...sigv4Base,
+		accessKeyEnv: dataChunkStoreSigv4AccessEnv!,
+		secretKeyEnv: dataChunkStoreSigv4SecretEnv!,
+		...(dataChunkStoreSigv4SessionEnv === undefined ? {} : { sessionTokenEnv: dataChunkStoreSigv4SessionEnv }),
+	};
+}
+const dataChunkStoreHeaderEnv: Record<string, string> = {};
+for (const raw of dataChunkStoreHeaderArgs) {
+	const eq = raw.indexOf("=");
+	const header = raw.slice(0, eq);
+	const envName = raw.slice(eq + 1);
+	if (eq <= 0 || !envName || Object.prototype.hasOwnProperty.call(dataChunkStoreHeaderEnv, header)) {
+		process.stderr.write("[host] --data-chunk-store-header HEADER=ENVVAR (unique HEADER)\n");
+		process.exit(1);
+	}
+	dataChunkStoreHeaderEnv[header] = envName;
+}
+const dataChunkStore: FileGenerationDiskSpec["chunkStore"] | undefined = dataChunkStoreUrl && dataChunkStoreId ? {
+	kind: "http",
+	id: dataChunkStoreId,
+	baseUrl: dataChunkStoreUrl,
+	...(dataChunkStorePrefix === undefined ? {} : { prefix: dataChunkStorePrefix }),
+	...(dataChunkStoreListObjects ? { listObjects: true as const } : {}),
+	...(Object.keys(dataChunkStoreHeaderEnv).length ? { headerEnv: dataChunkStoreHeaderEnv } : {}),
+	...(dataChunkStoreHeadersFile === undefined ? {} : { headersFile: dataChunkStoreHeadersFile }),
+	...(dataChunkStoreSigning === undefined ? {} : { signing: dataChunkStoreSigning }),
+} : undefined;
+if (dataChunkStore) {
+	try {
+		fileGenerationChunkStoreOptions(dataChunkStore);
+	} catch (e) {
+		process.stderr.write(`[host] data disk: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
+if (dataPath && dataGenerationsDir) {
+	process.stderr.write("[host] --data and --data-generations are alternative data-disk formats; choose one\n");
+	process.exit(1);
+}
+if (!dataGenerationsDir && args.includes("--data-generation")) {
+	process.stderr.write("[host] --data-generation needs --data-generations DIR\n");
+	process.exit(1);
+}
+if (dataGenerationsDir) {
+	const template = resolveDataTemplate("--data-generations").bytes;
+	if (worker) {
+		diskSpecsOut.push({ kind: "file-generations", dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), ...(dataChunkStore === undefined ? {} : { chunkStore: dataChunkStore }) });
+	} else {
+		let opened;
+		try {
+			opened = await openFileGenerationDataDisk({ dir: dataGenerationsDir, generation: dataGeneration, template, snapshot: flag("snapshot"), log: (m) => process.stderr.write(`${m}\n`), ...fileGenerationChunkStoreOptions(dataChunkStore) });
+		} catch (e) {
+			if (typeof e === "object" && e !== null && "code" in e && e.code === "ELOCKED") {
+				process.stderr.write(`[host] data disk: ${(e as unknown as Error).message}\n`);
+				process.exit(1);
+			}
+			throw e;
+		}
+		disks.push(opened.disk);
+		if (opened.created) process.stderr.write(`[host] data disk: created generation catalog ${dataGenerationsDir} with generation ${dataGeneration}\n`);
+	}
+	process.stderr.write(`[host] data disk: generation ${dataGeneration} in ${dataGenerationsDir} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
+	if (dataChunkStore) process.stderr.write("[host] data disk: chunk bytes use the configured external HTTP object store\n");
+}
 if (dataPath) {
 	if (!existsSync(dataPath)) {
-		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
-		if (tplPath && !existsSync(tplPath)) {
-			process.stderr.write(`[host] --data: no ${dataPath} and no template ${rel(tplPath)} (kernel/build.sh datadisk)\n`);
-			process.exit(1);
-		}
-		const r = await createImageFromKwsparse(dataPath, tplPath ? readFileSync(tplPath) : bundled.datadisk!);
-		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${tplPath ? rel(tplPath) : "the bundled template"}\n`);
+		const template = resolveDataTemplate("--data");
+		const r = await createImageFromKwsparse(dataPath, template.bytes);
+		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${template.from}\n`);
 	}
 	await addDisk(dataPath);
 	process.stderr.write(`[host] data disk: ${dataPath} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);

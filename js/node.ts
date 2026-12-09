@@ -25,7 +25,15 @@ import { nodePlatform } from "./node/platform.ts";
 
 export * from "./core/index.ts";
 export { FileBase, FileDisk, createImageFromKwsparse, openDisk, openDistroDisk } from "./node/disk.ts";
+export { fileGenerationDataDiskIdentity, openFileGenerationDataDisk } from "./node/generation-disk.ts";
+export type { FileGenerationDataDisk, FileGenerationDataDiskOptions } from "./node/generation-disk.ts";
 export { FileChunkStoreBackend } from "./node/chunk-store-file.ts";
+export { FileOverlayStore } from "./node/file-overlay-store.ts";
+export type { FileOverlayCompactionResult } from "./node/file-overlay-store.ts";
+export { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, deleteFileOverlayGeneration, flattenFileOverlayGenerationChain, forkFileOverlayGeneration, listFileOverlayGenerations, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "./node/file-overlay-generations.ts";
+export type { FileOverlayGenerationCatalogOptions, FileOverlayGenerationChunkStoreOptions, FileOverlayGenerationFlattenResult, FileOverlayGenerationGcResult, FileOverlayGenerationLockOptions, FileOverlayGenerationMeta, FileOverlayGenerationOpenOptions } from "./node/file-overlay-generations.ts";
+export { FileOverlayGenerationLockError, lockFileOverlayGenerationCatalog } from "./node/file-overlay-generation-lock.ts";
+export type { FileOverlayGenerationCatalogLock } from "./node/file-overlay-generation-lock.ts";
 export { DistroFetchError, RELEASE_REPO, defaultCacheDir } from "./node/distro-fetch.ts";
 export type { FetchDistroOptions, FetchDistroProgress } from "./node/distro-fetch.ts";
 export type { OpenDiskOptions } from "./node/disk.ts";

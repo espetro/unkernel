@@ -19,6 +19,8 @@
 //                  under `persist`; the CLI's --disk URL, openHttpDisk()),
 //                  or with readOnly read straight from the server (a
 //                  distro image)
+//          "file-generations"  Node: a data disk seeded from a template,
+//                  whose copy-on-write generations live in a file catalog
 //          "data"  the persistent data disk (browsers: IndexedDB, or with
 //                  backend "opfs" OPFS extent files in a dedicated worker;
 //                  from the kernel bundle's unkernel.datadisk template or
@@ -98,7 +100,70 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
-export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
+/** Serializable AWS Signature Version 4 credentials lookup for object-store requests. */
+export type FileGenerationChunkStoreSigV4Spec = {
+	kind: "sigv4";
+	region: string;
+	/** Signing service, default s3 (also used by R2-style endpoints). */
+	service?: string;
+	/** Use UNSIGNED-PAYLOAD over HTTPS when the provider supports it, avoiding a second large-body hash at the cost of removing payload bytes from the signature. */
+	unsignedPayload?: boolean;
+} & (
+	| {
+		/** Environment variable containing the access key id. The value does not cross as spec data. */
+		accessKeyEnv: string;
+		/** Environment variable containing the secret access key. The value does not cross as spec data. */
+		secretKeyEnv: string;
+		/** Optional environment variable containing a session token. */
+		sessionTokenEnv?: string;
+		credentialsFile?: never;
+	}
+	| {
+		accessKeyEnv?: never;
+		secretKeyEnv?: never;
+		sessionTokenEnv?: never;
+		/** Node: strict JSON credential file {"schemaVersion":1,"accessKeyId":...,"secretAccessKey":...,"sessionToken"?}, outside the catalog and atomically replaced by a rotation agent. It is read when the disk opens and reread if the object endpoint rejects credentials. */
+		credentialsFile: string;
+	}
+);
+
+/** Serializable external chunk storage for a file-generation catalog. */
+export interface FileGenerationChunkStoreSpec {
+	kind: "http";
+	/** Stable non-secret catalog binding id (chunkStoreId), required so reopening cannot silently use another backend. */
+	id: string;
+	/** Endpoint prefix under which chunk objects live; see HttpChunkStoreBackend. */
+	baseUrl: string;
+	/** Object key prefix inside the endpoint, default "unkernel/chunks". */
+	prefix?: string;
+	/** Enable S3 ListObjectsV2 enumeration at baseUrl for ownership-checked garbage collection. Enable only for endpoints implementing that API. */
+	listObjects?: boolean;
+	/** Static authorization/proxy headers. Prefer headerEnv for secrets in Node so values do not cross as spec data. */
+	headers?: Record<string, string>;
+	/** Node: header name to environment variable name. Missing variables fail the open without exposing values. */
+	headerEnv?: Record<string, string>;
+	/** Node: JSON credential file {"schemaVersion":1,"headers":{...}}, read when the disk opens and reread if the object endpoint rejects credentials, so rotated secrets can be picked up without reopening the disk; rotation agents should replace it atomically; keep it outside the catalog directory. */
+	headersFile?: string;
+	/** Node: sign requests with AWS Signature Version 4 using environment- or credential-file-resolved credentials. */
+	signing?: FileGenerationChunkStoreSigV4Spec;
+}
+
+/** A Node data disk seeded once from a template, whose writes persist in a file-backed overlay generation catalog. */
+export interface FileGenerationDiskSpec extends SpecCommon {
+	kind: "file-generations";
+	/** Catalog root directory (relative paths are relative to the process's working directory). */
+	dir: string;
+	/** Generation to open, default "main". */
+	generation?: string;
+	/** A kwsparse image (gzipped or not), or "bundled": the kernel module's unkernel.datadisk section. */
+	template: Uint8Array | "bundled";
+	/** Keep this run's writes in memory instead of a new catalog generation. */
+	snapshot?: boolean;
+	/** External object storage for generation chunks. Metadata and batch manifests remain local files. */
+	chunkStore?: FileGenerationChunkStoreSpec;
+}
+
+export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | FileGenerationDiskSpec;
 
 /** The network device: a NetStack over a backend. */
 export interface NetSpec extends SpecCommon {

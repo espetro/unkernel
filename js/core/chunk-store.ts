@@ -5,8 +5,8 @@
 // The store is deliberately narrow: keys are SHA-256 digests, reads verify
 // bytes before returning them, and chunked manifests are strict trusted-input
 // data rather than executable metadata. Backend adapters live behind the same
-// conformance surface so memory, file and later OPFS/object stores behave the
-// same.
+// conformance surface so memory, file, HTTP object and later OPFS stores
+// behave the same.
 
 export const CHUNK_STORE_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_CHUNK_SIZE = 1024 * 1024;
@@ -26,12 +26,24 @@ export interface ChunkStoreUsage {
 	bytes: number;
 }
 
+/** One stored object visible to a backend that can enumerate its own chunk namespace. */
+export interface ChunkStoreEntry {
+	key: string;
+	bytes: number;
+}
+
 export interface ChunkStoreBackend {
 	readonly name?: string;
 	has(key: string): MaybeChunkPromise<boolean>;
 	get(key: string): MaybeChunkPromise<Uint8Array | undefined>;
 	put(key: string, data: Uint8Array): MaybeChunkPromise<void>;
 	delete?(key: string): MaybeChunkPromise<void>;
+	/**
+	 * Enumerate committed chunk objects with their byte sizes, when the backend
+	 * has a namespace listing operation. Listing is optional because the small
+	 * HTTP object subset used by presigned URLs has no portable list operation.
+	 */
+	list?(): MaybeChunkPromise<Iterable<ChunkStoreEntry> | AsyncIterable<ChunkStoreEntry>>;
 	usage?(): MaybeChunkPromise<ChunkStoreUsage>;
 	close?(): MaybeChunkPromise<void>;
 }
@@ -153,6 +165,16 @@ export class ChunkStore {
 		await this.backend.delete(assertChunkKey(key));
 	}
 
+	/** Validate and yield backend entries. Listing does not fetch or digest-verify object contents. */
+	async *list(): AsyncGenerator<ChunkStoreEntry> {
+		if (!this.backend.list) throw new Error(`chunk store ${this.name} does not support listing`);
+		for await (const entry of await this.backend.list()) {
+			assertChunkKey(entry.key);
+			if (!Number.isSafeInteger(entry.bytes) || entry.bytes < 0) throw new TypeError(`chunk store ${this.name} listed invalid byte size for ${entry.key}`);
+			yield { key: entry.key, bytes: entry.bytes };
+		}
+	}
+
 	async close(): Promise<void> {
 		await this.backend.close?.();
 	}
@@ -186,6 +208,10 @@ export class MemoryChunkStoreBackend implements ChunkStoreBackend {
 
 	delete(key: string): void {
 		this.chunks.delete(key);
+	}
+
+	list(): ChunkStoreEntry[] {
+		return [...this.chunks.entries()].map(([key, data]) => ({ key, bytes: data.byteLength }));
 	}
 
 	usage(): ChunkStoreUsage {
