@@ -35,6 +35,7 @@ Run the row for what you changed, and no more.
 | Immutable overlay generations (`js/core/overlay-generations.ts`, `js/node/file-overlay-store.ts`, `js/node/file-overlay-generations.ts`) | `pnpm typecheck`; `pnpm test:overlay-generations`; optional: `node test/overlay-generations-bench.ts` |
 | Sandbox fallback SPI (`js/core/sandbox.ts`) | `pnpm typecheck`; `pnpm test:sandbox`; optional: `node test/sandbox-bench.ts` |
 | Network | `pnpm test:net` |
+| Migration scanner (`js/node/scan.ts`, the CLI's `scan` subcommand) | `pnpm typecheck`; `pnpm test:scan`; optional: `node test/scan-bench.ts` |
 | SMP code (`CONFIG_SMP` paths, per-CPU data, IPIs, CPU parking, `js/core/cpu.ts`; kernel/smp.md) | `kernel/build.sh smp` (after `kernel`, so that the bundle carries the patch); kwtest with `--cpus 2` (the SMP kernel from the bundle) and once with `--kernel vendor/build/kernel-smp/vmlinux32.wasm --initrd base-test` (one CPU); `zig build test -Dkwemu-atomics=true` after a kwemu change |
 | Bundle and kernel patch (`bundle.mjs`, `kwdiff.mjs`, `kpatch.ts`, `kremap.ts`) | `KPATCH_UP=vendor/build/kernel/vmlinux32.wasm KPATCH_SMP=vendor/build/kernel-smp/vmlinux32.wasm pnpm test:kpatch` |
 | Page (`web/`) | `pnpm typecheck:web`; `node --test web/test/open.test.ts`; `pnpm build:web` |
