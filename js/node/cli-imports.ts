@@ -22,6 +22,7 @@ export { createImageFromKwsparse, openDisk, parseByteSize } from "./disk.ts";
 export { openFileGenerationDataDisk } from "./generation-disk.ts";
 export { fileGenerationChunkStoreOptions } from "./devices.ts";
 export { readCliSnapshotChunks, writeCliSnapshotChunks } from "./snapshot-chunks-cli.ts";
+export { collectCliSnapshotChunkGarbage } from "./snapshot-chunk-gc.ts";
 export { distroFetcher, isCheckout, defaultCacheDir } from "./distro-fetch.ts";
 export { checkForUpdate } from "./update-check.ts";
 export { wispBackend } from "../core/net-wisp.ts";

@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
-	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
+	collectCliSnapshotChunkGarbage, decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend, checkForUpdate, defaultCacheDir,
 } = await import("./node/cli-imports.ts");
 
@@ -68,6 +68,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
        [--update-check] [--no-update-check]
 
        unkernel wisp-server [--host HOST] [--port N] [--token TOKEN] [--credit N]
+       unkernel snapshot-gc DIR [--dry-run] [--keep KEY]... [--json]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -390,6 +391,10 @@ unkernel, host-side WASI, Bolo, scriptc/pyscriptc or remote-native fallback.
 It does not execute or rewrite the workload. JSON is the default output;
 --markdown writes a report and --strict exits 1 on a blocker diagnostic.
 
+unkernel snapshot-gc DIR deletes objects no longer reachable from DIR/latest
+and any --keep keys while holding the store lock; use --dry-run first when in
+doubt.
+
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
 
@@ -397,7 +402,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
 const args = process.argv.slice(2);
-if (args.includes("--help") || args.includes("-h")) {
+if ((args.includes("--help") || args.includes("-h")) && args[0] !== "snapshot-gc") {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
 }
@@ -449,6 +454,43 @@ if (args[0] === "scan") {
 		process.exit(2);
 	}
 }
+
+if (args[0] === "snapshot-gc") {
+	const gcUsage = "Usage: unkernel snapshot-gc DIR [--dry-run] [--keep sha256:KEY]... [--json]\n";
+	if (args.includes("--help") || args.includes("-h")) {
+		process.stdout.write(gcUsage);
+		process.exit(0);
+	}
+	const dir = args[1];
+	const keep: string[] = [];
+	let dryRun = false;
+	let json = false;
+	let valid = !!dir && !dir.startsWith("--");
+	for (let i = 2; valid && i < args.length; i++) {
+		const arg = args[i]!;
+		if (arg === "--dry-run") dryRun = true;
+		else if (arg === "--json") json = true;
+		else if (arg === "--keep" && args[i + 1] && !args[i + 1]!.startsWith("--")) keep.push(args[++i]!);
+		else valid = false;
+	}
+	if (!valid) {
+		process.stderr.write(gcUsage);
+		process.exit(1);
+	}
+	try {
+		const result = await collectCliSnapshotChunkGarbage(dir!, { keep, dryRun });
+		if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+		else process.stdout.write(
+			`${dir}: ${result.dryRun ? "would reclaim" : "reclaimed"} ${result.unreachableChunks} unreachable chunks (${(result.unreachableBytes / 1048576).toFixed(2)} MiB) and ${result.tempFiles} temporary files (${(result.tempBytes / 1048576).toFixed(2)} MiB); ` +
+			`kept ${result.chunksKept} chunks (${(result.bytesKept / 1048576).toFixed(2)} MiB) from ${result.roots.length} root${result.roots.length === 1 ? "" : "s"} in ${result.durationMs.toFixed(1)} ms\n`,
+		);
+		process.exit(0);
+	} catch (error) {
+		process.stderr.write(`[host] snapshot chunk GC failed: ${(error as Error).message}\n`);
+		process.exit(1);
+	}
+}
+
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
 	return i >= 0 ? args[i + 1] : def;
