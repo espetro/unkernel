@@ -37,7 +37,7 @@
 // a signal name without "SIG", for the program), EOF (7: with PIPES, close
 // the program's stdin). Guest -> host: OPENED (1: u16 version, u32 features
 // (bit 0: PIPES, EOF and STDERR; bit 1: CONNECT; bit 2: USER; bit 3: DETACH,
-// ATTACH and REPLAY), u32 pid (0 with CONNECT),
+// ATTACH and REPLAY; bit 4: DETACH with PIPES), u32 pid (0 with CONNECT),
 // u32 pts (0xffffffff with PIPES or CONNECT)), DATA (2: the pty, or
 // stdout), EXIT (4: u8 how (0 exited, 1 signal), u8 code, u8 core_dumped),
 // ERROR (5: a UTF-8 message, then the guest closes), STDERR (8: with
@@ -54,14 +54,16 @@
 // Detachable sessions (DETACH): a reset of the connection under the
 // session (what a snapshot restore does to every vsock connection the new
 // host does not keep) detaches it instead of hanging it up, and an ATTACH
-// within its timeout takes it over again: same program, pid and pty. The
-// host's own close still hangs it up. An unknown or ended session is an
-// ERROR "ENOENT: ...", a guest from before ATTACH refuses the critical
-// option ("unknown critical OPEN option"); both are PtyError ENOENT here.
-// REPLAY: the last 64 KiB of output, cut where a fresh terminal can start,
-// behind the terminal modes in force there; a full-screen program (the
-// alternate screen) then gets SIGWINCH twice (one row short, then the
-// size) so that it redraws. kwtty.c has the details.
+// within its timeout takes it over again: same program, pid and pty or
+// pipes. The host's own close still hangs it up. An unknown or ended
+// session is an ERROR "ENOENT: ...", a guest from before ATTACH refuses the
+// critical option ("unknown critical OPEN option"); both are PtyError
+// ENOENT here. REPLAY: the last 64 KiB of pty output, cut where a fresh
+// terminal can start, behind the terminal modes in force there; a
+// full-screen program (the alternate screen) then gets SIGWINCH twice (one
+// row short, then the size) so that it redraws. Pipes have no terminal
+// state or replay: output written while detached stays in the pipes.
+// kwtty.c has the details.
 //
 // The protocol code only uses the Vsock interface, so it works the same
 // inline and in worker mode, and test/tty.test.ts runs it against a fake
@@ -78,6 +80,7 @@ export const TTY_MAX_WRITE = 4096;
 /** Frame header: type, flags, u16 length. */
 export const TTY_HEADER_SIZE = 4;
 export const TTY_MAX_PAYLOAD = 0xffff;
+const TTY_NO_PTS = 0xffffffff;
 /** Frame flag: a receiver that does not know the type must fail the session. */
 export const TTY_FLAG_CRITICAL = 1;
 /** Option tag bit: a receiver that does not know the tag must fail the session. */
@@ -113,6 +116,8 @@ export const TTY_FEATURE_CONNECT = 2;
 export const TTY_FEATURE_USER = 4;
 /** OPENED feature bit: the guest has DETACH, ATTACH and REPLAY (PtyOptions.detachable, attachPty()). */
 export const TTY_FEATURE_DETACH = 8;
+/** OPENED feature bit: the guest has DETACH with PIPES (PipeOptions.detachable). */
+export const TTY_FEATURE_DETACH_PIPES = 16;
 /** How long a detached session waits for an attach unless PtyOptions.detachTimeout says otherwise (kwtty.c DETACH_MS). */
 export const TTY_DETACH_TIMEOUT = 60000;
 
@@ -271,7 +276,22 @@ export interface SpawnOptions {
 	signal?: AbortSignal;
 }
 
-export interface PtyOptions extends SpawnOptions, Partial<PtySize> {
+export interface DetachableSessionOptions {
+	/**
+	 * A session that survives a snapshot restore (kwtty's DETACH): when the
+	 * connection is reset under it (a restored kernel resets every vsock
+	 * connection), the guest keeps the program and its pty or pipes,
+	 * detached, for `detachTimeout`, and attach() with `sessionId` takes it
+	 * over in the restored machine. close() and kill() still end it. A
+	 * guest without the feature opens an ordinary session (`sessionId`
+	 * undefined).
+	 */
+	detachable?: boolean;
+	/** How long a detached session waits for attach() before it is hung up, in ms of the guest's monotonic time (which a restore continues). Default TTY_DETACH_TIMEOUT (60 s). */
+	detachTimeout?: number;
+}
+
+export interface PtyOptions extends SpawnOptions, Partial<PtySize>, DetachableSessionOptions {
 	/** On a pty (the default). */
 	pty?: true;
 	/** Default 80 columns by 24 rows. */
@@ -279,28 +299,20 @@ export interface PtyOptions extends SpawnOptions, Partial<PtySize> {
 	rows?: number;
 	/** TERM for the program (printable ASCII, at most 64 bytes). Default "xterm-256color". */
 	term?: string;
-	/**
-	 * A session that survives a snapshot restore (kwtty's DETACH): when the
-	 * connection is reset under it (a restored kernel resets every vsock
-	 * connection), the guest keeps the program and its pty, detached, for
-	 * `detachTimeout`, and attach() with `Pty.sessionId` takes it over in the
-	 * restored machine. close() and kill() still end it. A guest without
-	 * the feature opens an ordinary session (`sessionId` undefined).
-	 */
-	detachable?: boolean;
-	/** How long a detached session waits for attach() before it is hung up, in ms of the guest's monotonic time (which a restore continues). Default TTY_DETACH_TIMEOUT (60 s). */
-	detachTimeout?: number;
 }
 
 /** A detachable session as a snapshot records it (KernelSnapshot.ttys): what attach() needs. */
 export interface TtySessionSnapshot {
-	/** Pty.sessionId. */
+	/** Pty.sessionId or Subprocess.sessionId. */
 	id: string;
 	pid: number;
+	/** The pty number, or 0xffffffff for pipes. */
 	pts: number;
-	/** The size last set. */
+	/** The size last set (0 for pipes). */
 	cols: number;
 	rows: number;
+	/** false: a pipes session; absent: a pty (as in snapshots written before pipes could detach). */
+	pty?: false;
 }
 
 /** What attach() takes. */
@@ -318,8 +330,8 @@ export interface AttachOptions extends Partial<PtySize> {
 	signal?: AbortSignal;
 }
 
-/** spawn() on pipes: stdin, stdout and stderr are pipes, with no pty (and no TERM unless `env` sets it). */
-export interface PipeOptions extends SpawnOptions {
+/** spawn() on pipes: stdin, stdout and stderr are pipes, with no pty (and no TERM unless `env` sets it). `detachable` is as on a pty, but a reattached pipe session has no replay. */
+export interface PipeOptions extends SpawnOptions, DetachableSessionOptions {
 	pty: false;
 }
 
@@ -416,6 +428,12 @@ export interface Subprocess extends AsyncDisposable {
 	readonly version: number;
 	/** The guest's feature bits (TTY_FEATURE_PIPES). */
 	readonly features: number;
+	/**
+	 * The id attach() takes after a snapshot restore: set for a session
+	 * spawned with `detachable` on a guest that has the feature, and for
+	 * one attach() gave, else undefined.
+	 */
+	readonly sessionId: string | undefined;
 	/**
 	 * The program's stdin. Strings are UTF-8, sent in DATA frames of at most
 	 * 4096 bytes. close() sends EOF (the program reads end of file); a write
@@ -529,7 +547,7 @@ export function encodeTtyOpen(opts: PtySize & { term?: string; env?: Record<stri
 		opt(TTY_OPT_USER | (u === "" || u === "root" || u === "0" || opts.asDefault ? 0 : TTY_OPT_CRITICAL), enc.encode(u));
 	}
 	if (opts.detach) {
-		if (opts.pipes || opts.connect !== undefined) throw new RangeError("kwtty: only a session on a pty can be detachable");
+		if (opts.connect !== undefined) throw new RangeError("kwtty: a connection cannot be detachable");
 		const t = opts.detach.timeout ?? 0;
 		if (!Number.isInteger(t) || t < 0 || t > 0xffffffff) throw new RangeError(`kwtty: detachTimeout ${t} is not an integer number of ms from 0 to 2^32 - 1`);
 		const id = sessionIdBytes(opts.detach.id);
@@ -697,6 +715,12 @@ class Session {
 	readonly pid: number;
 	readonly version: number;
 	readonly features: number;
+	/** @internal OPENED's pts field (0xffffffff for pipes); Pty re-exposes it as pts. */
+	readonly ptsNumber: number;
+	readonly pipes: boolean;
+	readonly sessionId: string | undefined;
+	/** @internal `ended` has not settled yet. */
+	live = true;
 	exitCode: number | null = null;
 	readonly ended: Promise<PtyEnd>;
 	#conn: VsockConnection;
@@ -712,7 +736,7 @@ class Session {
 	#encoder: TextEncoder | undefined;
 
 	constructor(conn: VsockConnection, reader: ReadableStreamDefaultReader<Uint8Array>, writer: WritableStreamDefaultWriter<Uint8Array | string>,
-		parser: TtyFrameParser, opened: Opened) {
+		parser: TtyFrameParser, opened: Opened, pipes = false, vsock?: Vsock, sessionId?: string) {
 		this.#conn = conn;
 		this.#reader = reader;
 		this.#writer = writer;
@@ -720,11 +744,21 @@ class Session {
 		this.pid = opened.pid;
 		this.version = opened.version;
 		this.features = opened.features;
+		this.ptsNumber = opened.pts;
+		this.pipes = pipes;
+		this.sessionId = sessionId;
 		this.ended = new Promise((resolve, reject) => {
 			this.#resolve = resolve;
 			this.#reject = reject;
 		});
 		this.ended.catch(() => {}); // a session nobody awaits is no unhandled rejection
+		if (sessionId !== undefined && vsock) {
+			let set = detachables.get(vsock);
+			if (!set) detachables.set(vsock, (set = new Set()));
+			set.add(this);
+			const gone = () => set.delete(this);
+			this.ended.then(gone, gone);
+		}
 	}
 
 	protected get done(): boolean {
@@ -835,6 +869,7 @@ class Session {
 	#finish(end: PtyEnd | PtyError): void {
 		if (this.#done) return;
 		this.#done = true;
+		this.live = false;
 		if (!(end instanceof PtyError) && end.type === "exit") this.exitCode = end.code;
 		if (end instanceof PtyError) this.#reject(end);
 		else this.#resolve(end);
@@ -880,16 +915,21 @@ class Session {
 }
 
 /** The detachable sessions open on each Vsock (ttySessions(), for a snapshot). */
-const detachables = new WeakMap<Vsock, Set<PtySession>>();
+const detachables = new WeakMap<Vsock, Set<Session>>();
 
 /**
- * The detachable sessions open on `vsock` now (live Ptys with a sessionId),
- * as a snapshot records them (KernelSnapshot.ttys).
+ * The detachable sessions open on `vsock` now (live Ptys and Subprocesses
+ * with a sessionId), as a snapshot records them (KernelSnapshot.ttys).
  */
 export function ttySessions(vsock: Vsock | undefined): TtySessionSnapshot[] {
 	const set = vsock && detachables.get(vsock);
 	if (!set) return [];
-	return [...set].filter((s) => s.live).map((s) => ({ id: s.sessionId!, pid: s.pid, pts: s.pts, cols: s.cols, rows: s.rows }));
+	return [...set].filter((s) => s.live).map((s) => ({
+		id: s.sessionId!, pid: s.pid, pts: s.ptsNumber,
+		cols: s.pipes ? 0 : (s as PtySession).cols,
+		rows: s.pipes ? 0 : (s as PtySession).rows,
+		...(s.pipes ? { pty: false } : {}),
+	}));
 }
 
 class PtySession extends Session implements Pty {
@@ -897,28 +937,14 @@ class PtySession extends Session implements Pty {
 	cols: number;
 	rows: number;
 	readonly output: ReadableStream<Uint8Array>;
-	readonly sessionId: string | undefined;
-	/** @internal `ended` has not settled yet. */
-	live = true;
 
 	constructor(conn: VsockConnection, reader: ReadableStreamDefaultReader<Uint8Array>, writer: WritableStreamDefaultWriter<Uint8Array | string>,
 		parser: TtyFrameParser, opened: Opened, size: PtySize, vsock: Vsock, sessionId?: string) {
-		super(conn, reader, writer, parser, opened);
+		super(conn, reader, writer, parser, opened, false, vsock, sessionId);
 		this.pts = opened.pts;
 		this.cols = size.cols;
 		this.rows = size.rows;
 		this.output = this.stream(TTY_DATA);
-		this.sessionId = sessionId;
-		if (sessionId !== undefined) {
-			let set = detachables.get(vsock);
-			if (!set) detachables.set(vsock, (set = new Set()));
-			set.add(this);
-			const gone = () => {
-				this.live = false;
-				set.delete(this);
-			};
-			this.ended.then(gone, gone);
-		}
 	}
 
 	write(data: Uint8Array | string): Promise<void> {
@@ -943,8 +969,8 @@ class PipeSession extends Session implements Subprocess {
 	readonly stderr: ReadableStream<Uint8Array>;
 
 	constructor(conn: VsockConnection, reader: ReadableStreamDefaultReader<Uint8Array>, writer: WritableStreamDefaultWriter<Uint8Array | string>,
-		parser: TtyFrameParser, opened: Opened) {
-		super(conn, reader, writer, parser, opened);
+		parser: TtyFrameParser, opened: Opened, vsock?: Vsock, sessionId?: string) {
+		super(conn, reader, writer, parser, opened, true, vsock, sessionId);
 		this.stdout = this.stream(TTY_DATA);
 		this.stderr = this.stream(TTY_STDERR);
 		// EOF once the writes before it are sent; nothing to close once the session is over.
@@ -1135,18 +1161,18 @@ function newSessionId(): string {
 }
 
 /**
- * Take over a detachable session (PtyOptions.detachable) by its id, or as
+ * Take over a detachable session (`detachable` at spawn) by its id, or as
  * a snapshot recorded it (KernelSnapshot.ttys), typically in a machine
  * restored from a snapshot, where the restore detached it. Resolves with a
- * live Pty (the same pid and pts; with `replay`, the default, its output
- * starts with the session's recent output) once the guest took it over; a
- * connection that still had the session is closed (its Pty ends "lost").
- * Rejects with PtyError ENOENT when there is no such session (never
- * spawned in this machine, ended, or hung up after its timeout) or the
- * guest's kwtty cannot reattach (an image from before ATTACH), and
- * otherwise as spawnPty().
+ * live Pty or Subprocess (the same pid and pty or pipes; for a pty with
+ * `replay`, the default, its output starts with the session's recent
+ * output) once the guest took it over; a connection that still had the
+ * session is closed (its object ends "lost"). Rejects with PtyError ENOENT
+ * when there is no such session (never spawned in this machine, ended, or
+ * hung up after its timeout) or the guest's kwtty cannot reattach (an
+ * image from before ATTACH), and otherwise as spawnPty().
  */
-export async function attachPty(vsock: Vsock, session: string | TtySessionSnapshot, opts: AttachOptions = {}): Promise<Pty> {
+export async function attachPty(vsock: Vsock, session: string | TtySessionSnapshot, opts: AttachOptions = {}): Promise<Pty | Subprocess> {
 	const saved = typeof session === "string" ? undefined : session;
 	const id = typeof session === "string" ? session : session.id;
 	const size: PtySize = { cols: opts.cols ?? saved?.cols ?? DEFAULT_COLS, rows: opts.rows ?? saved?.rows ?? DEFAULT_ROWS, xpixel: opts.xpixel, ypixel: opts.ypixel };
@@ -1162,6 +1188,7 @@ export async function attachPty(vsock: Vsock, session: string | TtySessionSnapsh
 		}
 		throw e;
 	}
+	if (s.opened.pts === TTY_NO_PTS) return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened, vsock, id);
 	return new PtySession(s.conn, s.reader, s.writer, s.parser, s.opened, size, vsock, id);
 }
 
@@ -1170,11 +1197,25 @@ export async function attachPty(vsock: Vsock, session: string | TtySessionSnapsh
  * no file: the user's login shell, reading stdin), as spawnPty() otherwise. A
  * guest without PIPES (a kernel from before them) refuses it: EREMOTE.
  */
-export async function spawnSubprocess(vsock: Vsock, file?: string, args: readonly string[] = [], opts: SpawnOptions = {}): Promise<Subprocess> {
-	// Not in the type, but plain JavaScript can pass it: refuse rather than open a session that does not survive a restore.
-	if ((opts as PtyOptions).detachable) throw new RangeError("kwtty: only a session on a pty can be detachable");
-	const s = await openProgram(vsock, (asDefault) => encodeTtyOpen({ ...opts, cols: 0, rows: 0, file, args, pipes: true, ...(asDefault ? { user: DEFAULT_USER, asDefault } : {}) }), opts);
-	return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened);
+export async function spawnSubprocess(vsock: Vsock, file?: string, args: readonly string[] = [], opts: SpawnOptions & DetachableSessionOptions = {}): Promise<Subprocess> {
+	const { detachable, detachTimeout, ...rest } = opts;
+	const detach = detachable ? { id: newSessionId(), timeout: detachTimeout } : undefined;
+	const payload = (asDefault: boolean, withDetach: boolean) => encodeTtyOpen({
+		...rest, cols: 0, rows: 0, file, args, pipes: true, ...(withDetach ? { detach } : {}),
+		...(asDefault ? { user: DEFAULT_USER, asDefault } : {}),
+	});
+	const start = performance.now();
+	let s: Awaited<ReturnType<typeof openProgram>>;
+	try {
+		s = await openProgram(vsock, (asDefault) => payload(asDefault, true), opts);
+	} catch (e) {
+		// kwtty before pipe sessions could detach refuses the combination outright instead of ignoring DETACH.
+		if (!detach || !(e instanceof PtyError && e.code === "EREMOTE" && e.message === "kwtty: DETACH needs a pty (not PIPES)")) throw e;
+		const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
+		s = await openProgram(vsock, (asDefault) => payload(asDefault, false), { ...opts, timeout: Math.max(1, timeout - (performance.now() - start)) });
+	}
+	const id = detach && s.opened.features & TTY_FEATURE_DETACH_PIPES ? detach.id : undefined;
+	return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened, vsock, id);
 }
 
 /**
@@ -1191,6 +1232,8 @@ export function execSubprocess(vsock: Vsock, file: string, args?: readonly strin
 export async function execSubprocess(vsock: Vsock, file: string, args: readonly string[] = [], opts: ExecOptions = {}): Promise<ExecResult<string | Uint8Array>> {
 	const { input, encoding = "utf8", maxBuffer = DEFAULT_MAX_BUFFER, ...spawnOpts } = opts;
 	if (!file) throw new RangeError("kwtty: exec() needs a program (file)");
+	// Not in ExecOptions, but plain JavaScript can pass it: exec() could not return the session id.
+	if ((spawnOpts as DetachableSessionOptions).detachable) throw new RangeError("kwtty: exec() cannot be detachable");
 	const p = await spawnSubprocess(vsock, file, args, spawnOpts);
 	const signal = opts.signal;
 	let failure: PtyError | undefined;
@@ -1359,7 +1402,7 @@ export function spawnOn(vsock: Vsock | undefined, file?: string, args?: readonly
 }
 
 /** attachPty() for an instance's `vsock`, with a clear error when the instance has none. */
-export function attachOn(vsock: Vsock | undefined, session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty> {
+export function attachOn(vsock: Vsock | undefined, session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess> {
 	if (!vsock) return Promise.reject(noDevice("attach()"));
 	return attachPty(vsock, session, opts);
 }
