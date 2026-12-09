@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -57,6 +57,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE]
+       unkernel wisp-server [--host HOST] [--port N] [--token TOKEN] [--credit N]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -130,6 +131,10 @@ Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+unkernel wisp-server runs a local Wisp server for browser instances; it prints
+a tokenized ws://127.0.0.1 URL and forwards TCP and UDP through this machine
+until Ctrl-C. Anyone with the URL can use this machine's network while the
+server runs.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
 DERP, and they reach the guest, which gets the address on a tailscale0
@@ -323,6 +328,36 @@ const opt = (name: string, def?: string): string | undefined => {
 	return i >= 0 ? args[i + 1] : def;
 };
 const flag = (name: string) => args.includes(`--${name}`);
+
+if (args[0] === "wisp-server") {
+	const commandOpt = (name: string, def?: string): string | undefined => {
+		const i = args.indexOf(`--${name}`);
+		if (i >= 0 && (i + 1 >= args.length || args[i + 1]!.startsWith("--"))) {
+			process.stderr.write(`[host] wisp-server: --${name} needs a value\n`);
+			process.exit(1);
+		}
+		return opt(name, def);
+	};
+	try {
+		const server = await startWispServer({
+			host: commandOpt("host", "127.0.0.1"),
+			port: Number(commandOpt("port", "0")),
+			token: commandOpt("token"),
+			credit: Number(commandOpt("credit", "64")),
+		});
+		process.stdout.write(`Wisp server: ${server.url}\n`);
+		process.stdout.write("Use this URL as the browser page's Wisp server. Anyone with it can use this machine's network while this process runs. Ctrl-C stops it.\n");
+		await new Promise<void>((resolve) => {
+			process.once("SIGINT", resolve);
+			process.once("SIGTERM", resolve);
+		});
+		await server.close();
+		process.exit(0);
+	} catch (e) {
+		process.stderr.write(`[host] wisp-server: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
 
 const positional = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
 const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []));
