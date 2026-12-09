@@ -37,15 +37,12 @@ export interface CliSnapshotChunkGcOptions {
 	keep?: string[];
 	/** Scan and report without deleting. */
 	dryRun?: boolean;
-	/** Override an existing lock. Dangerous unless the caller has verified that its owner is gone. */
-	forceLock?: boolean;
 }
 
 export interface CliSnapshotChunkGcResult {
 	schemaVersion: 1;
 	dir: string;
 	dryRun: boolean;
-	lockForced: boolean;
 	roots: string[];
 	chunksBefore: number;
 	bytesBefore: number;
@@ -146,7 +143,7 @@ export async function collectCliSnapshotChunkGarbage(dir: string, options: CliSn
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`${dir}: no such snapshot chunk store`);
 		throw error;
 	}
-	const lock = await acquireCliSnapshotLock(dir, "gc", { force: options.forceLock });
+	const lock = await acquireCliSnapshotLock(dir, "gc");
 	try {
 		const scan = await scanStore(dir);
 		const roots: string[] = [];
@@ -203,7 +200,6 @@ export async function collectCliSnapshotChunkGarbage(dir: string, options: CliSn
 			schemaVersion: 1,
 			dir,
 			dryRun: !!options.dryRun,
-			lockForced: !!options.forceLock,
 			roots,
 			chunksBefore,
 			bytesBefore,

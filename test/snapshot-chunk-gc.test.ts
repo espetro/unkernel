@@ -139,6 +139,15 @@ test("a dead same-host owner's stale lock is removed before writing", async (t) 
 	assert.equal(existsSync(join(dir, "lock")), false);
 });
 
+test("GC refuses a store with no latest or explicit keep root", async (t) => {
+	const dir = await tempStore(t);
+	const store = new ChunkStore(new FileChunkStoreBackend(dir, "test"));
+	const orphan = await store.put(new Uint8Array([1, 2, 3]));
+	await assert.rejects(collectCliSnapshotChunkGarbage(dir), /no latest snapshot and no --keep/);
+	const hex = orphan.key.slice("sha256:".length);
+	assert.equal(existsSync(join(dir, hex.slice(0, 2), hex.slice(2))), true);
+});
+
 test("the CLI reports machine-readable GC results without booting a kernel", async (t) => {
 	const dir = await tempStore(t);
 	await twoCheckpoints(dir);
