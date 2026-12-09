@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, wispBackend, checkForUpdate, defaultCacheDir,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -64,6 +64,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--restore FILE [--restore-digest DIGEST | --restore-provenance FILE] [--save-provenance] |
         --restore-chunks DIR [--restore-chunk-key KEY]] [--snapshot-compression none|deflate]
        [--checkpoint-chunks DIR [--checkpoint-interval SECONDS]] [--verify-net-audit FILE]
+       [--update-check] [--no-update-check]
 
        unkernel wisp-server [--host HOST] [--port N] [--token TOKEN] [--credit N]
 
@@ -296,6 +297,15 @@ SDK's vm.connect()), not the network, so it works with --no-net too, and it
 needs vsock. Half-closes pass through; a refused guest port resets the host
 connection.
 
+--update-check reads npm's latest dist-tag (even when the daily cache is
+fresh), prints whether this versioned installed package is current, and exits;
+it does not update files itself because pnpm/npm owns the installation. In a
+packaged interactive run the CLI also checks in the background at most once a
+day and says when a newer version exists. The check never runs from a source
+checkout or a non-interactive invocation unless --update-check is given;
+--no-update-check or UNKERNEL_NO_UPDATE_CHECK disables it. The cached result is
+in the unkernel cache directory, not in the guest or its disks.
+
 --wasi (prototype) runs the guest's WASI programs (wasm32-wasi .wasm files,
 preview 1 or 0, executable, run by path; wasi-threads too) on this host's
 wasm engine, each in a worker thread of its own (one per wasm thread): the
@@ -430,6 +440,58 @@ if (args[0] === "wisp-server") {
 	} catch (e) {
 		process.stderr.write(`[host] wisp-server: ${(e as Error).message}\n`);
 		process.exit(1);
+	}
+}
+
+if (flag("update-check") && flag("no-update-check")) {
+	process.stderr.write("[host] --update-check and --no-update-check do not go together\n");
+	process.exit(2);
+}
+const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown };
+const cliVersion = typeof packageJson.version === "string" ? packageJson.version : "";
+const updateCheckAbort = new AbortController();
+const updateCacheFile = (): string | undefined => {
+	try {
+		return path.join(defaultCacheDir(), "update-check.json");
+	} catch {
+		return undefined;
+	}
+};
+const printUpdateCheck = (result: NonNullable<Awaited<ReturnType<typeof checkForUpdate>>>, manual: boolean): void => {
+	if (result.updateAvailable) {
+		process.stderr.write(`[host] unkernel ${result.latestVersion} is available (this is ${result.currentVersion}); update with your package manager, for example: pnpm dlx unkernel@latest\n`);
+	} else if (manual) {
+		process.stderr.write(`[host] unkernel is current (${result.currentVersion})\n`);
+	}
+};
+if (flag("update-check")) {
+	if (isCheckout(root)) {
+		process.stderr.write("[host] --update-check needs a versioned installed package; a source checkout's package.json is not release-stamped\n");
+		process.exit(2);
+	}
+	const cacheFile = updateCacheFile();
+	const result = cacheFile && await checkForUpdate({
+		currentVersion: cliVersion,
+		cacheFile,
+		force: true,
+		timeoutMs: 5000,
+	});
+	if (!result) {
+		process.stderr.write("[host] update check failed: the npm registry could not be read\n");
+		process.exit(1);
+	}
+	printUpdateCheck(result, true);
+	process.exit(0);
+}
+// Packaged interactive runs check npm at most once a day, off the boot path.
+// Source checkouts have no release-stamped version; non-interactive runs stay
+// quiet for scripts. UNKERNEL_NO_UPDATE_CHECK and --no-update-check opt out.
+if (!flag("no-update-check") && !process.env.UNKERNEL_NO_UPDATE_CHECK && process.stderr.isTTY && !isCheckout(root)) {
+	const cacheFile = updateCacheFile();
+	if (cacheFile) {
+		void checkForUpdate({ currentVersion: cliVersion, cacheFile, signal: updateCheckAbort.signal }).then((result) => {
+			if (result?.updateAvailable) printUpdateCheck(result, false);
+		}, () => {});
 	}
 }
 
@@ -1268,6 +1330,7 @@ function finish(res: ExitResult): void {
 
 function finishNow(res: ExitResult): never {
 	if (checkpointTimer) clearInterval(checkpointTimer);
+	updateCheckAbort.abort();
 	if (interactive) process.stdin.setRawMode(false);
 	sound.close(flag("stats") ? vm.stats().sound : undefined);
 	soundIn.close(flag("stats") ? vm.stats().soundIn : undefined);
