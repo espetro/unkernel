@@ -119,6 +119,8 @@ export type { VaContextStats, VaOption, VaOptions, VaStats, VaStatus } from "./v
 export { Deframer, MUX, StreamHost, frame } from "./gl-stream.ts";
 export type { StreamHostStats, VtestRenderer } from "./gl-stream.ts";
 export type { CommandErrorCode, CommandsOption, HostCommand, HostCommandContext, HostCommandResult } from "./commands.ts";
+export { HostJobPump } from "./host-jobs.ts";
+export type { HostJobBody, HostJobInvocation, HostJobLauncher, HostJobPumpOptions, HostJobPumpStats } from "./host-jobs.ts";
 export { SHM_PAGE_SIZE, ShmClient, ShmDevice, ShmError, ShmInPlace, ShmShareServer, inlineShm } from "./shm.ts";
 export type { InlineShmFile, Shm, ShmBackend, ShmCall, ShmCallResult, ShmCloseReason, ShmDeviceOptions, ShmDeviceStats, ShmFile, ShmInfo, ShmLocal, ShmPlace, ShmStats } from "./shm.ts";
 export { FakeSerialBackend, IRQ_SERIAL, SERIAL_MAX_PORTS, SerialDevice, SerialHost, decodeSerialConfig, encodeSerialConfig } from "./serial.ts";

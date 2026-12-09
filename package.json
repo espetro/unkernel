@@ -51,7 +51,7 @@
   "scripts": {
     "build": "obuild",
     "typecheck": "tsc -p .",
-    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
+    "test": "pnpm typecheck && pnpm test:update-check && pnpm test:try-spec && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:snapshot && pnpm test:sandbox && pnpm test:scan && pnpm test:net && pnpm test:host-jobs && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:update-check": "node --test test/update-check.test.ts",
     "test:try-spec": "node --test test/try-spec.test.ts",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
@@ -66,6 +66,8 @@
     "test:http": "node --test test/http.test.ts",
     "test:ws": "node --test test/ws.test.ts",
     "test:jit": "node --test test/jit.test.ts",
+    "test:host-jobs": "node --test test/host-jobs.test.ts",
+    "test:host-jobs-kernel": "node --test test/host-jobs-kernel.test.ts",
     "test:host-yield": "node --test test/host-yield.test.ts",
     "test:kpatch": "node --test test/kpatch.test.ts",
     "test:profile": "node --test test/profile.test.ts",
