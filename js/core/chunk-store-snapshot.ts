@@ -59,6 +59,11 @@ export interface SnapshotChunkWriteResult {
 	stats: SnapshotChunkWriteStats;
 }
 
+/** WebCrypto digest input cannot be a view of shared memory, while real snapshot memory often is. */
+function unsharedBytes(bytes: Uint8Array): Uint8Array {
+	return bytes.buffer instanceof SharedArrayBuffer ? bytes.slice() : bytes;
+}
+
 function bad(message: string): never {
 	throw new ChunkManifestError(`snapshot chunk manifest: ${message}`);
 }
@@ -168,7 +173,7 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	let reusedMemoryChunks = 0, writtenMemoryChunks = 0, writtenMemoryBytes = 0;
 	for (const index of nonzero) {
 		const bytes = memory.subarray(index * SNAPSHOT_MEMORY_CHUNK_BYTES, (index + 1) * SNAPSHOT_MEMORY_CHUNK_BYTES);
-		const put = await store.put(bytes);
+		const put = await store.put(unsharedBytes(bytes));
 		if (put.reused) reusedMemoryChunks++;
 		else {
 			writtenMemoryChunks++;
@@ -177,7 +182,7 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 		chunks.push({ index, key: put.key });
 	}
 	let inputKey: string | undefined;
-	if (snapshot.input.byteLength) inputKey = (await store.put(snapshot.input)).key;
+	if (snapshot.input.byteLength) inputKey = (await store.put(unsharedBytes(snapshot.input))).key;
 	const manifest: SnapshotChunkManifest = {
 		schemaVersion: SNAPSHOT_CHUNKS_SCHEMA_VERSION,
 		snapshotVersion: 1,
