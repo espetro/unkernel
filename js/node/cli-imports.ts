@@ -18,7 +18,7 @@ export { FakeUsbBackend } from "../core/usb-fake.ts";
 export { formatProfile, symbolizeProfile } from "../core/profile.ts";
 export { createImageFromKwsparse, openDisk } from "./disk.ts";
 export { distroFetcher, isCheckout } from "./distro-fetch.ts";
-export { wispBackend } from "../core/net-wisp.ts";
+export { parseWispServerList, wispBackend } from "../core/net-wisp.ts";
 export { tailscaleArgs } from "./tailscale-args.ts";
 export { directBackend } from "./net.ts";
 export { nodeFs } from "./nodefs.ts";
