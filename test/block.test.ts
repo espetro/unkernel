@@ -14,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { BaseDisk, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, OP_FLUSH, REQ_STATUS, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { openHttpDiskBase } from "../js/core/devices.ts";
 import { DistroDisk } from "../js/core/distro.ts";
 import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
@@ -494,6 +494,33 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 			d.close();
 		}
 		assert.equal(new FileDisk(file, { readOnly: true }).persistent, false);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("FileDisk: requestSync's flush waiter trails host completion", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-flush-order-"));
+	try {
+		const file = path.join(dir, "data.img");
+		fs.writeFileSync(file, new Uint8Array(8 * B));
+		const d = new FileDisk(file);
+		const k = fakeKernel([d]);
+		const req = 1024;
+		const events: string[] = [];
+		const push = k.block.done.push.bind(k.block.done);
+		k.block.done.push = (...args) => {
+			events.push("host-completion");
+			return push(...args);
+		};
+		const waiter = d.whenFlushed(d.flushSeq);
+		void waiter.then(() => events.push("flush-waiter"));
+		k.dv().setUint32(req + 4, OP_FLUSH, true);
+		assert.equal(k.block.submit(BigInt(req)), 1, "the flush stays in flight after submit");
+		await waiter;
+		assert.deepEqual(events, ["host-completion", "flush-waiter"], "requestSync cannot win the race with the kernel's flush completion");
+		assert.equal(k.dv().getInt32(req + REQ_STATUS, true), 0);
+		d.close();
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
