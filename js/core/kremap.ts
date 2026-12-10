@@ -9,6 +9,10 @@
 // build tool runs this same code, so both sides agree byte for byte.
 // Universal: no Node or DOM APIs.
 
+import { moduleSections } from "./wasm-sections.ts";
+
+export { moduleSections } from "./wasm-sections.ts";
+
 /** Index maps from the base's numbering to the target's (an entry for every base index). */
 export interface Remap {
 	funcs: Int32Array;
@@ -125,19 +129,6 @@ class Out {
 	}
 }
 
-/** Section boundaries of a module: [id, start, payloadStart, end][]. */
-export function moduleSections(w: Uint8Array): [number, number, number, number][] {
-	let p = 8;
-	const out: [number, number, number, number][] = [];
-	while (p < w.length) {
-		const start = p, id = w[p++]!;
-		let size = 0, s = 1, c: number;
-		do { c = w[p++]!; size += (c & 0x7f) * s; s *= 128; } while (c & 0x80);
-		out.push([id, start, p, p + size]);
-		p += size;
-	}
-	return out;
-}
 
 /** The kinds of immediates walkBody() reports. */
 export type ImmKind = "func" | "global" | "type" | "blocktype" | "const32" | "const64" | "offset";
