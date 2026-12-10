@@ -276,7 +276,10 @@ point `?wisp=` at your own proxy.
 its tokenized `ws://127.0.0.1` URL; paste it there (or pass it to
 `wispBackend()`) while the process runs. Anyone with the URL can use the
 machine's network, so do not share it or bind the server beyond loopback
-without meaning to.
+without meaning to. Wisp v2 servers are negotiated automatically; one that
+requires password authentication takes the credentials in the endpoint URL
+(`wss://user:password@host/`), and `npx unkernel wisp-server --auth
+user:password` requires them of v2 clients.
 
 | Browser | Status |
 | --- | --- |

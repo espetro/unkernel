@@ -2336,10 +2336,19 @@ parts that are easy to get wrong.
   `hostLoopback`, 10.0.2.2 goes to the host's 127.0.0.1.
 - `wispBackend()` multiplexes connections and UDP flows (stream type 2,
   one DATA packet per datagram, no credit; dropped while the WebSocket
-  buffers more than 1 MiB) over one WebSocket to a Wisp v1 server. The
-  SDK names no server: the caller passes one (the page's is
+  buffers more than 1 MiB) over one WebSocket to a Wisp v1 or v2 server.
+  The client answers a v2 server's INFO handshake with its own (UDP and
+  stream-open confirmation, plus the password extension when the endpoint
+  carries credentials, `wss://user:password@host/` or the
+  username/password options; key authentication is not implemented). The
+  `wisp-v2` subprotocol, which is what makes a server speak v2, is offered
+  only where v2 is needed — an endpoint with credentials — because a
+  server that does not echo it fails the WebSocket itself; credentialless
+  endpoints stay v1-compatible.
+  The SDK names no server: the caller passes one (the page's is
   `web/src/net.ts` DEFAULT_WISP_SERVERS, web.md). With several URLs, all
-  are opened at once and the first handshake wins. Logs carry the URLs.
+  are opened at once and the first handshake wins. Logs carry the URLs
+  without their credentials.
 - `headers` are sent with the handshake where the WebSocket takes them
   (Node, Deno, Bun; browsers ignore it). Node's WebSocket sends no Origin
   of its own, and the SDK adds none.

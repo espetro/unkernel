@@ -68,7 +68,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
        [--checkpoint-chunks DIR [--checkpoint-interval SECONDS]] [--verify-net-audit FILE]
        [--update-check] [--no-update-check]
 
-       unkernel wisp-server [--host HOST] [--port N] [--token TOKEN] [--credit N]
+       unkernel wisp-server [--host HOST] [--port N] [--token TOKEN] [--credit N] [--auth user:password] [--motd TEXT]
        unkernel snapshot-gc DIR [--dry-run] [--keep KEY]... [--json]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -187,7 +187,11 @@ The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-policy FILE reads a declarative L4/DNS egress policy JSON document
 (js/core/net-policy-spec.ts); policy-load, denied and error audit events are logged.
 --net-wisp URL[,URL...] sends the guest's TCP and UDP through Wisp server(s) instead; several are raced and the fastest handshake wins.
-unkernel wisp-server runs a local Wisp server for browser instances; it prints
+Wisp v2 servers are negotiated automatically; a server that requires password
+authentication takes the credentials in the URL (wss://user:password@host/).
+unkernel wisp-server runs a local Wisp server for browser instances; --auth user:password
+requires Wisp v2 password authentication (clients connect with the credentials
+in the URL, wss://user:password@host/). It prints
 a tokenized ws://127.0.0.1 URL and forwards TCP and UDP through this machine
 until Ctrl-C. Anyone with the URL can use this machine's network while the
 server runs.
@@ -510,13 +514,26 @@ if (args[0] === "wisp-server") {
 		return opt(name, def);
 	};
 	try {
+		const authArg = commandOpt("auth");
+		let auth: { username: string; password: string } | undefined;
+		if (authArg !== undefined) {
+			const at = authArg.indexOf(":");
+			if (at < 1) throw new Error("--auth takes user:password");
+			auth = { username: authArg.slice(0, at), password: authArg.slice(at + 1) };
+		}
 		const server = await startWispServer({
 			host: commandOpt("host", "127.0.0.1"),
 			port: Number(commandOpt("port", "0")),
 			token: commandOpt("token"),
 			credit: Number(commandOpt("credit", "64")),
+			auth,
+			motd: commandOpt("motd"),
 		});
 		process.stdout.write(`Wisp server: ${server.url}\n`);
+		if (auth) {
+			const endpoint = server.url.replace(/^(wss?:\/\/)/, `$1${encodeURIComponent(auth.username)}:<password>@`);
+			process.stdout.write(`Wisp v2 password authentication is required; connect as ${endpoint}\n`);
+		}
 		process.stdout.write("Use this URL as the browser page's Wisp server. Anyone with it can use this machine's network while this process runs. Ctrl-C stops it.\n");
 		await new Promise<void>((resolve) => {
 			process.once("SIGINT", resolve);
