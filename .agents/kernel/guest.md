@@ -45,6 +45,13 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
   SDK's and CLI's `zswap`, the page's Swap option) zswap keeps the pages
   compressed in memory first. data-stop swaps the file off before it
   unmounts or remounts `/data`.
+- `kw.tz=ZONE` sets the distro root's timezone to the IANA zone after the
+  overlay is mounted: `/etc/localtime` links to
+  `/usr/share/zoneinfo/ZONE` and `/etc/timezone` carries the name. The
+  browser page adds it from the host browser's time zone; an explicit
+  `kw.tz=` in its command line wins. A zone the image does not carry, or a
+  name outside the tz database's path characters, is ignored with a
+  `kw-tz:` message and the image's default stays (usually UTC).
 - `kw.root=base`, no image labelled kwroot (`createKernel()` without
   `distro`, the CLI's `--distro none`), or an image that does not mount or
   boot (also one whose init runs `/usr/bin/kwtty`: from before kwbox, Guest

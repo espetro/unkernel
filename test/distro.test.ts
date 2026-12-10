@@ -96,6 +96,21 @@ for (const name of ["alpine", "debian"]) {
 			await poweroff(vm);
 		});
 
+		test("without kw.tz the distro default stays UTC", async (t) => {
+			const vm = await boot(t, { distro: img!.file });
+			assert.equal(await sh(vm, "date '+%Z %z'"), "UTC +0000");
+			await poweroff(vm);
+		});
+
+		test("kw.tz=ZONE sets /etc/localtime and the libc timezone", async (t) => {
+			const zone = "Europe/Madrid";
+			const vm = await boot(t, { distro: img!.file, cmdline: `${bundled!.cmdline} kw.tz=${zone}` });
+			assert.equal(await sh(vm, "readlink /etc/localtime"), `/usr/share/zoneinfo/${zone}`);
+			assert.equal(await sh(vm, "cat /etc/timezone"), zone);
+			assert.equal(await sh(vm, "date '+%Z %z'"), await sh(vm, `TZ=${zone} date '+%Z %z'`));
+			await poweroff(vm);
+		});
+
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
 			const vm = await boot(t, { distro: img!.file });
 			const tools = ["fx", "claude", "opencode", "node", "npm", "npx", "bun", "bunx", "uv", "uvx"];

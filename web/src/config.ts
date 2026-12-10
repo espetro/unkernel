@@ -26,7 +26,9 @@
 //                                      (swapDefault()): zram on phones and tablets and with up to
 //                                      ZRAM_AUTO_MAX_MIB of memory, else none. A resumed session
 //                                      keeps the command line it was saved with
-//   ?append=<cmdline>                  kernel command line
+//   ?append=<cmdline>                  kernel command line (the browser's IANA time zone is added
+//                                      as kw.tz=ZONE on a fresh boot unless it already has kw.tz=;
+//                                      a resumed session keeps the one it was saved with)
 //   ?net=0                             no network device (else: the Wisp server(s), default:
 //                                      the project's)
 //   ?wisp=<url>[,<url>...] | ?wisp=0   Wisp servers to race (0 = no network device)

@@ -15,6 +15,8 @@
 #      process of it compiled, and its speed no longer depends on where a
 #      run's layout puts its hot pages in kwemu's direct-mapped data TLB;
 #      with kw.zram=, swap on zram (zram_swap below);
+#      kw.tz=ZONE sets the root's timezone to the IANA zone, where its
+#      zoneinfo has it;
 #   2. /data: the data disk (ext4 labelled kwdata), if the host attached one,
 #      its file system grown to the device (kwbox growfs); with
 #      kw.swapfile=, swap on /data/swapfile (swap_file below);
@@ -75,13 +77,14 @@ base_shell() {
 	exec /bin/busybox init
 }
 
-mode= aslr=0 zram= swapfile=
+mode= aslr=0 zram= swapfile= timezone=
 for a in $(cat /proc/cmdline); do
 	case $a in
 	kw.root=*) mode=${a#kw.root=} ;;
 	kw.zram=*) zram=${a#kw.zram=} ;;
 	kw.swapfile=*) swapfile=${a#kw.swapfile=} ;;
 	kw.aslr=*) aslr=${a#kw.aslr=} ;;
+	kw.tz=*) timezone=${a#kw.tz=} ;;
 	esac
 done
 case $mode in
@@ -276,6 +279,23 @@ if [ -z "$ut" ]; then
 	check || base_shell "the $name image cannot boot: $bad"
 fi
 state
+
+# kw.tz=ZONE: the root's timezone, an IANA zone name as the tz database
+# spells it (Europe/Madrid; no spaces, so it fits the kernel command line).
+# /etc/localtime is a symlink into the distro's zoneinfo and /etc/timezone
+# the name, which Debian's tools read. An unknown or unsafe name changes
+# nothing: the distro's default (usually UTC) stays.
+set_timezone() {
+	case $1 in
+	'' | /* | *..* | *[!A-Za-z0-9_+./-]*)
+		say "kw-tz: ignoring kw.tz=$1 (an IANA zone name such as Europe/Madrid)"
+		return ;;
+	esac
+	[ -f "/mnt/usr/share/zoneinfo/$1" ] || { say "kw-tz: ignoring kw.tz=$1: the image has no /usr/share/zoneinfo/$1"; return; }
+	ln -sf "/usr/share/zoneinfo/$1" /mnt/etc/localtime || { say "kw-tz: cannot link /etc/localtime for kw.tz=$1"; return; }
+	printf '%s\n' "$1" > /mnt/etc/timezone 2>/dev/null || true
+}
+[ -z "$timezone" ] || set_timezone "$timezone"
 
 # The base root is a lower layer now (/kw/layer): it must not change.
 mount -o remount,ro / || say "kw-overlay: cannot make the base root read-only"
