@@ -34,9 +34,9 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
 const {
-	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
+	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBootBytes, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn, parseByteSize,
 	collectCliSnapshotChunkGarbage, decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readCliSnapshotChunks, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeCliSnapshotChunks, writeSnapshotProvenance,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, parseWispServerList, wispBackend, checkForUpdate, defaultCacheDir, compileNetPolicySpec,
+	moduleIsMemory64Bytes, nodeFs, nodePlatform, openDisk, openFileGenerationDataDisk, fileGenerationChunkStoreOptions, serveWasiPrograms, smpKernelFromBundle, startWispServer, symbolizeProfile, tailscaleArgs, verifyNetPolicyAuditExport, parseWispServerList, wispBackend, checkForUpdate, defaultCacheDir, compileNetPolicySpec,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -725,31 +725,31 @@ if (workerTransport && workerTransport !== "shared" && workerTransport !== "mess
 	process.exit(1);
 }
 
-const t0 = performance.now();
-let module: WebAssembly.Module;
+let kernelBytes: Uint8Array;
+let bundled: ReturnType<typeof bundledBootBytes>;
 let kernelHasErofs = false;
 try {
-	let bytes: Uint8Array = readFileSync(kernelPath);
+	kernelBytes = readFileSync(kernelPath);
 	// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
 	if (smpCpus > 1) {
 		const tp = performance.now();
-		const smp = await smpKernelFromBundle(bytes);
+		const smp = await smpKernelFromBundle(kernelBytes);
 		if (smp) {
-			bytes = smp;
+			kernelBytes = smp;
 			process.stderr.write(`[host] SMP kernel from the bundle's patch (${(performance.now() - tp).toFixed(0)} ms)\n`);
 		}
 	}
-	module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+	// The bytes cross into createKernel(): with --worker the worker starts while this
+	// thread compiles them there, and inline createKernel() compiles them itself.
 	// A message of the kernel's erofs driver (fs/erofs/super.c): it can mount erofs images.
-	kernelHasErofs = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).includes("cannot find valid erofs superblock");
+	kernelHasErofs = Buffer.from(kernelBytes.buffer, kernelBytes.byteOffset, kernelBytes.byteLength).includes("cannot find valid erofs superblock");
+	bundled = bundledBootBytes(kernelBytes);
 } catch (e) {
 	const err = e as NodeJS.ErrnoException;
 	const hint = err.code === "ENOENT" && !kernelOpt ? " (build it with kernel/build.sh base, or pass --kernel)" : "";
 	process.stderr.write(`[host] cannot load the kernel ${rel(kernelPath)}: ${err.message}${hint}\n`);
 	process.exit(1);
 }
-const tCompile = performance.now() - t0;
-const bundled = bundledBoot(module);
 // The bundle's initramfs; for a kernel without one, a source checkout's base.cpio.
 const useBundle = initrdOpt === "bundled" && !!bundled.initrd;
 if (initrdOpt === "bundled" && !useBundle && !existsSync(path.join(root, "vendor/build/initramfs/base.cpio"))) {
@@ -1200,7 +1200,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, smpBringup: smpBringupArg as "deferred" | "boot" | "first-idle", onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: kernelBytes, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, smpBringup: smpBringupArg as "deferred" | "boot" | "first-idle", onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),
@@ -1488,7 +1488,7 @@ function finishNow(res: ExitResult): never {
 	camera.close(flag("stats") ? vm.stats().camera : undefined);
 	if (flag("stats")) {
 		const s = vm.stats();
-		process.stderr.write(`[host] ${path.basename(kernelPath)} (${moduleIsMemory64(module) ? "memory64" : "32-bit memory"}), compile ${tCompile.toFixed(0)} ms, ran ${(s.uptimeMs / 1000).toFixed(2)} s, ` +
+		process.stderr.write(`[host] ${path.basename(kernelPath)} (${moduleIsMemory64Bytes(kernelBytes) ? "memory64" : "32-bit memory"}), compile ${s.compileMs.toFixed(0)} ms, ran ${(s.uptimeMs / 1000).toFixed(2)} s, ` +
 			`switches ${s.switches}, idles ${s.idles}, yields ${s.yields}\n`);
 		if (s.display) process.stderr.write(`[host] display: ${s.display.attaches} attaches (opens and mode changes), ${s.display.detaches} closes\n`);
 		if (s.gpu) process.stderr.write(`[host] gpu: ${s.gpu.commands} commands (${s.gpu.errors} errors), ${s.gpu.transfers} transfers (${(s.gpu.transferBytes / 1048576).toFixed(1)} MiB copied), ${s.gpu.flushes} flushes, ${s.gpu.cursor} cursor\n`);

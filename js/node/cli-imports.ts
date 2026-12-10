@@ -9,7 +9,7 @@ export { KernelInstance, createKernelOn } from "../core/instance.ts";
 export { decodeSnapshotParts, encodeSnapshotParts, validSnapshotDigest } from "../core/snapshot.ts";
 export { snapshotProvenanceMismatch } from "../core/snapshot-provenance.ts";
 export { readSnapshotProvenance, writeSnapshotProvenance } from "./snapshot-provenance.ts";
-export { bundledBoot, moduleIsMemory64 } from "../core/kernel.ts";
+export { bundledBoot, bundledBootBytes, moduleIsMemory64Bytes } from "../core/kernel.ts";
 export { smpKernelFromBundle } from "../core/kpatch.ts";
 export { NetStack } from "../core/net.ts";
 export { verifyNetPolicyAuditExport } from "../core/net-policy-audit-chain.ts";
