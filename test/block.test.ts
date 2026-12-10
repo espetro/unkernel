@@ -870,6 +870,11 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
+		const t0 = Date.now();
+		while (s.ranges.at(-1)?.[0] !== 6 * CS) {
+			assert.ok(Date.now() - t0 < 2000, `read-ahead did not reach the server: ${JSON.stringify(s.ranges)}`);
+			await new Promise((r) => setTimeout(r, 10));
+		}
 		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
 		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));
