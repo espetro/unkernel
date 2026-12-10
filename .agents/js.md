@@ -81,7 +81,8 @@ parts that are easy to get wrong.
 
 ## Behaviour to keep
 
-- `createKernel()` (`js/core/instance.ts`) wraps the `Kernel` class
+- `createKernel()` (`js/core/create-kernel.ts`, booting through
+  `js/core/instance.ts`) wraps the `Kernel` class
   (`js/core/kernel.ts`: imports, JSPI, IRQs). With no `kernel` option it
   loads the bundle, with no `distro` it boots the base shell
   (busybox, the kw tools, kwtty; kernel/guest.md), and with no `net`
@@ -533,10 +534,11 @@ parts that are easy to get wrong.
 - Works on Node and in browsers, with disks, network, display, evdev,
   sound, the camera, vsock, shm, serial ports and USB. Owner side `js/core/worker-host.ts`
   (`WorkerKernel`), worker side `js/core/worker-serve.ts` (`serveKernel()`,
-  which calls `createKernelOn()`, so defaults, progress and errors match
-  inline mode), messages `js/core/worker-protocol.ts`; all universal, no
-  DOM. Bindings (`Platform.spawnWorker`): Node `js/node/worker.ts` and
-  `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
+  which calls `bootWorkerKernel()` in `instance.ts` and shares the local
+  boot with inline mode). The owner entry in `create-kernel.ts` starts the
+  worker and renderer hosts. Messages are in `js/core/worker-protocol.ts`.
+  These modules stay platform-neutral. Bindings (`Platform.spawnWorker`):
+  Node `js/node/worker.ts` and `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
   `web-worker-entry.ts`, with `js/web/platform.ts` (shared by `js/web.ts`
   and `web/src/sdk.ts`). `autoMemoryMiB()` reads `navigator`, so it runs
   on the owner's thread and goes in the boot message.
@@ -676,7 +678,7 @@ parts that are easy to get wrong.
   one; a second restore of such a snapshot is refused (`snapshot: its
   memory is empty`). The worker drops its reference once the kernel's
   memory holds the snapshot, so a restored tab keeps one copy, not two
-  (once the worker's engine collects). Neither `createKernelOn()` (its
+  (once the worker's engine collects). Neither `bootLocalKernel()` (its
   closures keep its scope) nor `Kernel` (KernelConfig.restore) keeps the
   snapshot after the boot, in either mode: a caller that drops its own
   leaves it to the collector (`test/api.test.ts`).
@@ -770,7 +772,7 @@ parts that are easy to get wrong.
     serves in about 1 ms.
 - vsock in a worker: the protocol (VsockHost) runs on the owner, so
   `WorkerKernel.vsock` is the same object as inline; the worker's kernel
-  only passes packets (`createKernelOn` with `vsock: { raw }`), in order.
+  only passes packets (`bootWorkerKernel` with `vsock: { raw }`), in order.
   Credit bounds what is in flight. The owner's packets reach the kernel
   through the shared transport's ring (at its next clock read; as
   messages they waited for its yield, up to 20 ms under load: 2026-11-22,
@@ -1859,7 +1861,7 @@ parts that are easy to get wrong.
   -EPROTO (logged, 20 per device), a device gone -ESHUTDOWN for
   everything in flight, a missing isochronous method -ENOSYS.
 - Worker mode: UsbDevice and UsbHost are in the kernel's worker
-  (`createKernelOn` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
+  (`bootWorkerKernel` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
   `UsbRemote` (`WorkerKernel.usb`), "usb" messages both ways. attach() asks
   the backend's `workerKey()` (WebUsbBackend: its ids, when no other
   granted device has the same); with one, the worker opens the device
