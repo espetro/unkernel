@@ -416,29 +416,47 @@ pub inline fn newBlock(cpu: *Cpu) BlockState {
     return .{ .st = cpu.priv.jit.threshold };
 }
 
-/// Block-table replacement (kwemu lookupSlow): of a set's two ways, the one
-/// with less to lose: an empty way, else the one with less countdown
-/// progress (compiled counts as more than any); `alt` decides a tie. The
-/// way that stays loses half its progress, so a block that stopped running
+/// Block-table replacement (kwemu lookupSlow): of a set's ways, the one
+/// with less to lose: an empty way, else the one with least countdown
+/// progress (compiled counts as more than any); `alt` breaks ties by rotating
+/// through the ways. On a real eviction (all ways occupied), surviving
+/// counting ways lose half their progress, so a block that stopped running
 /// does not keep its way for ever.
-pub fn victim(cpu: *Cpu, ways: *[2]Block, alt: u8) usize {
-    const h0 = heatOf(cpu, &ways[0]);
-    const h1 = heatOf(cpu, &ways[1]);
-    if (h0 == h1) {
-        if (kwemu.stats_on and h0 == std.math.maxInt(u32)) kwemu.gx(cpu, kwemu.Gx.v_both_compiled, 1);
-        return alt;
+pub fn victim(cpu: *Cpu, ways: *[kwemu.block_ways]Block, alt: u8) usize {
+    const start: usize = alt & (kwemu.block_ways - 1);
+    var w: usize = start;
+    var min_h: u32 = std.math.maxInt(u32);
+    var any_compiled = false;
+    for (0..kwemu.block_ways) |k| {
+        const i = (start + k) & (kwemu.block_ways - 1);
+        const h = heatOf(cpu, &ways[i]);
+        if (h == std.math.maxInt(u32)) any_compiled = true;
+        if (h < min_h) {
+            min_h = h;
+            w = i;
+        }
     }
-    const w: usize = @intFromBool(h1 < h0);
-    const keep = &ways[1 - w];
-    const s = keep.jx.st;
-    if (kwemu.stats_on and s >= compiled and @min(h0, h1) != 0) {
+    if (min_h == std.math.maxInt(u32)) {
+        if (kwemu.stats_on) kwemu.gx(cpu, kwemu.Gx.v_both_compiled, 1);
+        return start;
+    }
+    if (ways[w].pc == std.math.maxInt(u64)) return w; // empty way: not an eviction
+    if (kwemu.stats_on and any_compiled and min_h != 0) {
         kwemu.gx(cpu, kwemu.Gx.v_by_compiled, 1);
-        kwemu.gx(cpu, kwemu.Gx.v_by_compiled_lost, @min(h0, h1));
+        kwemu.gx(cpu, kwemu.Gx.v_by_compiled_lost, min_h);
     }
-    if (s != never and s < compiled) {
-        kwemu.gx(cpu, kwemu.Gx.v_halved, 1);
-        kwemu.gx(cpu, kwemu.Gx.v_halved_lost, (cpu.priv.jit.threshold -| s) / 2);
-        keep.jx.st = s + (cpu.priv.jit.threshold -| s) / 2;
+    const thresh = cpu.priv.jit.threshold;
+    // Halve only one surviving counting way (matching 2-way's 1-block decay
+    // rate so abandoned blocks still age out without starving active ones).
+    for (1..kwemu.block_ways) |k| {
+        const keep = &ways[(w + k) & (kwemu.block_ways - 1)];
+        const s = keep.jx.st;
+        if (s != never and s < compiled) {
+            kwemu.gx(cpu, kwemu.Gx.v_halved, 1);
+            kwemu.gx(cpu, kwemu.Gx.v_halved_lost, (thresh -| s) / 2);
+            keep.jx.st = s + (thresh -| s) / 2;
+            break;
+        }
     }
     return w;
 }
@@ -741,6 +759,7 @@ pub const W = struct {
     pub const local_tee = 0x22;
     pub const i32_load = 0x28;
     pub const i64_load = 0x29;
+    pub const i32_load16_u = 0x2f;
     pub const i64_store = 0x37;
     pub const i32_const = 0x41;
     pub const i64_const = 0x42;
@@ -964,13 +983,18 @@ pub const Region = struct {
     idx: [max_members]u32 = undefined,
     /// Member being emitted.
     cur: usize = 0,
-    /// Nesting levels of the dispatch loop and of the current member's loop.
+    /// Nesting levels of the dispatch loop and of the current member's loop,
+    /// and the number of members in the current dispatch loop (v1: rg.n, v2: cluster size).
     top: u32 = 0,
     self: u32 = 0,
+    cl_len: u32 = 0,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it) and its position in that function's `br_table`.
     cl: [max_members]u8 = undefined,
     pos: [max_members]u8 = undefined,
+    /// Byte offset in `State.buf` of each member's 5-byte padded `b.op`
+    /// i32.const in `checkedEntry`, patched after `tenure` succeeds.
+    op_patch: [max_members]usize = undefined,
 
     pub fn block(rg: *const Region, m: usize) *const Block {
         return &rg.cpu.priv.blocks[rg.idx[m]];
@@ -1125,6 +1149,8 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
+            /// Base index in `__indirect_function_table` (constant for this CPU instance).
+            slot_base: u32 = 0,
 
             fn init(st: *State, region: ?*Region) Emit {
                 return .{
@@ -1136,6 +1162,7 @@ pub fn Jit(comptime I: type) type {
                     .wide_mul = st.caps & cap_wide_mul != 0,
                     .rg = region,
                     .chain = st.chain,
+                    .slot_base = st.slot_base,
                 };
             }
 
@@ -1164,6 +1191,15 @@ pub fn Jit(comptime I: type) type {
                     v >>= 7;
                     if ((v == 0 and b & 0x40 == 0) or (v == -1 and b & 0x40 != 0)) return e.op(b);
                     e.op(b | 0x80);
+                }
+            }
+            /// Patch a 5-byte padded signed LEB128 i32 at `at`.
+            pub fn patchSleb32(buf: *[buf_size]u8, at: usize, v0: i32) void {
+                var v: i64 = v0;
+                for (0..5) |i| {
+                    const b: u8 = @truncate(@as(u64, @bitCast(v)) & 0x7f);
+                    v >>= 7;
+                    buf[at + i] = if (i < 4) b | 0x80 else b;
                 }
             }
             /// A 5-byte (padded) u32 LEB placeholder; returns its position.
@@ -1409,10 +1445,19 @@ pub fn Jit(comptime I: type) type {
                 }
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
                 if (e.v2 and rg.cl[t] != rg.cl[rg.cur]) return e.transferV2(rg, t);
-                e.k64(2 * @as(u64, if (e.v2) rg.pos[t] else t));
-                e.set(l_next);
+                const cur_pos: u32 = if (e.v2) rg.pos[rg.cur] else @intCast(rg.cur);
+                const tgt_pos: u32 = if (e.v2) rg.pos[t] else @intCast(t);
                 e.site = 2;
                 I.sync(e);
+                if (tgt_pos > cur_pos) {
+                    // Forward edge inside the dispatch loop: break directly out of the
+                    // enclosing block that ends right before target's checkedEntry.
+                    e.op(W.br);
+                    e.uleb(e.nest - (rg.top + 2 * (rg.cl_len - tgt_pos)));
+                    return;
+                }
+                e.k64(2 * @as(u64, tgt_pos));
+                e.set(l_next);
                 e.op(W.br);
                 e.uleb(e.nest - rg.top);
             }
@@ -1509,7 +1554,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_add);
                     e.set(l_jl);
                 }
-                if (rg.memberAt(pc)) |t| e.toMember(rg, t);
+                if (rg.memberAt(pc)) |t| return e.toMember(rg, t);
                 e.statInc(Jx.region_out);
                 e.exit(pc, code_done_side);
                 e.brExit();
@@ -1529,7 +1574,7 @@ pub fn Jit(comptime I: type) type {
             /// one block, whose side exits return code_side + k: refund the
             /// rest of the block here first (as `run` would), as a region's
             /// side exits do.
-            pub fn chainOut(e: *Emit, side_ninsn: ?u64) void {
+            pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool) void {
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
                     e.get(I.l_code);
@@ -1570,99 +1615,105 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_eqz);
                 e.op(W.br_if);
                 e.uleb(0);
-                // Growth along exits (`noteExit`), counted here: an exit from
-                // an open region (pool entry cur_slot) towards a block of
-                // another module counts towards that block's `hits`; the
-                // exit that would reach the region's threshold goes to `run`,
-                // whose noteExit counts it and grows the region.
-                const own = l_next;
-                const h = l_cur;
-                const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
-                e.set(own);
+                // Growth along exits (`noteExit`), omitted for closed/full/self-loop
+                // modules that can never grow.
+                const tslot = l_next;
                 e.get(lt);
                 e.k64(slot_mask);
                 e.op(W.i64_and);
-                e.get(own);
-                e.op(W.i64_ne);
-                e.open(W.@"if", W.void_t);
-                e.get(l_cpu);
-                e.get(own);
-                e.k64(3);
-                e.op(W.i64_shl);
-                e.op(W.i64_add);
-                e.addr();
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "page"));
-                e.k64(page_closed);
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.open(W.@"if", W.void_t);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, hits_off);
-                e.k64(1);
-                e.op(W.i64_add);
-                e.set(h);
-                e.get(h);
-                e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                // max(1, size >> 10)
-                e.get(l_cpu);
-                e.get(own);
-                e.k64(1);
-                e.op(W.i64_shl);
-                e.op(W.i64_add);
-                e.addr();
-                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
-                e.k64(10);
-                e.op(W.i64_shr_u);
-                e.set(I.l_va);
-                e.k64(1);
-                e.get(I.l_va);
-                e.get(I.l_va);
-                e.op(W.i64_eqz);
-                e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
-                e.op(W.i64_mul);
-                if (chain_grow_shift != 0) {
-                    e.k64(chain_grow_shift);
+                e.set(tslot);
+                if (can_grow) {
+                    const own = I.l_va;
+                    const h = l_cur;
+                    const hits_off = blocks_off + @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+                    e.get(l_cpu);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
+                    e.tee(own);
+                    e.get(tslot);
+                    e.op(W.i64_ne);
+                    e.open(W.@"if", W.void_t);
+                    e.get(l_cpu);
+                    e.get(own);
+                    e.k64(3);
                     e.op(W.i64_shl);
+                    e.op(W.i64_add);
+                    e.addr();
+                    e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "page"));
+                    e.k64(page_closed);
+                    e.op(W.i64_and);
+                    e.op(W.i64_eqz);
+                    e.open(W.@"if", W.void_t);
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, hits_off);
+                    e.k64(1);
+                    e.op(W.i64_add);
+                    e.set(h);
+                    e.get(h);
+                    e.get(l_cpu);
+                    e.addr();
+                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
+                    // max(1, size >> 10)
+                    e.get(l_cpu);
+                    e.get(own);
+                    e.k64(1);
+                    e.op(W.i64_shl);
+                    e.op(W.i64_add);
+                    e.addr();
+                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "size"));
+                    e.k64(10);
+                    e.op(W.i64_shr_u);
+                    e.set(own);
+                    e.k64(1);
+                    e.get(own);
+                    e.get(own);
+                    e.op(W.i64_eqz);
+                    e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
+                    e.op(W.i64_mul);
+                    if (chain_grow_shift != 0) {
+                        e.k64(chain_grow_shift);
+                        e.op(W.i64_shl);
+                    }
+                    e.op(W.i64_ge_u);
+                    e.op(W.br_if);
+                    e.uleb(2); // leave
+                    e.get(I.l_e);
+                    e.addr();
+                    e.get(h);
+                    e.mem(W.i64_store32, 2, hits_off);
+                    e.close();
+                    e.close();
                 }
-                e.op(W.i64_ge_u);
-                e.op(W.br_if);
-                e.uleb(2); // leave
-                e.get(I.l_e);
-                e.addr();
-                e.get(h);
-                e.mem(W.i64_store32, 2, hits_off);
-                e.close();
-                e.close();
-                // the budget covers it, nothing stops it
+                // the budget covers it, nothing stops it (load ninsn once into l_cur)
                 e.get(l_jl);
                 e.get(I.l_e);
                 e.addr();
                 e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
+                e.tee(l_cur);
                 e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
                 I.poll(e);
                 e.op(W.br_if);
                 e.uleb(0);
-                // charge, referenced, cur
+                // charge, referenced (only write on 0->1 to avoid dirtying hot cache lines), cur
                 e.get(l_jl);
-                e.get(I.l_e);
-                e.addr();
-                e.mem(W.i64_load16_u, 1, blocks_off + @offsetOf(Block, "ninsn"));
+                e.get(l_cur);
                 e.op(W.i64_sub);
                 e.set(l_jl);
+                e.get(lt);
+                e.k64(ref_bit);
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
                 e.get(I.l_e);
                 e.addr();
                 e.get(lt);
                 e.k64(ref_bit);
                 e.op(W.i64_or);
                 e.mem(W.i64_store32, 2, blocks_off + jst_off);
+                e.close();
                 e.get(l_cpu);
                 e.addr();
                 e.get(I.l_e);
@@ -1671,30 +1722,33 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 e.get(l_cpu);
                 e.addr();
-                e.get(lt);
-                e.k64(slot_mask);
-                e.op(W.i64_and);
+                e.get(tslot);
                 e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
                 e.get(l_jl);
-                // table index: slot_base + slot_off[st & slot_mask]
+                // table index: slot_base (constant for this instance) + slot_off[tslot]
                 e.get(l_cpu);
-                e.addr();
-                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "slot_base"));
-                e.get(l_cpu);
-                e.get(lt);
-                e.k64(slot_mask);
-                e.op(W.i64_and);
+                e.get(tslot);
                 e.k64(1);
                 e.op(W.i64_shl);
                 e.op(W.i64_add);
                 e.addr();
-                e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
-                e.op(W.i64_add);
-                if (e.mem32) e.op(W.i32_wrap);
+                if (e.mem32) {
+                    e.mem(W.i32_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
+                    if (e.slot_base != 0) {
+                        e.k32(@bitCast(e.slot_base));
+                        e.op(W.i32_add);
+                    }
+                } else {
+                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "slot_off"));
+                    if (e.slot_base != 0) {
+                        e.k64(e.slot_base);
+                        e.op(W.i64_add);
+                    }
+                }
                 e.op(0x13); // return_call_indirect
                 e.uleb(0); // type 0
                 e.uleb(0); // table 0
@@ -1708,16 +1762,13 @@ pub fn Jit(comptime I: type) type {
             /// For the pc in I.l_npc: l_va = cpu + byte offset of pc's
             /// exec-TLB set (`tlb_x`, 2 ways of XTlb, set (pc >> 12) &
             /// (sets - 1)); l_e = cpu + byte offset of pc's block-table set
-            /// (`blocks`, 2 ways of Block, set ((pc >> 1) ^ (pc >> 15)) &
-            /// (nsets - 1)); then for way 0, way 1 (l_e advanced by one
-            /// Block): branch to the enclosing block (depth 0) with l_e at
-            /// the way if Block.pc == pc and Block.tgen equals the `gen` of
-            /// either exec-TLB way of the set; else fall through. Assumes:
-            /// blocks are keyed by virtual pc alone, a generation is unique to
-            /// one exec-TLB fill (so tgen == gen means valid under the live
-            /// fill), no host addresses. `lt` is a scratch local.
+            /// (`blocks`, `block_ways` ways of Block, set ((pc >> block_pc_shift) ^
+            /// (pc >> block_pc_hi_shift)) & (nsets - 1)); match pc across ways, then
+            /// check once that Block.tgen equals the `gen` of either exec-TLB way of
+            /// the set and branch to depth 0 (hit), or to depth 1 (leave) on miss.
             fn lookupFast(e: *Emit, lt: u32) void {
-                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / 2;
+                const ways = kwemu.block_ways;
+                const nsets = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "blocks")).array.len / ways;
                 const gen_off = tlb_x_off + @offsetOf(XTlb, "gen");
                 const bs = @sizeOf(Block);
                 // l_va = cpu + exec-TLB set offset, l_e = cpu + block set offset
@@ -1733,20 +1784,21 @@ pub fn Jit(comptime I: type) type {
                 e.set(I.l_va);
                 e.get(l_cpu);
                 e.get(I.l_npc);
-                e.k64(1);
+                e.k64(kwemu.block_pc_shift);
                 e.op(W.i64_shr_u);
                 e.get(I.l_npc);
-                e.k64(15);
+                e.k64(kwemu.block_pc_hi_shift);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_xor);
                 e.k64(nsets - 1);
                 e.op(W.i64_and);
-                e.k64(2 * bs);
+                e.k64(ways * bs);
                 e.op(W.i64_mul);
                 e.op(W.i64_add);
                 e.set(I.l_e);
-                for (0..2) |way| {
-                    if (way == 1) {
+                e.open(W.block, W.void_t); // found: l_e has matching pc
+                for (0..ways) |way| {
+                    if (way != 0) {
                         e.get(I.l_e);
                         e.k64(bs);
                         e.op(W.i64_add);
@@ -1757,24 +1809,28 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "pc"));
                     e.get(I.l_npc);
                     e.op(W.i64_eq);
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
-                    e.tee(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off);
-                    e.op(W.i64_eq);
-                    e.get(lt);
-                    e.get(I.l_va);
-                    e.addr();
-                    e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
-                    e.op(W.i64_eq);
-                    e.op(W.i32_or);
-                    e.op(W.i32_and);
                     e.op(W.br_if);
-                    e.uleb(0); // hit
+                    e.uleb(0); // found
                 }
+                e.op(W.br);
+                e.uleb(2); // leave (enclosing block depth 1)
+                e.close(); // found
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, blocks_off + @offsetOf(Block, "tgen"));
+                e.tee(lt);
+                e.get(I.l_va);
+                e.addr();
+                e.mem(W.i64_load, 3, gen_off);
+                e.op(W.i64_eq);
+                e.get(lt);
+                e.get(I.l_va);
+                e.addr();
+                e.mem(W.i64_load, 3, gen_off + @sizeOf(XTlb));
+                e.op(W.i64_eq);
+                e.op(W.i32_or);
+                e.op(W.br_if);
+                e.uleb(0); // hit
             }
 
             /// -Dkwemu-stats: count JitStats.hb[Cx.base + i] (`Cx`).
@@ -1832,7 +1888,7 @@ pub fn Jit(comptime I: type) type {
             }
             var rg: Region = .{ .cpu = cpu };
             gatherRegion(cpu, b, &rg);
-            install(cpu, &rg, b.pc >> 12, null);
+            install(cpu, &rg, b.pc >> 12, null, 0);
             // Making room in the tenured ring may have dropped b's ops.
             return windowClose(cpu) or b.op == kwemu.op_gone;
         }
@@ -1847,7 +1903,7 @@ pub fn Jit(comptime I: type) type {
         /// they get hot again. Otherwise member 0 is the block that got hot, which
         /// is never compiled again if this fails. Called inside the window
         /// (`windowOpen`).
-        fn install(cpu: *Cpu, rg: *Region, page: u64, grow: ?u32) void {
+        fn install(cpu: *Cpu, rg: *Region, page: u64, grow: ?u32, min_grow_n: usize) void {
             const st = &cpu.priv.jit;
             const b: *Block = &cpu.priv.blocks[rg.idx[0]];
             const hot = grow == null;
@@ -1859,52 +1915,66 @@ pub fn Jit(comptime I: type) type {
             // emits strictly less, so this ends; a module that did not fit is never
             // handed to the host. The code does not depend on the pool entry, so it
             // is emitted before one is taken.
-            // Members' code is checked against their op number (`checkedEntry`),
-            // which must outlive nursery resets: their ops move to the tenured
-            // ring first. Making room there drops its oldest blocks, which may
-            // be members (tenured before): those are left out, and nothing is
-            // compiled if b is one.
-            for (rg.idx[0..rg.n]) |x| {
-                const m = &cpu.priv.blocks[x];
-                cpu.tenure(m, I.slots(m));
-            }
-            if (b.op == kwemu.op_gone) return;
-            var kept: usize = 0;
-            for (rg.idx[0..rg.n]) |x| {
-                if (cpu.priv.blocks[x].op == kwemu.op_gone) continue;
-                rg.idx[kept] = x;
-                kept += 1;
-            }
-            rg.n = kept;
+            // Emit first, and tenure only the members that actually fit in the
+            // emit buffer: avoids evicting live tenured blocks for members that
+            // overflow and are dropped. Each member's `checkedEntry` reserves a
+            // 5-byte i32.const for its op number, patched once tenured.
             var closed = false;
             var limit: usize = b.n;
-            const len = while (true) {
-                if (emitModule(cpu, b, if (rg.n > 1) rg else null, &limit)) |n| break n else |e| switch (e) {
-                    error.Unsupported => {
-                        if (hot) b.jx.st = never;
-                        st.skips += 1;
-                        return;
-                    },
-                    error.Overflow => {
-                        closed = true;
-                        if (grow) |g| {
-                            st.page[g] |= page_closed;
+            var len: usize = 0;
+            while (true) {
+                len = while (true) {
+                    if (emitModuleClosed(cpu, b, if (rg.n > 1) rg else null, &limit, closed)) |n| break n else |e| switch (e) {
+                        error.Unsupported => {
+                            if (hot) b.jx.st = never;
+                            st.skips += 1;
                             return;
-                        }
-                        if (rg.n > 1) {
-                            rg.n = if (rg.n > 4) rg.n * 3 / 4 else rg.n - 1;
-                            st.shortened += 1;
-                        } else if (limit > 1) {
-                            limit = limit * 3 / 4;
-                            st.shortened += 1;
-                        } else {
-                            b.jx.st = never;
-                            st.fails += 1;
-                            return;
-                        }
-                    },
+                        },
+                        error.Overflow => {
+                            closed = true;
+                            if (grow) |g| {
+                                if (rg.n > min_grow_n) {
+                                    rg.n = @max(min_grow_n, rg.n - 1);
+                                    continue;
+                                }
+                                st.page[g] |= page_closed;
+                                return;
+                            }
+                            if (rg.n > 1) {
+                                rg.n = if (rg.n > 4) rg.n * 3 / 4 else rg.n - 1;
+                                st.shortened += 1;
+                            } else if (limit > 1) {
+                                limit = limit * 3 / 4;
+                                st.shortened += 1;
+                            } else {
+                                b.jx.st = never;
+                                st.fails += 1;
+                                return;
+                            }
+                        },
+                    }
+                };
+                for (rg.idx[0..rg.n]) |x| {
+                    const m = &cpu.priv.blocks[x];
+                    cpu.tenure(m, I.slots(m));
                 }
-            };
+                if (b.op == kwemu.op_gone) return;
+                var kept: usize = 0;
+                for (rg.idx[0..rg.n]) |x| {
+                    if (cpu.priv.blocks[x].op == kwemu.op_gone) continue;
+                    rg.idx[kept] = x;
+                    kept += 1;
+                }
+                if (kept == rg.n) break;
+                // Rare: tenuring a new member evicted an already-tenured member
+                // of this region; re-emit once with the surviving members.
+                rg.n = kept;
+            }
+            if (rg.n > 1) {
+                for (0..rg.n) |m| {
+                    Emit.patchSleb32(&st.buf, rg.op_patch[m], @bitCast(cpu.priv.blocks[rg.idx[m]].op));
+                }
+            }
             if (grow) |g| {
                 // (Making room in the tenured ring may have freed it already.)
                 if (st.owner[g] != 0) freeSlot(cpu, g, .exit_grow);
@@ -1963,6 +2033,18 @@ pub fn Jit(comptime I: type) type {
         /// self-loops entered from the region (their module stays their home)
         /// then stay inside one module. Closed or full regions are left alone
         /// (`noteExit` tests closed ones before the call).
+        /// Compiled, valid, usable block at pc `t` that can join a growing region
+        /// as a guest member (excluding self-loops so their own module stays hot).
+        fn hotGuest(cpu: *Cpu, t: u64) ?u32 {
+            const set = kwemu.blockSet(t);
+            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+                if (c.pc != t) continue;
+                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
+                return @intCast(i);
+            }
+            return null;
+        }
+
         noinline fn noteHot(cpu: *Cpu, s: u32, b: *Block) bool {
             const st = &cpu.priv.jit;
             // Called on every such exit: only the cheap tests before counting.
@@ -1970,7 +2052,8 @@ pub fn Jit(comptime I: type) type {
             b.jx.hits += 1;
             // A grow recompiles the whole region: the bigger it is, the more exits
             // it takes (grow_threshold per KiB of module).
-            if (b.jx.hits < st.grow_threshold *| @max(1, st.size[s] >> 10)) return false;
+            const need = st.grow_threshold *| @max(1, st.size[s] >> 10);
+            if (b.jx.hits < need) return false;
             b.jx.hits = 0;
             // Already a member with this decode: the region stopped before it
             // (budget, interrupt, a page revalidated since).
@@ -1987,9 +2070,45 @@ pub fn Jit(comptime I: type) type {
                 st.page[s] |= page_closed; // full: stop counting its exits
                 return false;
             }
+            const orig_n = rg.n;
             addMember(&rg, blockIndex(cpu, b));
+            const min_grow_n = rg.n;
+            const batch_cap = @min(limit, min_grow_n + 4);
+            // Batched grow: also pull other warm compiled targets already climbing
+            // toward grow from existing members, plus compiled 1-hop direct targets
+            // of the newly added guest `b`, collapsing multi-step grows into one.
+            const warm_hits = @max(1, need >> 2);
+            for (0..orig_n) |mi| {
+                if (rg.n >= batch_cap) break;
+                const m = rg.block(mi);
+                for (I.ops(cpu, m)) |o| {
+                    for (I.targets(o, m)) |t| {
+                        if (rg.n >= batch_cap) break;
+                        if (t) |pc| if (hotGuest(cpu, pc)) |ci| {
+                            const c = &cpu.priv.blocks[ci];
+                            if (c.jx.hits >= warm_hits) {
+                                c.jx.hits = 0;
+                                addMember(&rg, ci);
+                            }
+                        };
+                    }
+                }
+            }
+            var q: usize = orig_n;
+            while (q < rg.n and rg.n < batch_cap) : (q += 1) {
+                const m = rg.block(q);
+                for (I.ops(cpu, m)) |o| {
+                    for (I.targets(o, m)) |t| {
+                        if (rg.n >= batch_cap) break;
+                        if (t) |pc| if (hotGuest(cpu, pc)) |ci| {
+                            cpu.priv.blocks[ci].jx.hits = 0;
+                            addMember(&rg, ci);
+                        };
+                    }
+                }
+            }
             windowOpen(cpu);
-            install(cpu, &rg, st.page[s], s);
+            install(cpu, &rg, st.page[s], s, min_grow_n);
             // Making room in the tenured ring may have dropped b's ops.
             return windowClose(cpu) or b.op == kwemu.op_gone;
         }
@@ -2085,16 +2204,22 @@ pub fn Jit(comptime I: type) type {
         /// returns its length. On error.Overflow, `limit.*` is the number of ops of
         /// b that were emitted.
         pub fn emitModule(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize) Error!usize {
+            return emitModuleClosed(cpu, b, rg, limit, false);
+        }
+
+        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
             while (u < all.len and u < limit.* and I.supported(all[u])) u += 1;
             if (u == 0) return error.Unsupported;
             limit.* = u;
+            const max_m = @min(cpu.priv.jit.region_max, max_members);
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
-                if (try emitRegionV2(cpu, r)) |len| return len;
+                if (try emitRegionV2(cpu, r, closed or r.n >= max_m)) |len| return len;
             };
             const full = u == all.len;
             const self_loop = rg == null and full and I.selfLoop(all[all.len - 1], b);
+            const can_grow = !closed and !self_loop and (if (rg) |r| r.n < max_m else max_m > 1);
 
             var e = Emit.init(&cpu.priv.jit, rg);
             // b's per-member state (a region's members set their own).
@@ -2175,7 +2300,7 @@ pub fn Jit(comptime I: type) type {
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
             if (rg != null) regionExit(&e);
-            e.chainOut(if (rg == null) b.ninsn else null);
+            e.chainOut(if (rg == null) b.ninsn else null, can_grow);
             e.get(l_jl);
             e.k64(8);
             e.op(W.i64_shl);
@@ -2203,7 +2328,7 @@ pub fn Jit(comptime I: type) type {
         /// function (`transferV2`), which enters the member through its
         /// checked entry; jl carries the member's position (`v2_pos_shift`).
         /// A region that is a single cluster is emitted as v1 (null).
-        fn emitRegionV2(cpu: *Cpu, rg: *Region) Error!?usize {
+        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits).
             var reach: [max_members]u32 = undefined;
@@ -2408,7 +2533,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
                 regionExit(&e);
-                e.chainOut(null);
+                e.chainOut(null, !closed);
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -2428,7 +2553,7 @@ pub fn Jit(comptime I: type) type {
         /// compiled, compilable, no self-loop.
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
             const set = kwemu.blockSet(t);
-            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+            for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
                     if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
@@ -2514,26 +2639,20 @@ pub fn Jit(comptime I: type) type {
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            e.set(l_cur);
-            e.get(l_cur);
+            e.tee(l_cur);
             e.addr();
             e.mem(W.i64_load32_u, 2, jst_off);
             e.k64(member_shift);
             e.op(W.i64_shr_u);
             e.k64(0xff);
             e.op(W.i64_and);
-            e.set(l_g);
+            e.tee(l_next);
             e.k64(1);
-            e.get(l_g);
+            e.get(l_next);
             e.op(W.i64_shl);
             e.set(l_g); // the entered member is checked (run looked it up)
-            e.get(l_cur);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.k64(member_shift - 1);
-            e.op(W.i64_shr_u);
-            e.k64(0x1fe);
-            e.op(W.i64_and);
+            e.k64(1);
+            e.op(W.i64_shl);
             e.k64(1);
             e.op(W.i64_or);
             e.set(l_next);
@@ -2548,6 +2667,7 @@ pub fn Jit(comptime I: type) type {
             const k = list.len;
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
+            rg.cl_len = @intCast(k);
             for (0..2 * k) |_| e.open(W.block, W.void_t);
             e.get(l_next);
             e.op(W.i32_wrap);
@@ -2630,7 +2750,9 @@ pub fn Jit(comptime I: type) type {
             e.get(l_cpu);
             e.addr();
             e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
-            e.k32(@bitCast(b.op));
+            e.op(W.i32_const);
+            rg.op_patch[m] = e.reserve();
+            if (e.ok) Emit.patchSleb32(e.buf, rg.op_patch[m], @bitCast(b.op));
             e.op(W.i32_ne);
             const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
             e.get(l_cpu);

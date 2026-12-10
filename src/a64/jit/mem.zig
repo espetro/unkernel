@@ -40,11 +40,191 @@ pub const kinds = [_]ops.H{
     .ldp_q_w, .stp_q,   .stp_q_w,
 };
 
-/// This family's part of the module's emission state (`e.x.mem`).
-pub const Ext = struct {};
+/// This family's part of the module's emission state (`e.x.mem`): active
+/// intra-block SoftTLB coalescing windows for two read bases (`l_mem + 1`,
+/// `l_mem + 3`) and one write base (`l_mem + 2`). Kept small (20 bytes) so
+/// `Emit` never triggers memcpy.
+pub const Ext = struct {
+    r0_reg: u8 = 0xff,
+    r0_end: u8 = 0,
+    r1_reg: u8 = 0xff,
+    r1_end: u8 = 0,
+    w_reg: u8 = 0xff,
+    w_end: u8 = 0,
+    r0_off: i32 = 0,
+    r1_off: i32 = 0,
+    w_off: i32 = 0,
+};
 
 /// The host address of a pair or Q access (i64), kept for its other parts.
 const l_host: u32 = cm.l_mem;
+/// Coalesced host bases for active read / write clusters (`va_min`'s host addr).
+const l_rcache0: u32 = cm.l_mem + 1;
+const l_wcache: u32 = cm.l_mem + 2;
+const l_rcache1: u32 = cm.l_mem + 3;
+/// Maximum byte span [min_off, max_end) coalesced into one upfront TLB check.
+const max_coalesce_span: i64 = 256;
+
+const Coalesced = struct {
+    local: u32,
+    off: u64,
+};
+
+const MemInfo = struct {
+    is_write: bool,
+    base: u8,
+    off: i64,
+    size: u64,
+    wb: bool,
+    wb_imm: i64,
+    loads_base: bool,
+};
+
+fn memInfo(o: Op) ?MemInfo {
+    if (o.b >= ops.zr) return null;
+    const sz = width(o.h);
+    const imm: i64 = @bitCast(o.imm);
+    return switch (o.h) {
+        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => .{ .is_write = false, .base = o.b, .off = imm, .size = sz, .wb = false, .wb_imm = 0, .loads_base = o.a == o.b },
+        .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w => .{ .is_write = false, .base = o.b, .off = if (o.f != 0) imm else 0, .size = sz, .wb = true, .wb_imm = imm, .loads_base = o.a == o.b },
+        .str8_i, .str16_i, .str32_i, .str64_i => .{ .is_write = true, .base = o.b, .off = imm, .size = sz, .wb = false, .wb_imm = 0, .loads_base = false },
+        .str8_w, .str16_w, .str32_w, .str64_w => .{ .is_write = true, .base = o.b, .off = if (o.f != 0) imm else 0, .size = sz, .wb = true, .wb_imm = imm, .loads_base = false },
+        .ldp32, .ldp64 => .{ .is_write = false, .base = o.b, .off = imm, .size = 2 * sz, .wb = false, .wb_imm = 0, .loads_base = o.a == o.b or o.c == o.b },
+        .ldp32_w, .ldp64_w => .{ .is_write = false, .base = o.b, .off = if (o.e != 0) imm else 0, .size = 2 * sz, .wb = true, .wb_imm = imm, .loads_base = o.a == o.b or o.c == o.b },
+        .stp32, .stp64 => .{ .is_write = true, .base = o.b, .off = imm, .size = 2 * sz, .wb = false, .wb_imm = 0, .loads_base = false },
+        .stp32_w, .stp64_w => .{ .is_write = true, .base = o.b, .off = if (o.e != 0) imm else 0, .size = 2 * sz, .wb = true, .wb_imm = imm, .loads_base = false },
+        .ldr_v => if (o.e <= 1) .{ .is_write = false, .base = o.b, .off = if (o.e == 1 and o.f == 0) 0 else imm, .size = @as(u64, 1) << @intCast(o.d), .wb = o.e == 1, .wb_imm = if (o.e == 1) imm else 0, .loads_base = false } else null,
+        .ldr_q_i => .{ .is_write = false, .base = o.b, .off = imm, .size = 16, .wb = false, .wb_imm = 0, .loads_base = false },
+        .ldr_q_w => .{ .is_write = false, .base = o.b, .off = if (o.f != 0) imm else 0, .size = 16, .wb = true, .wb_imm = imm, .loads_base = false },
+        .str_q_i => .{ .is_write = true, .base = o.b, .off = imm, .size = 16, .wb = false, .wb_imm = 0, .loads_base = false },
+        .str_q_w => .{ .is_write = true, .base = o.b, .off = if (o.f != 0) imm else 0, .size = 16, .wb = true, .wb_imm = imm, .loads_base = false },
+        .ldp_q => .{ .is_write = false, .base = o.b, .off = imm, .size = 32, .wb = false, .wb_imm = 0, .loads_base = false },
+        .ldp_q_w => .{ .is_write = false, .base = o.b, .off = if (o.e != 0) imm else 0, .size = 32, .wb = true, .wb_imm = imm, .loads_base = false },
+        .stp_q => .{ .is_write = true, .base = o.b, .off = imm, .size = 32, .wb = false, .wb_imm = 0, .loads_base = false },
+        .stp_q_w => .{ .is_write = true, .base = o.b, .off = if (o.e != 0) imm else 0, .size = 32, .wb = true, .wb_imm = imm, .loads_base = false },
+        else => null,
+    };
+}
+
+/// Try to reuse an active SoftTLB coalescing window or start a new one for
+/// immediate/writeback op `o` at `at.k`. When coalesced, leaves the cached host
+/// base address on the wasm stack and returns `{ local, off }` (`memarg`).
+/// Returns `null` when the caller should emit the normal per-op `tlbCheck`.
+fn tryCoalesce(e: *Emit, o: Op, at: At, tlb_off: u64) ?Coalesced {
+    if (at.k >= e.x.member.len or e.x.member[at.k].h != o.h) return null;
+    const mi = memInfo(o) orelse return null;
+
+    var reg_ptr: *u8 = undefined;
+    var end_ptr: *u8 = undefined;
+    var off_ptr: *i32 = undefined;
+    var l_cache: u32 = undefined;
+
+    if (mi.is_write) {
+        reg_ptr = &e.x.mem.w_reg;
+        end_ptr = &e.x.mem.w_end;
+        off_ptr = &e.x.mem.w_off;
+        l_cache = l_wcache;
+        if (at.k < end_ptr.* and reg_ptr.* == mi.base) {
+            const rel: u64 = @intCast(mi.off - @as(i64, off_ptr.*));
+            if (mi.wb and !mi.loads_base) off_ptr.* = @intCast(@as(i64, off_ptr.*) - mi.wb_imm);
+            e.get(l_cache);
+            e.addr();
+            return .{ .local = l_cache, .off = rel };
+        }
+        if (at.k < end_ptr.*) return null;
+    } else {
+        // Check both read slots for a hit first.
+        if (at.k < e.x.mem.r0_end and e.x.mem.r0_reg == mi.base) {
+            const rel: u64 = @intCast(mi.off - @as(i64, e.x.mem.r0_off));
+            if (mi.wb and !mi.loads_base) e.x.mem.r0_off = @intCast(@as(i64, e.x.mem.r0_off) - mi.wb_imm);
+            e.get(l_rcache0);
+            e.addr();
+            return .{ .local = l_rcache0, .off = rel };
+        }
+        if (at.k < e.x.mem.r1_end and e.x.mem.r1_reg == mi.base) {
+            const rel: u64 = @intCast(mi.off - @as(i64, e.x.mem.r1_off));
+            if (mi.wb and !mi.loads_base) e.x.mem.r1_off = @intCast(@as(i64, e.x.mem.r1_off) - mi.wb_imm);
+            e.get(l_rcache1);
+            e.addr();
+            return .{ .local = l_rcache1, .off = rel };
+        }
+        // Pick a free read slot if one is available.
+        if (at.k >= e.x.mem.r0_end) {
+            reg_ptr = &e.x.mem.r0_reg;
+            end_ptr = &e.x.mem.r0_end;
+            off_ptr = &e.x.mem.r0_off;
+            l_cache = l_rcache0;
+        } else if (at.k >= e.x.mem.r1_end) {
+            reg_ptr = &e.x.mem.r1_reg;
+            end_ptr = &e.x.mem.r1_end;
+            off_ptr = &e.x.mem.r1_off;
+            l_cache = l_rcache1;
+        } else return null;
+    }
+    if (mi.loads_base) return null; // cannot start a multi-op cluster if base is overwritten at k
+
+    // Scan forward in the straight-line segment to find a same-base, same-direction cluster.
+    const bbit = @as(u32, 1) << @intCast(mi.base);
+    var min_off: i64 = mi.off;
+    var max_end: i64 = mi.off + @as(i64, @intCast(mi.size));
+    if (min_off < -(1 << 28) or max_end > (1 << 28) or max_end - min_off > max_coalesce_span) return null;
+    var cur_delta: i64 = if (mi.wb) mi.wb_imm else 0;
+    var count: usize = 1;
+    var last_j: usize = at.k;
+
+    var j: usize = at.k + 1;
+    while (j < e.x.member.len) : (j += 1) {
+        const jo = e.x.member[j];
+        const fam = jit.family(jo.h);
+        if (fam == .branch or fam == .none) break;
+        if (fam == .mem) {
+            if (memInfo(jo)) |jmi| {
+                if (jmi.base == mi.base and jmi.is_write == mi.is_write) {
+                    const eff_off = cur_delta + jmi.off;
+                    const eff_end = eff_off + @as(i64, @intCast(jmi.size));
+                    const nmin = @min(min_off, eff_off);
+                    const nmax = @max(max_end, eff_end);
+                    if (nmin < -(1 << 28) or nmax > (1 << 28) or nmax - nmin > max_coalesce_span) break;
+                    min_off = nmin;
+                    max_end = nmax;
+                    count += 1;
+                    last_j = j;
+                    if (jmi.loads_base) break;
+                    if (jmi.wb) {
+                        cur_delta += jmi.wb_imm;
+                        if (cur_delta < -(1 << 28) or cur_delta > (1 << 28)) break;
+                    }
+                    continue;
+                }
+            }
+        }
+        // Any other op that writes our base register ends the cluster.
+        if (jit.usage(jo).write & bbit != 0) break;
+    }
+
+    if (count < 2) return null;
+
+    // Emit ONE upfront TLB check covering [base + min_off, base + max_end).
+    const span: u64 = @intCast(max_end - min_off);
+    vaImm(e, mi.base, @bitCast(min_off));
+    e.tlbCheck(at.k, at.pc, tlb_off, span);
+    if (e.mem32) e.op(W.i64_ext_u);
+    e.tee(l_cache);
+    e.addr();
+    reg_ptr.* = mi.base;
+    end_ptr.* = @intCast(last_j + 1);
+    off_ptr.* = @intCast(min_off);
+    const rel: u64 = @intCast(mi.off - min_off);
+    if (mi.wb) {
+        off_ptr.* = @intCast(min_off - mi.wb_imm);
+    }
+    return .{ .local = l_cache, .off = rel };
+}
+
+fn pushHost(e: *Emit, loc: u32) void {
+    e.get(loc);
+    e.addr();
+}
 
 /// Bytes of one element of kind h (one register of a pair, a Q half: 8).
 fn width(h: H) u64 {
@@ -173,11 +353,6 @@ fn keepHost(e: *Emit) void {
     e.tee(l_host);
     e.addr();
 }
-/// Push the kept host address as a memory operand.
-fn host(e: *Emit) void {
-    e.get(l_host);
-    e.addr();
-}
 
 /// With SIMD: a v128 load or store at the address operand on the stack.
 fn vmem(e: *Emit, code: u32, off: u64) void {
@@ -219,13 +394,16 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w => true,
                 else => false,
             };
-            switch (o.h) {
-                .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
-                else => if (wb) vaIndex(e, o, o.f) else vaImm(e, o.b, o.imm),
-            }
-            e.tlbCheck(at.k, at.pc, r_off, size);
+            const off = if (tryCoalesce(e, o, at, r_off)) |co| co.off else blk: {
+                switch (o.h) {
+                    .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
+                    else => if (wb) vaIndex(e, o, o.f) else vaImm(e, o.b, o.imm),
+                }
+                e.tlbCheck(at.k, at.pc, r_off, size);
+                break :blk @as(u64, 0);
+            };
             const signed = o.d != 0;
-            e.mem(loadOp(size, signed), 0, 0);
+            e.mem(loadOp(size, signed), 0, off);
             if (signed and o.g & 1 != 0) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);
@@ -239,134 +417,174 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 .str8_w, .str16_w, .str32_w, .str64_w => true,
                 else => false,
             };
-            switch (o.h) {
-                .str8_r, .str16_r, .str32_r, .str64_r => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
-                else => if (wb) vaIndex(e, o, o.f) else vaImm(e, o.b, o.imm),
-            }
-            e.tlbCheck(at.k, at.pc, w_off, size);
+            const off = if (tryCoalesce(e, o, at, w_off)) |co| co.off else blk: {
+                switch (o.h) {
+                    .str8_r, .str16_r, .str32_r, .str64_r => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
+                    else => if (wb) vaIndex(e, o, o.f) else vaImm(e, o.b, o.imm),
+                }
+                e.tlbCheck(at.k, at.pc, w_off, size);
+                break :blk @as(u64, 0);
+            };
             cm.get(e, o.a);
-            e.mem(storeOp(size), 0, 0);
+            e.mem(storeOp(size), 0, off);
             if (wb) writeback(e, o);
         },
         .ldp32, .ldp64, .ldp32_w, .ldp64_w => {
             const wb = o.h == .ldp32_w or o.h == .ldp64_w;
-            if (wb) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
-            e.tlbCheck(at.k, at.pc, r_off, 2 * size);
-            keepHost(e);
+            const co = tryCoalesce(e, o, at, r_off);
+            const hloc = if (co) |c| c.local else blk: {
+                if (wb) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
+                e.tlbCheck(at.k, at.pc, r_off, 2 * size);
+                keepHost(e);
+                break :blk l_host;
+            };
+            const off = if (co) |c| c.off else 0;
             const signed = o.d != 0; // LDPSW
-            e.mem(loadOp(size, signed), 0, 0);
+            e.mem(loadOp(size, signed), 0, off);
             cm.set(e, o.a);
-            host(e);
-            e.mem(loadOp(size, signed), 0, size);
+            pushHost(e, hloc);
+            e.mem(loadOp(size, signed), 0, off + size);
             cm.set(e, o.c); // after Rt: Rt2 wins when they are equal
             if (wb and o.b != o.a and o.b != o.c) writeback(e, o);
         },
         .stp32, .stp64, .stp32_w, .stp64_w => {
             const wb = o.h == .stp32_w or o.h == .stp64_w;
-            if (wb) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
-            e.tlbCheck(at.k, at.pc, w_off, 2 * size);
-            keepHost(e);
+            const co = tryCoalesce(e, o, at, w_off);
+            const hloc = if (co) |c| c.local else blk: {
+                if (wb) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
+                e.tlbCheck(at.k, at.pc, w_off, 2 * size);
+                keepHost(e);
+                break :blk l_host;
+            };
+            const off = if (co) |c| c.off else 0;
             cm.get(e, o.a);
-            e.mem(storeOp(size), 0, 0);
-            host(e);
+            e.mem(storeOp(size), 0, off);
+            pushHost(e, hloc);
             cm.get(e, o.c);
-            e.mem(storeOp(size), 0, size);
+            e.mem(storeOp(size), 0, off + size);
             if (wb) writeback(e, o);
         },
         .ldr_v => {
             const n: u64 = @as(u64, 1) << @intCast(o.d);
-            switch (o.e) {
-                0 => vaImm(e, o.b, o.imm),
-                1 => vaIndex(e, o, o.f),
-                else => vaReg(e, o.b, o.c, o.f, o.g, o.imm),
-            }
-            e.tlbCheck(at.k, at.pc, r_off, n);
-            e.mem(loadOp(n, false), 0, 0);
+            const off = if (tryCoalesce(e, o, at, r_off)) |co| co.off else blk: {
+                switch (o.e) {
+                    0 => vaImm(e, o.b, o.imm),
+                    1 => vaIndex(e, o, o.f),
+                    else => vaReg(e, o.b, o.c, o.f, o.g, o.imm),
+                }
+                e.tlbCheck(at.k, at.pc, r_off, n);
+                break :blk @as(u64, 0);
+            };
+            e.mem(loadOp(n, false), 0, off);
             if (o.e == 1) writeback(e, o); // the base is an X register
             cm.setScalar(e, o.a);
         },
         .ldr_q_i, .ldr_q_w, .ldr_q_r => {
-            switch (o.h) {
-                .ldr_q_i => vaImm(e, o.b, o.imm),
-                .ldr_q_w => vaIndex(e, o, o.f),
-                else => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
-            }
-            e.tlbCheck(at.k, at.pc, r_off, 16);
+            const co = tryCoalesce(e, o, at, r_off);
+            const off = if (co) |c| c.off else blk: {
+                switch (o.h) {
+                    .ldr_q_i => vaImm(e, o.b, o.imm),
+                    .ldr_q_w => vaIndex(e, o, o.f),
+                    else => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
+                }
+                e.tlbCheck(at.k, at.pc, r_off, 16);
+                break :blk @as(u64, 0);
+            };
             if (e.simd) {
-                vmem(e, cm.S.v128_load, 0);
+                vmem(e, cm.S.v128_load, off);
                 cm.setV(e, vreg(o.a));
             } else {
-                keepHost(e);
-                e.mem(W.i64_load, 0, 0);
+                const hloc = if (co) |c| c.local else blk: {
+                    keepHost(e);
+                    break :blk l_host;
+                };
+                e.mem(W.i64_load, 0, off);
                 cm.set(e, o.a);
-                host(e);
-                e.mem(W.i64_load, 0, 8);
+                pushHost(e, hloc);
+                e.mem(W.i64_load, 0, off + 8);
                 cm.set(e, o.a + 1);
             }
             if (o.h == .ldr_q_w) writeback(e, o);
         },
         .str_q_i, .str_q_w, .str_q_r => {
-            switch (o.h) {
-                .str_q_i => vaImm(e, o.b, o.imm),
-                .str_q_w => vaIndex(e, o, o.f),
-                else => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
-            }
-            e.tlbCheck(at.k, at.pc, w_off, 16);
+            const co = tryCoalesce(e, o, at, w_off);
+            const off = if (co) |c| c.off else blk: {
+                switch (o.h) {
+                    .str_q_i => vaImm(e, o.b, o.imm),
+                    .str_q_w => vaIndex(e, o, o.f),
+                    else => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
+                }
+                e.tlbCheck(at.k, at.pc, w_off, 16);
+                break :blk @as(u64, 0);
+            };
             if (e.simd) {
                 cm.getV(e, vreg(o.a));
-                vmem(e, cm.S.v128_store, 0);
+                vmem(e, cm.S.v128_store, off);
             } else {
-                keepHost(e);
+                const hloc = if (co) |c| c.local else blk: {
+                    keepHost(e);
+                    break :blk l_host;
+                };
                 cm.get(e, o.a);
-                e.mem(W.i64_store, 0, 0);
-                host(e);
+                e.mem(W.i64_store, 0, off);
+                pushHost(e, hloc);
                 cm.get(e, o.a + 1);
-                e.mem(W.i64_store, 0, 8);
+                e.mem(W.i64_store, 0, off + 8);
             }
             if (o.h == .str_q_w) writeback(e, o);
         },
         .ldp_q, .ldp_q_w => {
-            if (o.h == .ldp_q_w) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
-            e.tlbCheck(at.k, at.pc, r_off, 32);
-            keepHost(e);
+            const co = tryCoalesce(e, o, at, r_off);
+            const hloc = if (co) |c| c.local else blk: {
+                if (o.h == .ldp_q_w) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
+                e.tlbCheck(at.k, at.pc, r_off, 32);
+                keepHost(e);
+                break :blk l_host;
+            };
+            const off = if (co) |c| c.off else 0;
             if (e.simd) {
                 // Rt, then Rt2: Rt2 wins when they are equal.
-                vmem(e, cm.S.v128_load, 0);
+                vmem(e, cm.S.v128_load, off);
                 cm.setV(e, vreg(o.a));
-                host(e);
-                vmem(e, cm.S.v128_load, 16);
+                pushHost(e, hloc);
+                vmem(e, cm.S.v128_load, off + 16);
                 cm.setV(e, vreg(o.c));
             } else {
-                e.mem(W.i64_load, 0, 0);
+                e.mem(W.i64_load, 0, off);
                 cm.set(e, o.a);
                 // Rt's halves, then Rt2's: Rt2 wins when they are equal.
                 const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
                 for (rest) |p| {
-                    host(e);
-                    e.mem(W.i64_load, 0, p[0]);
+                    pushHost(e, hloc);
+                    e.mem(W.i64_load, 0, off + p[0]);
                     cm.set(e, p[1]);
                 }
             }
             if (o.h == .ldp_q_w) writeback(e, o);
         },
         .stp_q, .stp_q_w => {
-            if (o.h == .stp_q_w) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
-            e.tlbCheck(at.k, at.pc, w_off, 32);
-            keepHost(e);
+            const co = tryCoalesce(e, o, at, w_off);
+            const hloc = if (co) |c| c.local else blk: {
+                if (o.h == .stp_q_w) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
+                e.tlbCheck(at.k, at.pc, w_off, 32);
+                keepHost(e);
+                break :blk l_host;
+            };
+            const off = if (co) |c| c.off else 0;
             if (e.simd) {
                 cm.getV(e, vreg(o.a));
-                vmem(e, cm.S.v128_store, 0);
-                host(e);
+                vmem(e, cm.S.v128_store, off);
+                pushHost(e, hloc);
                 cm.getV(e, vreg(o.c));
-                vmem(e, cm.S.v128_store, 16);
+                vmem(e, cm.S.v128_store, off + 16);
             } else {
                 cm.get(e, o.a);
-                e.mem(W.i64_store, 0, 0);
+                e.mem(W.i64_store, 0, off);
                 const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
                 for (rest) |p| {
-                    host(e);
+                    pushHost(e, hloc);
                     cm.get(e, p[1]);
-                    e.mem(W.i64_store, 0, p[0]);
+                    e.mem(W.i64_store, 0, off + p[0]);
                 }
             }
             if (o.h == .stp_q_w) writeback(e, o);
@@ -376,7 +594,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    _ = .{ e, o };
+    _ = o;
+    e.x.mem = .{};
 }
 
 pub fn sync(e: *Emit) void {
