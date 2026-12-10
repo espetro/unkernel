@@ -592,6 +592,30 @@ function architectureOf(arch: string | undefined): string | undefined {
 	return arch;
 }
 
+function stringList(value: unknown): string[] {
+	if (Array.isArray(value)) return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+	return typeof value === "string" && value.length > 0 ? [value] : [];
+}
+
+function listPreview(values: string[], count = 5): string {
+	const shown = values.slice(0, count).join(", ");
+	return values.length > count ? `${shown}, +${values.length - count} more` : shown;
+}
+
+function environmentKeys(value: unknown): string[] {
+	const keys = new Set<string>();
+	for (const entry of stringList(value)) {
+		const key = entry.split("=", 1)[0]?.trim();
+		if (key) keys.add(key);
+	}
+	return [...keys].sort();
+}
+
+function exposedPortList(value: unknown): string[] {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+	return Object.keys(value).filter((entry) => /^\d+(?:-\d+)?\/(?:tcp|udp|sctp)$/i.test(entry)).sort();
+}
+
 async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Promise<boolean> {
 	const archive = await readArchiveMetadata(file, gzip);
 	facts.bytesScanned += archive.bytesRead;
@@ -605,24 +629,30 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 	facts.target.format = "container-archive";
 	diag(facts, "UKSCAN303", "info", "container", "container layers are not inspected; this scan routes on image metadata and project evidence only", undefined, file);
 	let configText: string | undefined;
+	const imageReferences: string[] = [];
 	if (dockerManifest) {
 		try {
-			const manifests = JSON.parse(dockerManifest.toString("utf8")) as Array<{ Config?: string }>;
+			const manifests = JSON.parse(dockerManifest.toString("utf8")) as Array<{ Config?: string; RepoTags?: unknown }>;
 			const configName = manifests[0]?.Config;
 			if (configName) configText = byName.get(configName)?.toString("utf8");
+			for (const manifest of manifests) imageReferences.push(...stringList(manifest.RepoTags));
 		} catch {
 			diag(facts, "UKSCAN401", "warning", "input", "docker archive manifest.json is malformed", undefined, file);
 		}
 	}
 	if (!configText && index) {
 		try {
-			const ociIndex = JSON.parse(index.toString("utf8")) as { manifests?: Array<{ digest?: string }> };
-			const digest = ociIndex.manifests?.[0]?.digest;
+			const ociIndex = JSON.parse(index.toString("utf8")) as { manifests?: Array<{ digest?: string; annotations?: Record<string, unknown> }> };
+			const descriptor = ociIndex.manifests?.[0];
+			const digest = descriptor?.digest;
 			const manifestBlob = digest?.startsWith("sha256:") ? byName.get(`blobs/sha256/${digest.slice(7)}`) : undefined;
 			const manifest = manifestBlob ? JSON.parse(manifestBlob.toString("utf8")) as { config?: { digest?: string } } : undefined;
 			const configDigest = manifest?.config?.digest;
 			const configBlob = configDigest?.startsWith("sha256:") ? byName.get(`blobs/sha256/${configDigest.slice(7)}`) : undefined;
 			configText = configBlob?.toString("utf8");
+			const reference = descriptor?.annotations?.["org.opencontainers.image.ref.name"];
+			if (typeof reference === "string" && reference) imageReferences.push(reference);
+			else if (digest) imageReferences.push(digest);
 		} catch {
 			diag(facts, "UKSCAN401", "warning", "input", "OCI archive metadata is malformed", undefined, file);
 		}
@@ -632,13 +662,37 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 		return true;
 	}
 	try {
-		const config = JSON.parse(configText) as { architecture?: string; os?: string };
+		const config = JSON.parse(configText) as {
+			architecture?: string;
+			os?: string;
+			config?: { Env?: unknown; Entrypoint?: unknown; Cmd?: unknown; WorkingDir?: unknown; ExposedPorts?: unknown };
+		};
 		facts.target.os = config.os ?? "linux";
 		facts.target.architecture = architectureOf(config.architecture);
 		facts.container = { architecture: facts.target.architecture, os: facts.target.os, source: file };
 		if (facts.target.architecture === "aarch64") diag(facts, "UKSCAN301", "info", "container", "container image targets linux/arm64", undefined, file);
 		else if (facts.target.architecture === "x86_64") diag(facts, "UKSCAN301", "warning", "container", "container image targets linux/amd64", "prefer remote-native execution unless the image can be rebuilt for arm64", file);
 		else diag(facts, "UKSCAN302", "warning", "container", `container image architecture is ${facts.target.architecture ?? "unknown"}`, "multi-architecture or missing metadata needs image-level inspection", file);
+
+		const imageConfig = config.config ?? {};
+		const entrypoint = stringList(imageConfig.Entrypoint);
+		const cmd = stringList(imageConfig.Cmd);
+		const commandEvidence = [
+			...(entrypoint.length ? [`entrypoint ${entrypoint.length} item(s)`] : []),
+			...(cmd.length ? [`cmd ${cmd.length} item(s)`] : []),
+			...(typeof imageConfig.WorkingDir === "string" && imageConfig.WorkingDir ? ["working directory set"] : []),
+		];
+		if (commandEvidence.length) diag(facts, "UKSCAN304", "info", "container", `container image command evidence: ${commandEvidence.join("; ")}`, "command arguments are counted rather than copied because they can carry secrets", file);
+		else diag(facts, "UKSCAN304", "warning", "container", "container image config declares no entrypoint or cmd", "execution needs an explicit command or a wrapper that supplies one", file);
+
+		const envKeys = environmentKeys(imageConfig.Env);
+		if (envKeys.length) diag(facts, "UKSCAN305", "info", "container", `container image declares ${envKeys.length} environment variable(s): ${listPreview(envKeys)}`, "values are not retained by the scanner; secret-bearing variables still need runtime injection policy", file);
+
+		const exposedPorts = exposedPortList(imageConfig.ExposedPorts);
+		if (exposedPorts.length) diag(facts, "UKSCAN306", "info", "container", `container image exposes ${exposedPorts.length} port(s): ${listPreview(exposedPorts)}`, "published-port behavior and UDP support still need runtime validation", file);
+
+		const references = [...new Set(imageReferences)];
+		if (references.length) diag(facts, "UKSCAN307", "info", "container", `container archive carries ${references.length} image reference/digest value(s): ${listPreview(references, 3)}`, "an archive reference is metadata, not proof that the same image is pullable or already trusted", file);
 		return true;
 	} catch {
 		diag(facts, "UKSCAN401", "warning", "input", "container image config is malformed", undefined, file);

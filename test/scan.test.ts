@@ -318,11 +318,21 @@ function tarEntry(name: string, data: Buffer): Buffer {
 	return Buffer.concat([header, data, pad]);
 }
 
-test("a docker image archive exposes config architecture", async () => {
+test("a docker image archive exposes config architecture and privacy-preserving execution metadata", async () => {
 	const dir = tempdir();
 	try {
-		const config = Buffer.from(JSON.stringify({ architecture: "amd64", os: "linux" }));
-		const manifest = Buffer.from(JSON.stringify([{ Config: "config.json", RepoTags: ["x:latest"], Layers: [] }]));
+		const config = Buffer.from(JSON.stringify({
+			architecture: "amd64",
+			os: "linux",
+			config: {
+				Entrypoint: ["/server", "--secret=supersecret"],
+				Cmd: ["--port", "8080"],
+				WorkingDir: "/app",
+				Env: ["PATH=/usr/bin", "SECRET_TOKEN=supersecret"],
+				ExposedPorts: { "8080/tcp": {}, "53/udp": {} },
+			},
+		}));
+		const manifest = Buffer.from(JSON.stringify([{ Config: "config.json", RepoTags: ["example/private:latest"], Layers: [] }]));
 		const tar = Buffer.concat([
 			tarEntry("manifest.json", manifest),
 			tarEntry("config.json", config),
@@ -334,6 +344,25 @@ test("a docker image archive exposes config architecture", async () => {
 		assert.equal(report.target.format, "container-archive");
 		assert.equal(report.target.architecture, "x86_64");
 		assert.equal(route(report, "remote-native").fit, "recommended");
+		for (const code of ["UKSCAN304", "UKSCAN305", "UKSCAN306", "UKSCAN307"]) assert.ok(codes(report).includes(code), `missing ${code}`);
+		assert.ok(report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN305")?.message.includes("SECRET_TOKEN"));
+		assert.ok(!JSON.stringify(report).includes("supersecret"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a container archive without command evidence asks for an explicit command", async () => {
+	const dir = tempdir();
+	try {
+		const config = Buffer.from(JSON.stringify({ architecture: "arm64", os: "linux", config: {} }));
+		const manifest = Buffer.from(JSON.stringify([{ Config: "config.json", RepoTags: ["base:latest"], Layers: [] }]));
+		const file = path.join(dir, "image.tar");
+		writeFileSync(file, Buffer.concat([tarEntry("manifest.json", manifest), tarEntry("config.json", config), Buffer.alloc(1024)]));
+		const report = await scanWorkload(file);
+		const diagnostic = report.diagnostics.find((entry) => entry.code === "UKSCAN304");
+		assert.equal(diagnostic?.severity, "warning");
+		assert.match(diagnostic?.message ?? "", /no entrypoint or cmd/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -346,7 +375,7 @@ test("a gzipped OCI image archive follows index, manifest and config digests", a
 	try {
 		const config = Buffer.from(JSON.stringify({ architecture: "arm64", os: "linux" }));
 		const manifest = Buffer.from(JSON.stringify({ config: { digest: "sha256:cccc" } }));
-		const index = Buffer.from(JSON.stringify({ manifests: [{ digest: "sha256:mmmm" }] }));
+		const index = Buffer.from(JSON.stringify({ manifests: [{ digest: "sha256:mmmm", annotations: { "org.opencontainers.image.ref.name": "example/oci:latest" } }] }));
 		const tar = Buffer.concat([
 			tarEntry("oci-layout", Buffer.from(JSON.stringify({ imageLayoutVersion: "1.0.0" }))),
 			tarEntry("index.json", index),
@@ -360,6 +389,7 @@ test("a gzipped OCI image archive follows index, manifest and config digests", a
 		assert.equal(report.target.format, "container-archive");
 		assert.equal(report.target.architecture, "aarch64");
 		assert.equal(route(report, "unkernel").fit, "recommended");
+		assert.ok(report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN307")?.message.includes("example/oci:latest"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
