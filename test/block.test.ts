@@ -21,7 +21,7 @@ import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
-import { FileBase, FileDisk, createImageFromKwsparse, parseByteSize } from "../js/node/disk.ts";
+import { FileBase, FileDisk, createImageFromKwsparse, openDistroDisk as openNodeDistroDisk, parseByteSize } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
 
@@ -1163,6 +1163,54 @@ function diskImage(size: number, fill: number, distro = false) {
 	}
 	return img;
 }
+
+test("openDisks and openDistroDisk propagate HTTP background and read-ahead controls", async () => {
+	const size = 1024 * KiB;
+	const img = diskImage(size, 0, true);
+	const server = http.createServer((req, res) => {
+		const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+		if (!m) { res.writeHead(200, { "content-length": size, etag: '"img"' }); res.end(img); return; }
+		const start = Number(m[1]), end = Math.min(size - 1, Number(m[2]));
+		res.writeHead(206, { "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1, etag: '"img"' });
+		res.end(img.subarray(start, end + 1));
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/distro`;
+	const spec = (extra = {}) => ({ kind: "http", url, readOnly: true, prefetch: false, ...extra }) as DiskSpec;
+	try {
+		const helper = await openNodeDistroDisk(url, { prefetch: false, background: false, readAhead: false });
+		assert.equal(helper.stats?.prefetchState, "none");
+		assert.equal(helper.stats?.backgroundState, "none");
+		{
+			const v = new Uint8Array(1);
+			await helper.read(CS, [v]);
+			assert.equal(helper.stats?.aheadRequests, 0);
+		}
+
+		const controlled = await openDisks(spec({ background: false, readAhead: false }), [], coreDevices, diskCtx());
+		assert.equal(controlled.distro?.disk.stats?.prefetchState, "none");
+		assert.equal(controlled.distro?.disk.stats?.backgroundState, "none");
+		{
+			const v = new Uint8Array(1);
+			await controlled.distro!.disk.read(CS, [v]);
+			assert.equal(controlled.distro?.disk.stats?.aheadRequests, 0);
+		}
+
+		const warmed = await openDisks(spec({ background: 3 * CS, readAhead: false }), [], coreDevices, diskCtx());
+		assert.equal(warmed.distro?.disk.stats?.background, 3 * CS);
+		assert.notEqual(warmed.distro?.disk.stats?.backgroundState, "none");
+
+		const ahead = await openDisks(spec({ background: false }), [], coreDevices, diskCtx());
+		{
+			const v = new Uint8Array(1);
+			await ahead.distro!.disk.read(CS, [v]);
+			assert.ok((ahead.distro?.disk.stats?.aheadRequests ?? 0) > 0, "default read-ahead is preserved when not overridden");
+		}
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((r) => server.close(() => r()));
+	}
+});
 
 test("openDisks: a distro and two http disks behind a slow server open in about one round trip, in their given order", async () => {
 	const DELAY = 400, size = 1024 * KiB;
