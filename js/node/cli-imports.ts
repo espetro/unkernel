@@ -5,7 +5,8 @@
 
 export { frameToPpm } from "../core/display.ts";
 export { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, domCodeToLinux } from "../core/input.ts";
-export { KernelInstance, createKernelOn } from "../core/instance.ts";
+export { createKernelOn } from "../core/create-kernel.ts";
+export { KernelInstance } from "../core/instance.ts";
 export { decodeSnapshotParts, encodeSnapshotParts, validSnapshotDigest } from "../core/snapshot.ts";
 export { snapshotProvenanceMismatch } from "../core/snapshot-provenance.ts";
 export { readSnapshotProvenance, writeSnapshotProvenance } from "./snapshot-provenance.ts";

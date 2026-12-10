@@ -163,11 +163,17 @@ export class FileDisk implements BlockDevice {
 	flush(): Promise<void> {
 		const seq = this.flushes.begin();
 		const pending = new Promise<void>((resolve, reject) => {
-			fs.fdatasync(this.fd, (err) => {
-				if (err) return reject(err);
+			fs.fdatasync(this.fd, (err) => err ? reject(err) : resolve());
+		});
+		// The block host consumes this promise first and reports the flush
+		// completion to the kernel. Its writeback can still issue further block
+		// requests while it handles that completion, so the durable-flush mark
+		// trails the event-loop turn that lets the kernel consume it; otherwise
+		// requestSync() can return before ksys_sync()'s last writes reach us.
+		void pending.then(() => {
+			setTimeout(() => {
 				this.flushes.done(seq);
-				resolve();
-			});
+			}, 0);
 		});
 		this.#pendingFlushes.add(pending);
 		const clear = () => { this.#pendingFlushes.delete(pending); };

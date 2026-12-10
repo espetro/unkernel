@@ -593,7 +593,7 @@ console.log(stdout.trim());
 
 	test("more disks than the kernel takes closes the disks built from specs, a store-backed one through its store", async () => {
 		const [{ createKernelOn }, { nodePlatform }, { nodeDevices }, { extendDevices }] = await Promise.all([
-			import("../js/core/instance.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
+			import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"), import("../js/node/devices.ts"), import("../js/core/devices.ts")]);
 		const closed: string[] = [];
 		const disk = (name: string, own: "close" | "store") => ({ size: 1 << 16, readOnly: true, read: () => {},
 			...(own === "close" ? { close: () => { closed.push(name); } } : { store: { close: async () => { closed.push(name); } } }) }) as unknown as import("../js/node.ts").BlockDevice;
@@ -609,8 +609,8 @@ console.log(stdout.trim());
 		const disk = { size: 1 << 20, read: () => {} } as unknown as import("../js/node.ts").BlockDevice;
 		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "file", path: "/nonexistent" }, disk] }), (e: Error) =>
 			e.name === "BootError" && /disks\[1\] is a BlockDevice object, which cannot cross to the worker; pass a spec instead: \{ kind: "file", path \}/.test(e.message));
-		await assert.rejects(createKernel({ worker: true, net: directBackend() }), (e: Error) =>
-			e.name === "BootError" && /net is a NetDevice or NetBackend object.*\{ kind: "net", backend: \{ kind: "direct" \} \}/.test(e.message));
+		await assert.rejects(createKernel({ worker: true, net: new NetStack({ backend: directBackend() }) }), (e: Error) =>
+			e.name === "BootError" && /net is a NetDevice object, which cannot cross to the worker/.test(e.message));
 		// A spec of a kind nobody registered, and a spec that cannot be built.
 		await assert.rejects(createKernel({ worker: true, disks: [{ kind: "nope" } as never], log: () => {} }), (e: Error) =>
 			e.name === "BootError" && /disk kind "nope" is not available on this platform/.test(e.message));
@@ -3807,7 +3807,7 @@ console.log(stdout.trim());
 	 */
 	const inProcessWorker = async () => {
 		const [{ serveKernel }, { createKernelOn }, { nodePlatform, nodeReadFile }, { nodeDevices }, { extendDevices }, { MessageChannel }] = await Promise.all([
-			import("../js/core/worker-serve.ts"), import("../js/core/instance.ts"), import("../js/node/platform.ts"),
+			import("../js/core/worker-serve.ts"), import("../js/core/create-kernel.ts"), import("../js/node/platform.ts"),
 			import("../js/node/devices.ts"), import("../js/core/devices.ts"), import("node:worker_threads")]);
 		const devices = extendDevices(nodeDevices, { disks: { sealhook: (spec: { path: string; delayMs: number; fail?: boolean }) => {
 			const d = new FileDisk(spec.path);

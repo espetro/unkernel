@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // What js/mcp-cli.ts uses, in one module it imports after enabling Node's compile cache.
 
-export { createKernelOn } from "../core/instance.ts";
+export { createKernelOn } from "../core/create-kernel.ts";
 export { distroFetcher } from "./distro-fetch.ts";
 export { UnkernelMcpServer, serveMcpStdio } from "./mcp.ts";
 export { nodePlatform } from "./platform.ts";
