@@ -200,15 +200,16 @@ export async function openDisk(spec: string, { snapshot = false, readOnly = fals
 
 /**
  * A distro image (a path, or an http(s) URL served with Range support,
- * prefetched as its distro header or `prefetch` says, its ranges checked as
- * `ignoreValidator` says; a file ignores both) as
+ * prefetched/background-warmed as its distro header or `prefetch` and
+ * `background` say, read ahead up to `readAhead`, its ranges checked as
+ * `ignoreValidator` says; a file ignores those controls) as
  * the read-only disk createKernel({ distro }) takes, for a caller that
  * needs the disk before booting (snapshotDiskMismatch(); the distro is the
  * snapshot's first disk). createKernel({ distro: path }) opens it the same way.
  * `sha256` (the image's, hex) is the stamp a snapshot records (distro.ts).
  */
-export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log, sha256 }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
-	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log })) : new FileDisk(src, { readOnly: true });
+export async function openDistroDisk(src: string, { prefetch, background, readAhead, ignoreValidator, log, sha256 }: { prefetch?: number | false; background?: number | false; readAhead?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, background, readAhead, ignoreValidator, log })) : new FileDisk(src, { readOnly: true });
 	try {
 		return await DistroDisk.open(dev, { name: src, log, sha256 });
 	} catch (e) {

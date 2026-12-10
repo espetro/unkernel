@@ -366,8 +366,9 @@ export async function resetHttpDisk(name: string): Promise<void> {
 /**
  * A distro image served over HTTP (relative to the page) as the read-only
  * disk createKernel({ distro }) takes: read lazily with Range requests,
- * after the prefetch its distro header asks for (`prefetch` overrides it,
- * false turns it off; HttpBaseOptions.prefetch), which starts here;
+ * after the prefetch/background warm set its distro header asks for
+ * (`prefetch`/`background` override it; false turns each off), read ahead up
+ * to `readAhead` (HttpBaseOptions), which starts here;
  * nothing kept in IndexedDB, every range checked against the image first
  * seen (HttpBase strict; `ignoreValidator`: by its size only). For a
  * caller that needs the disk before booting (snapshotDiskMismatch(); the
@@ -376,9 +377,9 @@ export async function resetHttpDisk(name: string): Promise<void> {
  * say what was fetched. `sha256` (the image's, hex) is the stamp a snapshot
  * records instead of the URL, size and ETag (distro.ts).
  */
-export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(url: string, { chunkSize, prefetch, background, readAhead, ignoreValidator, log, sha256 }: { chunkSize?: number; prefetch?: number | false; background?: number | false; readAhead?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, log, strict: true })), { name: abs, log, sha256 });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, background, readAhead, ignoreValidator, log, strict: true })), { name: abs, log, sha256 });
 }
 
 
