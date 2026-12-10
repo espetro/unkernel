@@ -346,6 +346,17 @@ test("a docker image archive exposes config architecture and privacy-preserving 
 		assert.equal(route(report, "remote-native").fit, "recommended");
 		for (const code of ["UKSCAN304", "UKSCAN305", "UKSCAN306", "UKSCAN307"]) assert.ok(codes(report).includes(code), `missing ${code}`);
 		assert.ok(report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN305")?.message.includes("SECRET_TOKEN"));
+		assert.deepEqual(report.container, {
+			sourceFormat: "docker-archive",
+			os: "linux",
+			architecture: "x86_64",
+			entrypointCount: 2,
+			cmdCount: 2,
+			workingDir: true,
+			envKeys: ["PATH", "SECRET_TOKEN"],
+			exposedPorts: ["53/udp", "8080/tcp"],
+			references: ["example/private:latest"],
+		});
 		assert.ok(!JSON.stringify(report).includes("supersecret"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -390,6 +401,9 @@ test("a gzipped OCI image archive follows index, manifest and config digests", a
 		assert.equal(report.target.architecture, "aarch64");
 		assert.equal(route(report, "unkernel").fit, "recommended");
 		assert.ok(report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN307")?.message.includes("example/oci:latest"));
+		assert.equal(report.container?.sourceFormat, "oci-archive");
+		assert.equal(report.container?.entrypointCount, 0);
+		assert.equal(report.container?.cmdCount, 0);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
