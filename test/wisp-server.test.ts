@@ -111,6 +111,82 @@ test("refuses a WebSocket upgrade with the wrong token", async () => {
 	await assert.rejects(startWispServer({ token: "bad/token" }), /token/);
 });
 
+
+test("v2 password authentication accepts the credentials in the endpoint URL", async () => {
+	const echo = createServer((socket) => socket.on("data", (data) => socket.write(data)));
+	await new Promise<void>((resolve) => echo.listen(0, "127.0.0.1", resolve));
+	const echoPort = (echo.address() as AddressInfo).port;
+	const server = await startWispServer({ token: "testtoken", auth: { username: "alice", password: "s3cret" }, motd: "test deployment" });
+	const endpoint = server.url.replace("ws://", "ws://alice:s3cret@");
+	const logs: string[] = [];
+	const backend = wispBackend(endpoint, { log: (m) => logs.push(m) });
+	try {
+		const received: Buffer[] = [];
+		let connected = false;
+		const conn = backend.connect({ host: "127.0.0.1", port: echoPort }, {
+			onConnect() { connected = true; },
+			onEnd() {}, onDrain() {},
+			onData(data) { received.push(Buffer.from(data)); },
+			onClose() {},
+		});
+		await waitFor(() => connected);
+		conn.write(new TextEncoder().encode("authenticated"));
+		await waitFor(() => Buffer.concat(received).toString().includes("authenticated"));
+		assert.ok(logs.some((m) => m.includes("(v2,")), logs.join("\n"));
+		assert.ok(logs.some((m) => m.includes("test deployment")), logs.join("\n"));
+		conn.destroy();
+	} finally {
+		backend.close();
+		await server.close();
+		echo.close();
+	}
+});
+
+test("v2 password authentication rejects the wrong password and missing credentials", async () => {
+	const server = await startWispServer({ token: "testtoken", auth: { username: "alice", password: "s3cret" } });
+	try {
+		for (const [label, endpoint, expect] of [
+			["wrong password", server.url.replace("ws://", "ws://alice:wrong@"), "authentication failed"],
+			["no credentials", server.url, "unavailable"],
+		] as const) {
+			const logs: string[] = [];
+			const backend = wispBackend(endpoint, { log: (m) => logs.push(m) });
+			let closed: Error | null | undefined;
+			backend.connect({ host: "127.0.0.1", port: 80 }, {
+				onConnect() {}, onEnd() {}, onDrain() {}, onData() {},
+				onClose(err) { closed = err; },
+			});
+			await waitFor(() => closed !== undefined);
+			assert.ok((closed as Error).message.includes(expect.replace("authentication failed", "authentication")) || logs.some((m) => m.includes(expect)),
+				`${label}: ${(closed as Error).message} / ${logs.join("\n")}`);
+			backend.close();
+		}
+	} finally {
+		await server.close();
+	}
+});
+
+test("v2 password authentication accepts the username/password options", async () => {
+	const echo = createServer((socket) => socket.on("data", (data) => socket.write(data)));
+	await new Promise<void>((resolve) => echo.listen(0, "127.0.0.1", resolve));
+	const echoPort = (echo.address() as AddressInfo).port;
+	const server = await startWispServer({ token: "testtoken", auth: { username: "bob", password: "hunter2" } });
+	const backend = wispBackend(server.url, { username: "bob", password: "hunter2" });
+	try {
+		let connected = false;
+		const conn = backend.connect({ host: "127.0.0.1", port: echoPort }, {
+			onConnect() { connected = true; },
+			onEnd() {}, onDrain() {}, onData() {}, onClose() {},
+		});
+		await waitFor(() => connected);
+		conn.destroy();
+	} finally {
+		backend.close();
+		await server.close();
+		echo.close();
+	}
+});
+
 test("the CLI starts a tokenized server without booting a kernel", async () => {
 	const child = spawn(process.execPath, ["js/cli.ts", "wisp-server", "--port", "0", "--token", "clitoken1"], {
 		cwd: fileURLToPath(new URL("..", import.meta.url)),
