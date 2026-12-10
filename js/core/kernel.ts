@@ -38,6 +38,7 @@ import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
+import { wasmCustomSections } from "./wasm-sections.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -279,11 +280,8 @@ export interface KernelConfig {
 	spawnSampler?: (init: SamplerInit) => SamplerHandle;
 }
 
-/** Whether the linker's "target_features" section lists `feature`; undefined in a module without the section. */
-function moduleFeature(module: WebAssembly.Module, feature: string): boolean | undefined {
-	const secs = WebAssembly.Module.customSections(module, "target_features");
-	if (!secs.length) return undefined;
-	const b = new Uint8Array(secs[0]!);
+/** Whether one "target_features" section payload lists `feature`; false when the feature is absent. */
+function featureInSection(b: Uint8Array, feature: string): boolean | undefined {
 	let p = 0;
 	const leb = () => {
 		let v = 0, s = 0, c;
@@ -300,6 +298,20 @@ function moduleFeature(module: WebAssembly.Module, feature: string): boolean | u
 	return false;
 }
 
+/** Whether the linker's "target_features" section lists `feature`; undefined in a module without the section. */
+function moduleFeature(module: WebAssembly.Module, feature: string): boolean | undefined {
+	const secs = WebAssembly.Module.customSections(module, "target_features");
+	if (!secs.length) return undefined;
+	return featureInSection(new Uint8Array(secs[0]!), feature);
+}
+
+/** moduleFeature(), without compiling the bytes first. */
+function moduleFeatureBytes(bytes: Uint8Array, feature: string): boolean | undefined {
+	const secs = wasmCustomSections(bytes, "target_features");
+	if (!secs.length) return undefined;
+	return featureInSection(secs[0]!, feature);
+}
+
 /**
  * Does this kernel module import a 64-bit (memory64) memory?
  *
@@ -314,6 +326,11 @@ function moduleFeature(module: WebAssembly.Module, feature: string): boolean | u
  */
 export function moduleIsMemory64(module: WebAssembly.Module): boolean {
 	return moduleFeature(module, "memory64") ?? true;
+}
+
+/** moduleIsMemory64(), without compiling the bytes first. */
+export function moduleIsMemory64Bytes(bytes: Uint8Array): boolean {
+	return moduleFeatureBytes(bytes, "memory64") ?? true;
 }
 
 /**
@@ -341,6 +358,19 @@ export function bundledBoot(module: WebAssembly.Module): { initrd?: Uint8Array; 
 		initrd: initrd ? new Uint8Array(initrd) : undefined,
 		cmdline: cmdline ? textDecoder.decode(cmdline) : undefined,
 		datadisk: datadisk ? new Uint8Array(datadisk) : undefined,
+	};
+}
+
+/** bundledBoot(), without compiling the bytes first. */
+export function bundledBootBytes(bytes: Uint8Array): { initrd?: Uint8Array; cmdline?: string; datadisk?: Uint8Array } {
+	const sec = (name: string) => wasmCustomSections(bytes, name)[0];
+	const initrd = sec("unkernel.initrd");
+	const cmdline = sec("unkernel.cmdline");
+	const datadisk = sec("unkernel.datadisk");
+	return {
+		initrd,
+		cmdline: cmdline ? textDecoder.decode(cmdline) : undefined,
+		datadisk,
 	};
 }
 
