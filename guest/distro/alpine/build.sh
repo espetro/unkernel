@@ -110,6 +110,9 @@ else
 	rm -rf "$stage/kw-apks"
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
 	tar -xpf "$distro_out/$gen.pkgs.tar" -C "$stage" --no-same-owner
+	# apk's install log records the wall-clock time and host-dependent fetch
+	# diagnostics of this build, not runtime state.
+	rm -f "$stage/var/log/apk.log"
 	rm -f "$distro_out/$gen".{erofs,tar,id,pkgs.tar,gone}
 fi
 
