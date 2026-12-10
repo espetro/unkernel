@@ -31,11 +31,24 @@ export interface ScanRouteAssessment {
 	reasons: string[];
 }
 
+export interface ScanContainerEvidence {
+	sourceFormat: "docker-archive" | "oci-archive";
+	os?: string;
+	architecture?: string;
+	entrypointCount: number;
+	cmdCount: number;
+	workingDir: boolean;
+	envKeys: string[];
+	exposedPorts: string[];
+	references: string[];
+}
+
 export interface ScanReport {
 	schemaVersion: typeof SCAN_SCHEMA_VERSION;
 	generatedAt: string;
 	input: { path: string; kind: string; forms: string[] };
 	target: { format?: string; os?: string; architecture?: string; runtime?: string };
+	container?: ScanContainerEvidence;
 	diagnostics: ScanDiagnostic[];
 	routes: ScanRouteAssessment[];
 	stats: { filesScanned: number; bytesScanned: number; scanMs: number; truncated: boolean };
@@ -77,7 +90,7 @@ interface Facts {
 	};
 	elf?: { machine: string; executableType: number; dynamic: boolean };
 	wasm?: { wasi: boolean };
-	container?: { architecture?: string; os?: string; source: string };
+	container?: ScanContainerEvidence;
 }
 
 const ROUTE_ORDER: ScanRoute[] = ["unkernel", "host-wasi", "bolo", "scriptc", "pyscriptc", "remote-native"];
@@ -629,12 +642,16 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 	facts.target.format = "container-archive";
 	diag(facts, "UKSCAN303", "info", "container", "container layers are not inspected; this scan routes on image metadata and project evidence only", undefined, file);
 	let configText: string | undefined;
+	let sourceFormat: ScanContainerEvidence["sourceFormat"] | undefined;
 	const imageReferences: string[] = [];
 	if (dockerManifest) {
 		try {
 			const manifests = JSON.parse(dockerManifest.toString("utf8")) as Array<{ Config?: string; RepoTags?: unknown }>;
 			const configName = manifests[0]?.Config;
-			if (configName) configText = byName.get(configName)?.toString("utf8");
+			if (configName) {
+				configText = byName.get(configName)?.toString("utf8");
+				if (configText) sourceFormat = "docker-archive";
+			}
 			for (const manifest of manifests) imageReferences.push(...stringList(manifest.RepoTags));
 		} catch {
 			diag(facts, "UKSCAN401", "warning", "input", "docker archive manifest.json is malformed", undefined, file);
@@ -650,6 +667,7 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 			const configDigest = manifest?.config?.digest;
 			const configBlob = configDigest?.startsWith("sha256:") ? byName.get(`blobs/sha256/${configDigest.slice(7)}`) : undefined;
 			configText = configBlob?.toString("utf8");
+			if (configText) sourceFormat = "oci-archive";
 			const reference = descriptor?.annotations?.["org.opencontainers.image.ref.name"];
 			if (typeof reference === "string" && reference) imageReferences.push(reference);
 			else if (digest) imageReferences.push(digest);
@@ -669,7 +687,6 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 		};
 		facts.target.os = config.os ?? "linux";
 		facts.target.architecture = architectureOf(config.architecture);
-		facts.container = { architecture: facts.target.architecture, os: facts.target.os, source: file };
 		if (facts.target.architecture === "aarch64") diag(facts, "UKSCAN301", "info", "container", "container image targets linux/arm64", undefined, file);
 		else if (facts.target.architecture === "x86_64") diag(facts, "UKSCAN301", "warning", "container", "container image targets linux/amd64", "prefer remote-native execution unless the image can be rebuilt for arm64", file);
 		else diag(facts, "UKSCAN302", "warning", "container", `container image architecture is ${facts.target.architecture ?? "unknown"}`, "multi-architecture or missing metadata needs image-level inspection", file);
@@ -692,6 +709,17 @@ async function scanImageArchive(file: string, gzip: boolean, facts: Facts): Prom
 		if (exposedPorts.length) diag(facts, "UKSCAN306", "info", "container", `container image exposes ${exposedPorts.length} port(s): ${listPreview(exposedPorts)}`, "published-port behavior and UDP support still need runtime validation", file);
 
 		const references = [...new Set(imageReferences)];
+		facts.container = {
+			sourceFormat: sourceFormat ?? "docker-archive",
+			os: facts.target.os,
+			architecture: facts.target.architecture,
+			entrypointCount: entrypoint.length,
+			cmdCount: cmd.length,
+			workingDir: typeof imageConfig.WorkingDir === "string" && imageConfig.WorkingDir.length > 0,
+			envKeys,
+			exposedPorts,
+			references,
+		};
 		if (references.length) diag(facts, "UKSCAN307", "info", "container", `container archive carries ${references.length} image reference/digest value(s): ${listPreview(references, 3)}`, "an archive reference is metadata, not proof that the same image is pullable or already trusted", file);
 		return true;
 	} catch {
@@ -814,6 +842,7 @@ export async function scanWorkload(inputPath: string, opts: ScanOptions = {}): P
 		generatedAt: (opts.now ?? new Date()).toISOString(),
 		input: { path: inputPath, kind: [...facts.forms][0] ?? "unknown", forms: [...facts.forms].sort() },
 		target: facts.target,
+		...(facts.container ? { container: facts.container } : {}),
 		diagnostics,
 		routes,
 		stats: { filesScanned: facts.filesScanned, bytesScanned: facts.bytesScanned, scanMs: Math.round((performance.now() - started) * 1000) / 1000, truncated: facts.truncated },
