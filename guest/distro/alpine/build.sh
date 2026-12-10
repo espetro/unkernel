@@ -25,6 +25,8 @@
 #                             (guest/tools/vm-run.ts; needs node): the
 #                             real sudo is in community and 25 times their
 #                             size (0.75 against 0.02 MB to download)
+#   tzdata                    the IANA zone database (/usr/share/zoneinfo),
+#                             installed with them
 #   user                      the default user of the console and kwtty
 #                             sessions (uid 1000, /bin/sh, /home/user with
 #                             the README), in wheel, audio, video, input

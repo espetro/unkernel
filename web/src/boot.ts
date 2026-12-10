@@ -50,6 +50,7 @@ import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
 import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
+import { timeZoneCmdline } from "./timezone.ts";
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
@@ -1852,6 +1853,9 @@ export function start(): void {
 		if (cfg.shm) cfg.cmdline += " kw.wayland=1";
 		// Swap: zram, or a file on the data disk behind zswap (the base's /init); a resume keeps the saved command line.
 		if (cfg.swap) cfg.cmdline += swapCmdline(cfg.swap, cfg.memMiB, cfg.dataSizeGiB);
+		// The browser's time zone, for Firefox and every other program in the guest (the base's /init
+		// links /etc/localtime). An explicit kw.tz= in ?append= wins; a resumed session keeps the one it saved.
+		cfg.cmdline = timeZoneCmdline(cfg.cmdline);
 		if (distroOpening) {
 			try {
 				const { d, ms } = await distroOpening;
