@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import { ChunkManifestError, ChunkStore, MemoryChunkStoreBackend } from "../js/c
 import { SNAPSHOT_MEMORY_CHUNK_BYTES, readSnapshotChunks, validateSnapshotChunkManifest, writeSnapshotChunks } from "../js/core/chunk-store-snapshot.ts";
 import type { KernelSnapshot } from "../js/core/snapshot.ts";
 import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
+import { readCliSnapshotChunks, writeCliSnapshotChunks } from "../js/node/snapshot-chunks-cli.ts";
 
 const C = SNAPSHOT_MEMORY_CHUNK_BYTES;
 
@@ -83,7 +84,6 @@ test("repeated and nearby checkpoints deduplicate unchanged memory chunks", asyn
 	// One new memory chunk and one new manifest; input and unchanged chunks are reused.
 	assert.equal(backend.chunks.size, before + 2);
 });
-
 
 test("snapshot chunks accept shared memory by copying digest input", async () => {
 	const shared = fixture();
@@ -172,6 +172,37 @@ test("compressed payload validation rejects overflow and corrupt deflate data", 
 	const corruptKey = (await store.put(new TextEncoder().encode(JSON.stringify({ ...manifest, chunks: [{ index: 0, key: truncated.key, encoding: "deflate" }] })))).key;
 	await assert.rejects(readSnapshotChunks(store, corruptKey), /deflate|decompresses/);
 });
+
+test("CLI checkpoint helpers commit latest only after a complete manifest", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "unkernel-cli-snapshot-chunks-"));
+	try {
+		const first = await writeCliSnapshotChunks(dir, fixture());
+		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), first.key);
+		const latest = await readCliSnapshotChunks(dir);
+		assert.equal(latest.fingerprint, "test-kernel");
+		assert.deepEqual(latest.memory, fixture().memory);
+
+		const changed = fixture();
+		changed.monotonicMs += 1;
+		changed.memory[0] = 99;
+		const second = await writeCliSnapshotChunks(dir, changed);
+		assert.notEqual(second.key, first.key);
+		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), second.key);
+		assert.equal((await readCliSnapshotChunks(dir)).monotonicMs, changed.monotonicMs);
+		assert.equal((await readCliSnapshotChunks(dir, first.key)).monotonicMs, fixture().monotonicMs);
+
+		const compressed = await writeCliSnapshotChunks(dir, fixture(), { compression: "deflate" });
+		assert.equal(compressed.manifest.schemaVersion, 2);
+		assert.ok(compressed.stats.compressedMemoryChunks > 0);
+		assert.deepEqual((await readCliSnapshotChunks(dir)).memory, fixture().memory);
+
+		await assert.rejects(writeCliSnapshotChunks(dir, fixture(), { signal: AbortSignal.abort() }), /aborted|abort/i);
+		assert.equal((await readFile(join(dir, "latest"), "utf8")).trim(), compressed.key, "an aborted commit is not visible as latest");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 
 test("missing and malformed snapshot objects fail strictly", async () => {
 	const store = new ChunkStore(new MemoryChunkStoreBackend());
