@@ -96,6 +96,16 @@ test("snapshot chunks accept shared memory by copying digest input", async () =>
 	assert.deepEqual(loaded.input, shared.input);
 });
 
+test("bounded parallel snapshot chunk IO preserves chunk order and validates concurrency", async () => {
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, fixture(), { concurrency: 8 });
+	assert.deepEqual(written.manifest.chunks.map((chunk) => chunk.index), [0, 2]);
+	const loaded = await readSnapshotChunks(store, written.key, { concurrency: 8 });
+	assert.deepEqual(loaded.memory, fixture().memory);
+	await assert.rejects(writeSnapshotChunks(store, fixture(), { concurrency: 0 }), /concurrency/);
+	await assert.rejects(readSnapshotChunks(store, written.key, { concurrency: 33 }), /concurrency/);
+});
+
 test("missing and malformed snapshot objects fail strictly", async () => {
 	const store = new ChunkStore(new MemoryChunkStoreBackend());
 	await assert.rejects(readSnapshotChunks(store, `sha256:${"0".repeat(64)}`), /chunk sha256:0+ is missing/);
