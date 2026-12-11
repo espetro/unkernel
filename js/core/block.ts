@@ -18,7 +18,8 @@
 // (DirectBlocks, in core/cpu.ts), with no hop through CPU 0.
 //
 // Backends (all share one interface, BlockDevice):
-//   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node).
+//   * FileDisk (node/disk.ts): a disk image file, pread/pwrite (Node),
+//     fdatasync off the vCPU thread.
 //   * OpfsDisk (opfs-disk.ts): a disk in a directory of extent files with
 //     synchronous handles (OPFS in a dedicated worker, web/opfs.ts), no
 //     write cache, as FileDisk.
@@ -55,7 +56,7 @@ import { isZeroBlock, kwsparseHeader, type KwsparseImage } from "./kwsparse.ts";
 
 export const IRQ_BLOCK = 3;
 
-const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
+export const OP_READ = 0, OP_WRITE = 1, OP_FLUSH = 2, OP_DISCARD = 3, OP_WRITE_ZEROES = 4;
 export const F_RO = 1, F_FLUSH = 2, F_DISCARD = 4, F_WRITE_ZEROES = 8;
 /** Reads may be submitted on any CPU (BlockDevice.directRead; kwblk.c, KWBLK_F_ANY_CPU). */
 export const F_ANY_CPU = 16;
@@ -67,7 +68,7 @@ export const MAX_DEVS = 16;
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
 // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
-const REQ_STATUS = 28, REQ_SEGS = 32;
+export const REQ_STATUS = 28, REQ_SEGS = 32;
 
 /** A result that is either ready now or arrives later. */
 export type MaybePromise<T> = T | Promise<T>;

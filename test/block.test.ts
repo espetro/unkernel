@@ -14,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { CowDisk, DirectBlocks, HttpBase, OP_FLUSH, REQ_STATUS, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
@@ -461,13 +461,44 @@ test("FileDisk: sizes of 4 GiB and more, flush counting; createImageFromKwsparse
 			d.write(B, [fill(3)]);
 			const mark = d.flushSeq;
 			const synced = d.whenFlushed(mark);
-			d.flush();
+			const flushing = d.flush();
+			assert.ok(flushing instanceof Promise, "fdatasync is submitted to the host thread pool");
+			assert.ok(d.saving instanceof Promise, "settled() can wait for the flush");
+			await flushing;
 			await synced;
+			assert.equal(d.saving, null);
 			assert.equal(d.flushSeq, mark + 1);
 		} finally {
 			d.close();
 		}
 		assert.equal(new FileDisk(file, { readOnly: true }).persistent, false);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("FileDisk: requestSync's flush waiter trails host completion", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-flush-order-"));
+	try {
+		const file = path.join(dir, "data.img");
+		fs.writeFileSync(file, new Uint8Array(8 * B));
+		const d = new FileDisk(file);
+		const k = fakeKernel([d]);
+		const req = 1024;
+		const events: string[] = [];
+		const push = k.block.done.push.bind(k.block.done);
+		k.block.done.push = (...args) => {
+			events.push("host-completion");
+			return push(...args);
+		};
+		const waiter = d.whenFlushed(d.flushSeq);
+		void waiter.then(() => events.push("flush-waiter"));
+		k.dv().setUint32(req + 4, OP_FLUSH, true);
+		assert.equal(k.block.submit(BigInt(req)), 1, "the flush stays in flight after submit");
+		await waiter;
+		assert.deepEqual(events, ["host-completion", "flush-waiter"], "requestSync cannot win the race with the kernel's flush completion");
+		assert.equal(k.dv().getInt32(req + REQ_STATUS, true), 0);
+		d.close();
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
@@ -637,7 +668,7 @@ test("snapshots: snapshotDiskMismatch names the disk that is missing, extra, ano
 	assert.match(snapshotDiskMismatch(saved, [{ size: B, read: () => {}, write: () => {} }, disk("b", 2)])!, /^disk wda cannot be checked/);
 });
 
-test("snapshots: FileDisk keeps its write generation in a sidecar file once a snapshot included it", () => {
+test("snapshots: FileDisk keeps its write generation in a sidecar file once a snapshot included it", async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-snap-"));
 	try {
 		const file = path.join(dir, "disk.img");
@@ -646,7 +677,9 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		d.write(0, [fill(1)]);
 		assert.equal(d.gen, 1);
 		assert.equal(fs.existsSync(`${file}.kwsnap`), false, "no sidecar before a snapshot");
-		const s1 = d.snapshotSeal().state;
+		const seal1 = d.snapshotSeal();
+		const s1 = seal1.state;
+		await seal1.done;
 		const side = () => JSON.parse(fs.readFileSync(`${file}.kwsnap`, "utf8")) as { uid: string; gen: number };
 		assert.deepEqual(side(), { uid: d.uid, gen: 1 });
 		// Fail the metadata write twice, then let the same write succeed.
@@ -674,7 +707,9 @@ test("snapshots: FileDisk keeps its write generation in a sidecar file once a sn
 		const d2 = new FileDisk(file);
 		assert.equal(d2.gen, 2);
 		assert.match(snapshotDiskMismatch([s1], [d2])!, /written after the snapshot \(generation 2, the snapshot has 1\)/);
-		const s2 = d2.snapshotSeal().state;
+		const seal2 = d2.snapshotSeal();
+		const s2 = seal2.state;
+		await seal2.done;
 		d2.close();
 		const d3 = new FileDisk(file);
 		assert.equal(snapshotDiskMismatch([s2], [d3]), null, "unchanged since the seal");
