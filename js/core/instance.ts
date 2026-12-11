@@ -64,7 +64,7 @@ export interface CreateKernelOptions {
 	 * the same MAC), or createKernel rejects. vsock sessions (spawn(),
 	 * exec(), connect(), fetch(), listeners' connections) and the guest's
 	 * TCP connections do not survive: the guest's ends are reset, except
-	 * detachable terminal sessions (spawn() with `detachable`), which the
+	 * detachable terminal and pipe sessions (spawn() with `detachable`), which the
 	 * guest keeps detached for attach() (the snapshot's `ttys`). Host file
 	 * systems do, inline and in worker mode: `mounts` must give one for each mount path
 	 * in the snapshot, read-only as it was, and the guest's open files on
@@ -628,14 +628,14 @@ export interface KernelHandle {
 	/**
 	 * Take over a detachable session (spawn() with `detachable`) by its
 	 * `sessionId` or as the snapshot listed it (KernelSnapshot.ttys),
-	 * typically after createKernel({ restore }): a live Pty on the same
-	 * program and pty, whose output starts with the session's recent output
-	 * unless `replay: false` (tty.ts attachPty()). Rejects with a PtyError
-	 * ENOENT when the guest has no such session (or cannot reattach: an
-	 * image from before the feature), ENODEV without vsock. Does not wait
-	 * for createKernel's `mounts` or `commands`.
+	 * typically after createKernel({ restore }): a live Pty or Subprocess on
+	 * the same program and pty or pipes; a pty's output starts with the
+	 * session's recent output unless `replay: false` (tty.ts attachPty()).
+	 * Rejects with a PtyError ENOENT when the guest has no such session (or
+	 * cannot reattach: an image from before the feature), ENODEV without
+	 * vsock. Does not wait for createKernel's `mounts` or `commands`.
 	 */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty>;
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess>;
 	/**
 	 * Run `file` with `args` on pipes, feed it `input`, and resolve with
 	 * its stdout and stderr (strings, or bytes with `encoding: "buffer"`)
@@ -829,7 +829,7 @@ export class KernelInstance implements KernelHandle {
 		// saved at the snapshot point, with the vsock device.
 		this.kernel.vsock.onSave = () => mounts.save();
 		this.kernel.vsock.hostBusy = () => mounts.snapshotBusy();
-		// The detachable sessions open at the snapshot point (their Ptys end with a stopped kernel).
+		// The detachable sessions open at the snapshot point (their host objects end with a stopped kernel).
 		this.kernel.onSnapshot = (snap) => {
 			const ttys = ttySessions(host);
 			if (ttys.length) snap.ttys = ttys;
@@ -926,7 +926,7 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** Take over a detachable session (see KernelHandle.attach()). */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty> {
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess> {
 		return attachOn(this.#vsock, session, opts);
 	}
 
@@ -1080,8 +1080,9 @@ export class KernelInstance implements KernelHandle {
 	 * with disks. The devices' host state is saved (display, input, sound,
 	 * shm exports, the network's MAC); vsock sessions and TCP connections
 	 * are not (a restored guest's ends are reset), but detachable terminal
-	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
-	 * each mount's 9p session and the guest's open files on it (not the
+	 * and pipe sessions survive in the guest and are listed in `ttys` for
+	 * attach(). Host file systems are: each mount's 9p session and the
+	 * guest's open files on it (not the
 	 * files themselves; restore with the same `mounts`). Rejects while a
 	 * mount or unmount runs, or when a 9p request is in flight at the
 	 * snapshot point. `commit` stores the snapshot while the kernel waits

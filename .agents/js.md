@@ -1406,20 +1406,23 @@ parts that are easy to get wrong.
   vsock socket the relay sends an empty message every second, which fails
   with EPIPE once the host no longer reads.
 - Detachable sessions (DETACH, ATTACH, REPLAY; OPENED feature bit 3
-  `TTY_FEATURE_DETACH`; kwtty.c and guest.md have the guest side):
+  `TTY_FEATURE_DETACH`, bit 4 `TTY_FEATURE_DETACH_PIPES` with pipes;
+  kwtty.c and guest.md have the guest side):
   `spawn(file, args, { detachable: true, detachTimeout })` sends DETACH
   (not critical) with a random 128-bit id; `Pty.sessionId` is that id when
-  OPENED has the feature bit, else undefined (an image from before it: an
-  ordinary session). The guest keeps such a session through the reset a
-  snapshot restore does to every vsock connection, detached for
+  OPENED has the feature bit for its kind, else undefined (an image from
+  before it: an ordinary session; one whose kwtty refuses pipes with
+  DETACH is retried without it). The guest keeps such a session through
+  the reset a snapshot restore does to every vsock connection, detached for
   `detachTimeout` (default `TTY_DETACH_TIMEOUT`, 60 s of guest monotonic
   time, which a restore continues), and `vm.attach(idOrSaved, { cols,
   rows, replay })` (`attachPty()`, both handles, not gated on `mounts`)
-  sends OPEN with ATTACH (critical) and gets a live Pty on the same
-  program and pty. `close()` and the host's other ways of ending a session
-  hang it up as before; only a reset detaches. Every snapshot lists the
-  host's live detachable Ptys in `KernelSnapshot.ttys` (`{ id, pid, pts,
-  cols, rows }`, `ttySessions()`; inline from `Kernel.onSnapshot` at the
+  sends OPEN with ATTACH (critical) and gets a live Pty or Subprocess on
+  the same program and pty or pipes. `close()` and the host's other ways
+  of ending a session hang it up as before; only a reset detaches. Every snapshot lists the
+  host's live detachable sessions in `KernelSnapshot.ttys` (`{ id, pid,
+  pts, cols, rows }`, with `pty: false` and zero sizes for pipes,
+  `ttySessions()`; inline from `Kernel.onSnapshot` at the
   snapshot point, in worker mode added on the owner when the snapshot
   arrives), so the snapshot handed to `commit` has them; it is in the
   encoded header, and a snapshot without it decodes with none. A host that
@@ -1431,8 +1434,9 @@ parts that are easy to get wrong.
   for a fresh terminal; ATTACH's size is set (SIGWINCH if it changed), and
   a program on the alternate screen gets a one-row-short size first so
   that it redraws. Another `attach()` takes the session over (the first
-  Pty ends `lost`). Pipes and CONNECT have no DETACH: a restore ends them
-  as before.
+  object ends `lost`). Pipe sessions detach the same way, with no replay:
+  output written while one is detached stays in its pipes. CONNECT has no
+  DETACH: a restore ends it as before.
 - CLI `--forward HOSTPORT:GUESTPORT` (repeatable): listens on the host's
   127.0.0.1 before booting (a taken port exits 1), each connection is
   `vm.connect()` (node:net with `allowHalfOpen`, so half-closes pass
