@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, parseWispServerList, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -50,7 +50,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL[,URL...]] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -129,7 +129,7 @@ one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.g
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
---net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+--net-wisp URL[,URL...] sends the guest's TCP and UDP through Wisp server(s) instead; several are raced and the fastest handshake wins.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
 DERP, and they reach the guest, which gets the address on a tailscale0
@@ -535,7 +535,12 @@ if (dataPath) {
 }
 
 const log = (m: string) => process.stderr.write(m + "\n");
-const wisp = opt("net-wisp");
+const wispArg = opt("net-wisp");
+const wispServers = wispArg === undefined ? undefined : parseWispServerList(wispArg);
+if (wispArg !== undefined && !wispServers?.length) {
+	process.stderr.write("[host] --net-wisp needs at least one URL\n");
+	process.exit(1);
+}
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
@@ -556,11 +561,11 @@ const onTailscale = (e: TailscaleEvent) => {
 };
 // With --worker (or --tailscale-*) the network is a spec.
 const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, tailscale }
+	? { kind: "net", backend: wispServers ? { kind: "wisp", servers: wispServers } : { kind: "direct" }, hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, tailscale }
 	: undefined;
 const net = !useNet || netSpec ? undefined : new NetStack({
-	backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
-	hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, log,
+	backend: wispServers ? wispBackend(wispServers, { log }) : directBackend(),
+	hostLoopback: !wispServers, mtu: mtu ? Number(mtu) : undefined, log,
 });
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
