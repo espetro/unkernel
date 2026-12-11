@@ -49,7 +49,9 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
   overlay is mounted: `/etc/localtime` links to
   `/usr/share/zoneinfo/ZONE` and `/etc/timezone` carries the name. The
   browser page adds it from the host browser's time zone; an explicit
-  `kw.tz=` in its command line wins. A zone the image does not carry, or a
+  `kw.tz=` in its command line wins. A zone set inside the guest is kept:
+  only a missing or UTC `/etc/localtime`, or the zone an earlier `kw.tz=`
+  linked (`/etc/kw-tz`), is replaced. A zone the image does not carry, or a
   name outside the tz database's path characters, is ignored with a
   `kw-tz:` message and the image's default stays (usually UTC).
 - `kw.root=base`, no image labelled kwroot (`createKernel()` without

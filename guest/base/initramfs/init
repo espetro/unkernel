@@ -282,9 +282,12 @@ state
 
 # kw.tz=ZONE: the root's timezone, an IANA zone name as the tz database
 # spells it (Europe/Madrid; no spaces, so it fits the kernel command line).
-# /etc/localtime is a symlink into the distro's zoneinfo and /etc/timezone
-# the name, which Debian's tools read. An unknown or unsafe name changes
-# nothing: the distro's default (usually UTC) stays.
+# /etc/localtime is a symlink into the distro's zoneinfo, /etc/timezone the
+# name (which Debian's tools read), and /etc/kw-tz the last zone linked by
+# this mechanism. A timezone set inside the guest is kept: only a missing or
+# UTC /etc/localtime, or the zone an earlier kw.tz linked, is replaced. An
+# unknown or unsafe name changes nothing: the distro's default (usually UTC)
+# stays.
 set_timezone() {
 	case $1 in
 	'' | /* | *..* | *[!A-Za-z0-9_+./-]*)
@@ -292,8 +295,21 @@ set_timezone() {
 		return ;;
 	esac
 	[ -f "/mnt/usr/share/zoneinfo/$1" ] || { say "kw-tz: ignoring kw.tz=$1: the image has no /usr/share/zoneinfo/$1"; return; }
-	ln -sf "/usr/share/zoneinfo/$1" /mnt/etc/localtime || { say "kw-tz: cannot link /etc/localtime for kw.tz=$1"; return; }
-	printf '%s\n' "$1" > /mnt/etc/timezone 2>/dev/null || true
+	local current= previous=
+	if [ -L /mnt/etc/localtime ]; then
+		current=$(readlink /mnt/etc/localtime)
+		current=${current##*/zoneinfo/}
+	elif [ -e /mnt/etc/localtime ]; then
+		current=-
+	fi
+	IFS= read -r previous 2>/dev/null < /mnt/etc/kw-tz || previous=
+	if [ -z "$current" ] || [ "$current" = UTC ] || [ "$current" = Etc/UTC ] || [ "$current" = "$previous" ]; then
+		ln -sf "/usr/share/zoneinfo/$1" /mnt/etc/localtime || { say "kw-tz: cannot link /etc/localtime for kw.tz=$1"; return; }
+		printf '%s\n' "$1" > /mnt/etc/timezone 2>/dev/null || true
+		printf '%s\n' "$1" > /mnt/etc/kw-tz 2>/dev/null || true
+	else
+		say "kw-tz: keeping the guest's timezone ($current); kw.tz=$1 ignored"
+	fi
 }
 [ -z "$timezone" ] || set_timezone "$timezone"
 
