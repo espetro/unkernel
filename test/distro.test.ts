@@ -111,6 +111,20 @@ for (const name of ["alpine", "debian"]) {
 			await poweroff(vm);
 		});
 
+		test("kw.tz keeps a timezone set inside the guest across a reboot", async (t) => {
+			const data = await dataDisk(`${name}-tz`);
+			const first = "Europe/Madrid", guestSet = "Europe/Paris", later = "Asia/Tokyo";
+			const vm1 = await boot(t, { distro: img!.file, disks: [{ kind: "file", path: data }], cmdline: `${bundled!.cmdline} kw.tz=${first}` });
+			assert.equal(await sh(vm1, "cat /etc/kw-tz"), first);
+			await asRoot(vm1, `ln -sf /usr/share/zoneinfo/${guestSet} /etc/localtime && printf '%s\n' ${guestSet} > /etc/timezone && sync`);
+			await poweroff(vm1);
+			const vm2 = await boot(t, { distro: img!.file, disks: [{ kind: "file", path: data }], cmdline: `${bundled!.cmdline} kw.tz=${later}` });
+			assert.equal(await sh(vm2, "readlink /etc/localtime"), `/usr/share/zoneinfo/${guestSet}`);
+			assert.equal(await sh(vm2, "cat /etc/timezone"), guestSet);
+			assert.equal(await sh(vm2, "date '+%Z %z'"), await sh(vm2, `TZ=${guestSet} date '+%Z %z'`));
+			await poweroff(vm2);
+		});
+
 		test("the kw layer's shims: fx, claude, opencode, node, npm, npx, bun, bunx, uv and uvx last on PATH; without a network the first call exits 127 and installs nothing (Debian's docker shim too)", async (t) => {
 			const vm = await boot(t, { distro: img!.file });
 			const tools = ["fx", "claude", "opencode", "node", "npm", "npx", "bun", "bunx", "uv", "uvx"];
