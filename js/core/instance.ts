@@ -27,6 +27,8 @@ import type { VaHost, VaOption } from "./va.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
+import { isDeclarativePolicyBackend, type NetPolicyUpdateOptions, type NetPolicyUpdateResult } from "./net-policy-declarative.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
@@ -177,6 +179,8 @@ export interface CreateKernelOptions {
 	netTunnel?: NetTunnel;
 	/** A disk built from a spec failed to save a flush (e.g. QuotaExceededError; the guest gets EIO for it). */
 	onDiskError?: (index: number, error: unknown) => void;
+	/** Structured audit events of a network spec's declarative policy (NetSpec.policy). */
+	onNetPolicyAudit?: (event: NetPolicyAuditEvent) => void;
 	/**
 	 * kwemu's JIT tier: hot guest code is compiled to WebAssembly modules at
 	 * run time (synchronously, a few KiB each). Default true; false runs the
@@ -574,6 +578,8 @@ export interface KernelHandle {
 	stats(): InstanceStats;
 	/** With the profile option: the samples so far (after the exit: all of them), else undefined. In a worker, a round trip. */
 	profile(): Promise<ProfileReport | undefined>;
+	/** Replace the network's declarative policy (NetSpec.policy) with a new generation. Rejects if the network has none. */
+	updateNetPolicy(spec: NetPolicySpec, opts?: NetPolicyUpdateOptions): Promise<NetPolicyUpdateResult>;
 	/** Memory actually allocated, in MiB. */
 	readonly memoryMiB: number;
 	readonly memory64: boolean;
@@ -1139,6 +1145,12 @@ export class KernelInstance implements KernelHandle {
 		return Promise.resolve(this.kernel.profiler?.report());
 	}
 
+	async updateNetPolicy(spec: NetPolicySpec, opts?: NetPolicyUpdateOptions): Promise<NetPolicyUpdateResult> {
+		const backend = this.net instanceof NetStack ? this.net.backend : undefined;
+		if (!isDeclarativePolicyBackend(backend)) throw new Error("updateNetPolicy: the network has no declarative policy");
+		return backend.update(spec, opts);
+	}
+
 	/** The kernel runs on this thread. */
 	get transport(): KernelTransport {
 		return "inline";
@@ -1297,7 +1309,12 @@ export async function bootLocalKernel(
 
 	const bundled = bundledBoot(module);
 	const initrd = initrdBytes === undefined ? bundled.initrd ?? null : initrdBytes;
-	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
+	const devCtx = {
+		module,
+		log,
+		onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} },
+		onNetPolicyAudit: (event: NetPolicyAuditEvent) => { try { opts.onNetPolicyAudit?.(event); } catch {} },
+	};
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
 	const items = opts.disks ?? [];
