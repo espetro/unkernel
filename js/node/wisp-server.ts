@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// A local Wisp v1 server for browser unkernel instances: TCP and UDP streams
+// A local Wisp v1/v2 server for browser unkernel instances: TCP and UDP streams
 // multiplexed over one WebSocket, forwarded through this machine's sockets.
 // No runtime dependencies; the small server side of RFC 6455 lives here.
+// Clients that offer a Sec-WebSocket-Protocol header get the Wisp v2 INFO
+// handshake with extension negotiation (UDP, stream-open confirmation, and
+// password authentication when the server is configured with credentials);
+// clients without one get the v1 handshake, as the protocol specifies.
 
 import { createHash, randomBytes } from "node:crypto";
 import dgram from "node:dgram";
@@ -15,6 +19,12 @@ import type { Duplex } from "node:stream";
 export interface WispServerOptions {
 	/** Bind address. Defaults to loopback; the token is what authorizes clients. */
 	host?: string;
+	/**
+	 * Wisp v2 password authentication. When set, v2 clients must send these
+	 * credentials in their INFO handshake; v1 clients, which cannot
+	 * authenticate, are refused when this is set.
+	 */
+	auth?: { username: string; password: string };
 	/** Bind port. Defaults to an ephemeral port, printed in the returned URL. */
 	port?: number;
 	/** URL path token. Defaults to a random URL-safe token. */
@@ -23,6 +33,8 @@ export interface WispServerOptions {
 	credit?: number;
 	/** Maximum bytes of one WebSocket message. Defaults to 1 MiB. */
 	maxMessageBytes?: number;
+	/** A message of the day in the server's v2 INFO, for clients to surface. */
+	motd?: string;
 }
 
 export interface WispServer {
@@ -71,8 +83,9 @@ function acceptWebSocket(req: IncomingMessage, socket: Duplex & { setNoDelay?(v:
 	maxMessageBytes: number, onMessage: (msg: Buffer) => void, onClose: () => void): AcceptedWebSocket {
 	const key = req.headers["sec-websocket-key"];
 	const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+	const offered = req.headers["sec-websocket-protocol"]?.split(",")[0]?.trim();
 	socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-		`Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+		`Sec-WebSocket-Accept: ${accept}\r\n` + (offered ? `Sec-WebSocket-Protocol: ${offered}\r\n` : "") + "\r\n");
 	socket.setNoDelay?.(true);
 	let buf: Buffer = head?.length ? Buffer.from(head) : Buffer.alloc(0);
 	let fragments: Buffer[] = [], fragmented = false, fragmentBytes = 0, closed = false;
@@ -155,6 +168,59 @@ function acceptWebSocket(req: IncomingMessage, socket: Duplex & { setNoDelay?(v:
 	return ws;
 }
 
+const EXT_UDP = 0x01, EXT_PASSWORD = 0x02, EXT_MOTD = 0x04, EXT_STREAM_CONFIRM = 0x05;
+
+function extensionEntry(id: number, payload: Uint8Array): Uint8Array {
+	const out = new Uint8Array(5 + payload.length);
+	out[0] = id;
+	new DataView(out.buffer).setUint32(1, payload.length, true);
+	out.set(payload, 5);
+	return out;
+}
+
+/** The server's INFO packet: version 2.1, UDP and stream-open confirmation, plus auth/MOTD when configured. */
+function serverInfo(auth: { username: string; password: string } | undefined, motd: string | undefined): Uint8Array {
+	const entries: Uint8Array[] = [extensionEntry(EXT_UDP, new Uint8Array(0)), extensionEntry(EXT_STREAM_CONFIRM, new Uint8Array(0))];
+	if (auth) entries.push(extensionEntry(EXT_PASSWORD, Uint8Array.of(1)));
+	if (motd) entries.push(extensionEntry(EXT_MOTD, new TextEncoder().encode(motd)));
+	const body = new Uint8Array(entries.reduce((n, e) => n + e.length, 0));
+	let at = 0;
+	for (const e of entries) { body.set(e, at); at += e.length; }
+	const out = new Uint8Array(2 + body.length);
+	out[0] = 2;
+	out[1] = 1;
+	out.set(body, 2);
+	return packet(0x05, 0, out);
+}
+
+/** Parse the extension entries of an INFO payload (after the two version bytes). */
+function parseInfoExtensions(payload: Buffer): [number, Buffer][] {
+	const out: [number, Buffer][] = [];
+	let at = 0;
+	while (at + 5 <= payload.length) {
+		const id = payload[at]!;
+		const length = payload.readUInt32LE(at + 1);
+		if (at + 5 + length > payload.length) break;
+		out.push([id, payload.subarray(at + 5, at + 5 + length)]);
+		at += 5 + length;
+	}
+	return out;
+}
+
+/** The credentials of a client INFO packet, when it carries the password extension. */
+function clientCredentials(infoPayload: Buffer): { username: string; password: string } | null {
+	for (const [id, data] of parseInfoExtensions(infoPayload.subarray(2))) {
+		if (id !== EXT_PASSWORD || data.length < 1) continue;
+		const userLength = data[0]!;
+		if (1 + userLength > data.length) return null;
+		return {
+			username: data.subarray(1, 1 + userLength).toString(),
+			password: data.subarray(1 + userLength).toString(),
+		};
+	}
+	return null;
+}
+
 function closeReason(err: unknown): number {
 	const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
 	if (code === "ECONNREFUSED") return 0x44;
@@ -184,9 +250,9 @@ interface UdpStream {
 
 type WispStream = TcpStream | UdpStream;
 
-/** Serve one authenticated websocket as a Wisp v1 connection. */
+/** Serve one authenticated websocket as a Wisp v1/v2 connection. */
 function serveWispConnection(req: IncomingMessage, socket: Duplex & { setNoDelay?(v: boolean): void }, head: Buffer | undefined,
-	maxMessageBytes: number, credit: number): void {
+	maxMessageBytes: number, credit: number, v2: boolean, auth: { username: string; password: string } | undefined, motd: string | undefined): void {
 	const streams = new Map<number, WispStream>();
 	const udpPending = new Set<number>();
 	const udpEarlyData = new Map<number, Buffer[]>();
@@ -309,11 +375,41 @@ function serveWispConnection(req: IncomingMessage, socket: Duplex & { setNoDelay
 	const onClose = () => {
 		for (const [id, st] of [...streams]) removeStream(id, st, 0x02, false);
 	};
-	ws = acceptWebSocket(req, socket, head, maxMessageBytes, onMessage, onClose);
-	ws.send(packet(0x03, 0, u32(credit)));
+
+	// A v2 connection opens with the server's INFO and carries no stream
+	// traffic until the client's INFO has been accepted; a rejected
+	// handshake is CLOSEd on stream 0 and the websocket dropped, as the
+	// protocol specifies.
+	let handshaken = !v2;
+	const gated = (msg: Buffer) => {
+		if (handshaken) return onMessage(msg);
+		if (msg.length < 7 || msg[0] !== 0x05 || msg.readUInt32LE(1) !== 0) {
+			ws.send(packet(0x04, 0, Uint8Array.of(0x04)));
+			ws.close();
+			return;
+		}
+		if (auth) {
+			const credentials = clientCredentials(msg.subarray(5));
+			if (!credentials) {
+				ws.send(packet(0x04, 0, Uint8Array.of(0xc2)));
+				ws.close();
+				return;
+			}
+			if (credentials.username !== auth.username || credentials.password !== auth.password) {
+				ws.send(packet(0x04, 0, Uint8Array.of(0xc0)));
+				ws.close();
+				return;
+			}
+		}
+		handshaken = true;
+		ws.send(packet(0x03, 0, u32(credit)));
+	};
+	ws = acceptWebSocket(req, socket, head, maxMessageBytes, gated, onClose);
+	if (v2) ws.send(serverInfo(auth, motd));
+	else ws.send(packet(0x03, 0, u32(credit)));
 }
 
-/** Start a Wisp v1 server. Bind loopback unless you mean to expose the machine's network access. */
+/** Start a Wisp v1/v2 server. Bind loopback unless you mean to expose the machine's network access. */
 export async function startWispServer(opts: WispServerOptions = {}): Promise<WispServer> {
 	const host = opts.host ?? "127.0.0.1";
 	const port = opts.port ?? 0;
@@ -342,7 +438,9 @@ export async function startWispServer(opts: WispServerOptions = {}): Promise<Wis
 		if (pathname !== `/${token}/`) return fail("404 Not Found");
 		if (req.headers.upgrade?.toLowerCase() !== "websocket" || !req.headers["sec-websocket-key"] || req.headers["sec-websocket-version"] !== "13")
 			return fail("400 Bad Request");
-		serveWispConnection(req, socket, head, maxMessageBytes, credit);
+		const v2 = req.headers["sec-websocket-protocol"] !== undefined;
+		if (opts.auth && !v2) return fail("401 Unauthorized");
+		serveWispConnection(req, socket, head, maxMessageBytes, credit, v2, opts.auth, opts.motd);
 	});
 
 	await new Promise<void>((resolve, reject) => {
