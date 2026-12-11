@@ -6,10 +6,25 @@
 
 import fs from "node:fs";
 
-/** Fill `views` from byte offset `off` of `fd` (pread); past the end reads as zeros. */
+/** Fill `views` from byte offset `off` of `fd` (pread/preadv); past the end reads as zeros. */
 export function readFd(fd: number, off: number, views: Uint8Array[]): void {
+	let skip = 0;
+	if (views.length > 1 && views.length <= 1024) {
+		let total = 0;
+		for (const v of views) total += v.length;
+		if (!total) return;
+		const got = fs.readvSync(fd, views, off);
+		if (got === total) return;
+		skip = got;
+	}
 	for (const v of views) {
-		let done = 0;
+		if (skip >= v.length) {
+			skip -= v.length;
+			off += v.length;
+			continue;
+		}
+		let done = skip;
+		skip = 0;
 		while (done < v.length) {
 			const n = fs.readSync(fd, v, done, v.length - done, off + done);
 			if (n <= 0) { v.fill(0, done); break; }
