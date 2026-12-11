@@ -136,6 +136,40 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   schedule, stops on a timeout, and reports how the guest ended in its exit
   code.
 
+## 🧩 Built with unkernel
+
+Projects already shipping on unkernel include:
+
+- [trynix](https://github.com/fzakaria/trynix) runs pinned Nix packages
+  in the browser, with unkernel as its default engine.
+- [peerd](https://github.com/NotASithLord/peerd) uses unkernel for the
+  WebVM runtime of its browser-native agent harness.
+- [A Tour of Nix](https://github.com/nixcloud/tour_of_nix) evaluates
+  exercises with a real, current aarch64 `nix-instantiate`.
+- [sidebyside](https://github.com/michidk/sidebyside) opens one URL in
+  several real browsers, each in its own Linux VM.
+- [unLAB](https://github.com/gregbell/unlab) wires several Linux machines
+  into a virtual Ethernet network lab in one tab.
+- [undocker](https://github.com/taeold/undocker) runs unmodified
+  linux/arm64 OCI images in a browser tab.
+- [wasmcode](https://github.com/northcutted/wasmcode) runs Claude Code and
+  Codex in a browser-tab Linux VM.
+- [unContainer](https://github.com/iddar/uncontainer) gives CI jobs and
+  coding agents ephemeral or per-worktree Linux environments.
+- [LayerFS on unkernel](https://github.com/Ephemeral-AI-Lab/layerfs-unkernel)
+  serves versioned writable Workspaces to a browser-hosted Linux guest through
+  FUSE, with LayerFS running as browser wasm and state in OPFS.
+- [meta-unkernel](https://github.com/thomas-roos/meta-unkernel) builds
+  Yocto Project images for `MACHINE = "unkernel"` into browser-bootable
+  erofs/root-disk web pages; its demo boots systemd and runs GZDoom through
+  virtio-gpu/WebGL2.
+- [hermes-unkernel-plugin](https://github.com/khayyamsaleem/hermes-unkernel-plugin)
+  runs Hermes Agent terminal, file and code-execution tools in an unkernel
+  guest.
+
+[unkernel#63](https://github.com/pithings/unkernel/issues/63) collects a
+broader running list.
+
 ## 🌐 Try it in the browser
 
 Open **[unkernel.dev](https://unkernel.dev/)**. A desktop appears after a
