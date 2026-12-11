@@ -202,11 +202,19 @@ export class DirectBlocks {
 		if (off + bytes > r.size) return -EIO;
 		const nseg = dv.getUint32(p + 24, true);
 		const views: Uint8Array[] = [];
+		let segStart = -1, segLen = 0;
 		for (let i = 0; i < nseg; i++) {
 			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-			views.push(u8.subarray(a, a + l));
+			if (segStart >= 0 && a === segStart + segLen) {
+				segLen += l;
+			} else {
+				if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
+				segStart = a;
+				segLen = l;
+			}
 		}
+		if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
 		// Counted before the read, as BlockHost counts its own: failed reads too.
 		if (this.counters) {
 			this.counters[0]!++;
@@ -324,11 +332,19 @@ export class BlockHost {
 		const views: Uint8Array[] = [];
 		if (op === OP_READ || op === OP_WRITE) {
 			const u8 = this.k.u8();
+			let segStart = -1, segLen = 0;
 			for (let i = 0; i < nseg; i++) {
 				const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 				const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-				views.push(u8.subarray(a, a + l));
+				if (segStart >= 0 && a === segStart + segLen) {
+					segLen += l;
+				} else {
+					if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
+					segStart = a;
+					segLen = l;
+				}
 			}
+			if (segStart >= 0) views.push(u8.subarray(segStart, segStart + segLen));
 		}
 
 		let r: unknown;
@@ -439,6 +455,8 @@ export interface DiskBase {
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
 	keys?(): number[];
 	read(off: number, len: number): MaybePromise<Uint8Array>;
+	/** Optional direct read into caller-provided views (avoids intermediate allocations and copies). */
+	readInto?(off: number, views: Uint8Array[]): MaybePromise<void>;
 }
 
 /** What OverlayStore.open() found. */
@@ -489,6 +507,10 @@ export class ZeroBase implements DiskBase {
 
 	read(_off: number, len: number): Uint8Array {
 		return new Uint8Array(len);
+	}
+
+	readInto(_off: number, views: Uint8Array[]): void {
+		for (const v of views) v.fill(0);
 	}
 }
 
@@ -687,8 +709,24 @@ export class CowDisk implements BlockDevice {
 	// --- reads ---------------------------------------------------------------
 
 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		const len = views.reduce((n, v) => n + v.length, 0);
+		let len = 0;
+		for (const v of views) len += v.length;
+		if (!len) return;
 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+		let allBase = true;
+		if (this.mem.size || this.ahead.size || this.stored.size) {
+			for (let b = b0; b <= b1; b++) {
+				if (this.mem.has(b) || this.ahead.has(b) || this.stored.has(b)) {
+					allBase = false;
+					break;
+				}
+			}
+		}
+		if (allBase) {
+			if (this.base.readInto) return this.base.readInto(off, views);
+			const r = this.base.read(off, len);
+			return r instanceof Promise ? r.then((buf) => scatter(views, buf)) : scatter(views, r);
+		}
 		const out = new Uint8Array(len);
 		const fromStore: number[] = [], fromBase: number[] = [];
 		// Blocks in memory are copied now: by the time a store or base read

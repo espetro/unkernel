@@ -176,6 +176,10 @@ export class FileBase implements DiskBase {
 		return buf;
 	}
 
+	readInto(off: number, views: Uint8Array[]): void {
+		readFd(this.fd, off, views);
+	}
+
 	close(): void {
 		fs.closeSync(this.fd);
 	}
