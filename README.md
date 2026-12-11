@@ -134,7 +134,8 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   [host commands](#host-commands).
 - **Script and test**: [the CLI](#-run-it-from-the-terminal) types input on a
   schedule, stops on a timeout, and reports how the guest ended in its exit
-  code.
+  code. `unkernel-mcp` exposes one owner-configured VM to coding agents over
+  MCP; see [the MCP guide](https://unkernel.dev/sdk/mcp).
 
 ## 🌐 Try it in the browser
 
