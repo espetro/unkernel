@@ -1399,7 +1399,11 @@ console.log(stdout.trim());
 			// Inline: the host refuses some of the guest's packets for now; the kernel must send them again, in order.
 			const dev = vm instanceof sdk.KernelInstance ? vm.kernel.vsock : undefined;
 			if (dev) {
-				dev.refuse = () => Math.random() < 0.05;
+				let guestPackets = 0;
+				dev.refuse = () => {
+					guestPackets++;
+					return guestPackets === 1 || guestPackets % 7 === 0;
+				};
 				t.after(() => { dev.refuse = undefined; });
 			}
 			await waitFor(PROMPT);
