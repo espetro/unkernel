@@ -12,6 +12,8 @@ export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
 export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeader, OpfsSyncFile } from "./opfs-disk.ts";
 export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, isZeroBlock, kwsparseHeader, readKwsparse } from "./kwsparse.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
+export { ManualSandboxProvider, MemorySandboxInstance, RoutedSandboxInstance, SANDBOX_CAPABILITY, SANDBOX_SCHEMA_VERSION, SandboxClosedError, SandboxPlacementError, SandboxRouter, SandboxUnsupportedError, UnkernelSandboxProvider } from "./sandbox.ts";
+export type { SandboxAuditEvent, SandboxExecRequest, SandboxExecResult, SandboxInstance, SandboxOperation, SandboxPlacement, SandboxPlacementMode, SandboxProvider, SandboxSnapshotReference, SandboxStartRequest, UnkernelSandboxKernel } from "./sandbox.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
 export { RemoteTunnel, TUNNEL_MTU } from "./net-tunnel.ts";
