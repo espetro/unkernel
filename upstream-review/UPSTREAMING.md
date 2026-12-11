@@ -11,6 +11,17 @@ Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue 
 
 ## 2. Fork PRs ready for owner review
 
+Recommended first upstream submission order, balancing exact upstream-issue fit, review size, business/ecosystem ROI, and regression risk:
+
+1. [PR #14 — streaming snapshot encode/decode](https://github.com/espetro/unkernel/pull/14): exact match for open upstream issue #284, narrow memory/interface win, strong streaming evidence.
+2. [PR #16 — workload migration scanner](https://github.com/espetro/unkernel/pull/16): exact match for open upstream issue #292, ecosystem/integration value, no runtime hot-path risk.
+3. [PR #12 — asynchronous file-image flush with waiter ordering](https://github.com/espetro/unkernel/pull/12): directly addresses the correctness race that caused upstream #236 to be reverted; high value but needs careful maintainer framing because it is a correctness-sensitive replacement of a reverted approach.
+4. [PR #15 — dual-era MCP server](https://github.com/espetro/unkernel/pull/15): exact match for open upstream issue #132 and high agent-adoption ROI; larger surface, so submit after the narrower wins and frame checkpoint/restore/mounts as explicit owner-opt-in boundaries.
+5. [PR #80 — browser timezone boot parameter](https://github.com/espetro/unkernel/pull/80): small user-visible fix for open upstream issue #320, strengthened to preserve a timezone explicitly set inside the guest.
+6. [PR #81 — reproducible Alpine image](https://github.com/espetro/unkernel/pull/81): tiny supply-chain/reproducibility fix with byte-identical controlled rebuild evidence.
+
+Do not lead with the broad network-policy, storage-generation, or sandbox-placement chains. They are strategically important but large enough that upstream review should start only after the small exact-issue PRs establish trust. Keep exact duplicates/backup branches out of upstream: PR #13 duplicates upstream #289; PR #10 overlaps the broader upstream #155; PR #49 is behind upstream #288; PR #37/#30 overlap upstream #52; PR #25 depends on the upstream #172 export decision. Because upstream previously closed an apparently unattended automated submission, each publication needs explicit human ownership, context, and follow-through rather than batch-opening PRs.
+
 | Fork PR | Upstream topic | Status and evidence |
 |---|---|---|
 | [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Implementation-ready. 44/44 net tests; deterministic refusal measurement plus real-kernel network-snapshot restore validation in PR (offline restore boots, guest state survives, DNS SERVFAIL/direct TCP fails) |
