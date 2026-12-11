@@ -32,10 +32,14 @@ export type { NetCredentialAuditEvent, NetCredentialBackendOptions, NetCredentia
 export { diffNetPolicySpecs, exportNetPolicySpec, riskCheckNetPolicySpec } from "./net-policy-diff.ts";
 export { applyNetPolicyProposal, proposeNetPolicyRule } from "./net-policy-proposal.ts";
 export { decodeNetPolicyAuditChain, encodeNetPolicyAuditChain, tamperEvidentNetPolicyAuditSink, verifyNetPolicyAuditChain, verifyNetPolicyAuditExport } from "./net-policy-audit-chain.ts";
+export { compileNetHttpPolicySpec, evaluateNetHttpPolicy, NET_HTTP_POLICY_MAX_MATCHES, NET_HTTP_POLICY_MAX_RULES } from "./net-http-policy.ts";
+export type { CompiledNetHttpPolicyRule, CompiledNetHttpPolicySpec, NetHttpAuditEvent, NetHttpPolicyEvaluation, NetHttpPolicyRuleSpec, NetHttpPolicySpec, NetHttpRequestFacts } from "./net-http-policy.ts";
+export { Http11RequestParser, parseHead, serializeHead } from "./net-http11.ts";
+export type { Http11ParserEmission, HttpRequestMeta } from "./net-http11.ts";
 export type { NetPolicyAuditBatch, NetPolicyAuditBatchSignature, NetPolicyAuditChainExport, NetPolicyAuditChainRecord, NetPolicyAuditChainSigner, NetPolicyAuditChainVerification, NetPolicyAuditChainVerifyOptions, TamperEvidentAuditSink } from "./net-policy-audit-chain.ts";
 export type { NetPolicyProposal, NetPolicyProposalApproval, NetPolicyProposalResult, NetPolicyProposalSubject } from "./net-policy-proposal.ts";
 export type { NetPolicyChange, NetPolicyDiffReport, NetPolicyExportFormat, NetPolicyExportResult, NetPolicyExportUnsupported, NetPolicyRisk, NetPolicyRiskSeverity } from "./net-policy-diff.ts";
-export { netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetPolicyAuditSink } from "./net-policy-ocsf.ts";
+export { netHttpAuditEventToOcsf, netPolicyAuditEventToOcsf, netPolicyAuditEventToOcsfEvents, ocsfNetHttpAuditSink, ocsfNetPolicyAuditSink } from "./net-policy-ocsf.ts";
 export type { NetPolicyOcsfContext, NetPolicyOcsfEvent } from "./net-policy-ocsf.ts";
 export type { CompiledNetPolicyRule, CompiledNetPolicySpec, NetPolicyAuditEvent, NetPolicyAuditKind, NetPolicyAuditOutcome, NetPolicyAuditSink, NetPolicyCidr, NetPolicyConnectHandling, NetPolicyDecision, NetPolicyEnforcement, NetPolicyEvaluation, NetPolicyGuardDecision, NetPolicyRuleSpec, NetPolicySpec, NetPolicyTransport } from "./net-policy-spec.ts";
 export type { DeclarativePolicyBackend, DeclarativePolicyBackendOptions, NetPolicyExistingFlows, NetPolicyUpdateOptions, NetPolicyUpdateResult } from "./net-policy-declarative.ts";
