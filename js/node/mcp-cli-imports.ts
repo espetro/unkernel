@@ -5,5 +5,6 @@
 export { createKernelOn } from "../core/create-kernel.ts";
 export { distroFetcher } from "./distro-fetch.ts";
 export { UnkernelMcpServer, serveMcpStdio } from "./mcp.ts";
+export { createMcpCheckpointFileStore } from "./mcp-checkpoint-file.ts";
 export { nodeFs } from "./nodefs.ts";
 export { nodePlatform } from "./platform.ts";

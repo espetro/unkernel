@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PassThrough } from "node:stream";
-import { UnkernelMcpServer, serveMcpStdio, type McpKernel } from "../js/node/mcp.ts";
+import type { KernelSnapshot, SnapshotOptions } from "../js/core/snapshot.ts";
+import { UnkernelMcpServer, serveMcpStdio, type McpCheckpointStore, type McpKernel } from "../js/node/mcp.ts";
 
 class FakeKernel implements McpKernel {
 	cmdline = "console=hvc0 rdinit=/init";
@@ -38,6 +39,23 @@ class FakeKernel implements McpKernel {
 		if (command.includes("big-output")) return { stdout: "x".repeat(600), stderr: "", exitCode: 0, signal: null };
 		if (command.includes("fail-seven")) return { stdout: "out", stderr: "bad", exitCode: 7, signal: null };
 		return { stdout: "ok", stderr: "", exitCode: 0, signal: null };
+	}
+
+	async snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
+		const snapshot: KernelSnapshot = {
+			version: 1,
+			fingerprint: "fake-kernel",
+			memory64: false,
+			memory: new Uint8Array(64 * 1024),
+			monotonicMs: 1,
+			consoleSize: 0,
+			input: new Uint8Array(),
+			disks: [],
+			devices: {},
+		};
+		await opts.commit?.(snapshot, new AbortController().signal);
+		this.#finish({ code: 0, reason: "checkpointed" });
+		return snapshot;
 	}
 
 	async stop(exit: { code?: number; reason?: string } = {}): Promise<{ code?: number; reason?: string }> {
@@ -93,18 +111,32 @@ class Client {
 	}
 }
 
-function harness({ timeout = 1000 }: { timeout?: number } = {}) {
+function harness({ timeout = 1000, checkpoints = false, checkpointError = "" }: { timeout?: number; checkpoints?: boolean; checkpointError?: string } = {}) {
 	const kernels: FakeKernel[] = [];
+	const restores: Array<KernelSnapshot | undefined> = [];
+	let stored: KernelSnapshot | undefined;
+	const saves: KernelSnapshot[] = [];
+	const checkpointStore: McpCheckpointStore = {
+		save: async (snapshot) => {
+			if (checkpointError) throw new Error(checkpointError);
+			stored = snapshot;
+			saves.push(snapshot);
+			return { bytes: 1234 };
+		},
+		load: async () => stored,
+	};
 	const server = new UnkernelMcpServer({
-		createKernel: async () => {
+		createKernel: async (restore) => {
+			restores.push(restore);
 			const k = new FakeKernel();
 			kernels.push(k);
 			return k;
 		},
+		...(checkpoints ? { checkpointStore } : {}),
 		commandTimeoutMs: timeout,
 		maxOutputBytes: 512,
 	});
-	return { server, kernels, client: new Client(server) };
+	return { server, kernels, restores, saves, client: new Client(server), hasStored: () => !!stored };
 }
 
 async function call(client: Client, id: number, name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
@@ -249,4 +281,69 @@ test("ending stdio stops the VM", async () => {
 	client.end();
 	for (let i = 0; i < 50 && !kernels[0]!.stops; i++) await new Promise((r) => setTimeout(r, 10));
 	assert.equal(kernels[0]!.stops, 1);
+});
+
+test("checkpoint tools are listed only when the owner configures a store", async () => {
+	const { client } = harness({ checkpoints: true });
+	client.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+	await client.read();
+	client.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+	const list = await client.read();
+	const tools = ((list.result as Record<string, unknown>).tools as Array<Record<string, unknown>>).map((t) => t.name);
+	assert.deepEqual(tools, ["unkernel_start_vm", "unkernel_vm_status", "unkernel_run_command", "unkernel_reset_vm", "unkernel_stop_vm", "unkernel_checkpoint_vm", "unkernel_restore_vm"]);
+});
+
+test("checkpoint stops the VM and restore boots a new kernel from the stored snapshot", async () => {
+	const { client, kernels, restores, saves } = harness({ checkpoints: true });
+	await call(client, 1, "unkernel_start_vm");
+	const checkpoint = await call(client, 2, "unkernel_checkpoint_vm");
+	const saved = checkpoint.structuredContent as Record<string, unknown>;
+	assert.equal(saved.checkpointed, true);
+	assert.equal(saved.stopped, true);
+	assert.equal(saved.bytes, 1234);
+	assert.equal(saves.length, 1);
+	const stopped = await call(client, 3, "unkernel_vm_status", { response_format: "json" });
+	assert.equal((stopped.structuredContent as Record<string, unknown>).running, false);
+	const restore = await call(client, 4, "unkernel_restore_vm");
+	const restored = restore.structuredContent as Record<string, unknown>;
+	assert.equal(restored.restored, true);
+	assert.equal(restored.running, true);
+	assert.equal(kernels.length, 2);
+	assert.equal(restores[1], saves[0]);
+});
+
+test("checkpoint without a running VM and restore without a checkpoint are explicit errors", async () => {
+	const { client } = harness({ checkpoints: true });
+	const checkpoint = await call(client, 1, "unkernel_checkpoint_vm");
+	assert.equal(checkpoint.isError, true);
+	assert.match(String((checkpoint.structuredContent as Record<string, unknown>).error), /not running/);
+	const restore = await call(client, 2, "unkernel_restore_vm");
+	assert.equal(restore.isError, true);
+	assert.match(String((restore.structuredContent as Record<string, unknown>).error), /no checkpoint/);
+});
+
+test("a failed checkpoint write leaves the VM running and does not expose a checkpoint", async () => {
+	const { client, hasStored } = harness({ checkpoints: true, checkpointError: "disk full" });
+	await call(client, 1, "unkernel_start_vm");
+	const checkpoint = await call(client, 2, "unkernel_checkpoint_vm");
+	assert.equal(checkpoint.isError, true);
+	assert.match(String((checkpoint.structuredContent as Record<string, unknown>).error), /disk full/);
+	const status = await call(client, 3, "unkernel_vm_status");
+	assert.equal((status.structuredContent as Record<string, unknown>).running, true);
+	assert.equal(hasStored(), false);
+	const restore = await call(client, 4, "unkernel_restore_vm");
+	assert.equal(restore.isError, true);
+	assert.match(String((restore.structuredContent as Record<string, unknown>).error), /no checkpoint/);
+});
+
+test("checkpoint refuses while a command is active", async () => {
+	const { server, kernels } = harness({ checkpoints: true });
+	const running = server.handle("tools/call", { name: "unkernel_run_command", arguments: { command: "sleep-forever", timeout_ms: 30 } });
+	for (let i = 0; i < 100 && !kernels[0]?.execCalls.length; i++) await new Promise((r) => setTimeout(r, 1));
+	assert.equal(kernels[0]?.execCalls.length, 1);
+	const checkpoint = await server.handle("tools/call", { name: "unkernel_checkpoint_vm", arguments: {} }) as Record<string, unknown>;
+	assert.equal(checkpoint.isError, true);
+	assert.match(String((checkpoint.structuredContent as Record<string, unknown>).error), /active/);
+	const finished = await running as Record<string, unknown>;
+	assert.equal((finished.structuredContent as Record<string, unknown>).timedOut, true);
 });

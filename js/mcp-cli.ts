@@ -15,7 +15,7 @@ const PACKAGE_ROOT = new URL("..", String(import.meta.url));
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("package.json", PACKAGE_ROOT)), "utf8")) as { version?: string };
 const {
-	UnkernelMcpServer, createKernelOn, distroFetcher, nodeFs, nodePlatform, serveMcpStdio,
+	UnkernelMcpServer, createKernelOn, createMcpCheckpointFileStore, distroFetcher, nodeFs, nodePlatform, serveMcpStdio,
 } = await import("./node/mcp-cli-imports.ts");
 
 function usage(): string {
@@ -35,13 +35,19 @@ Options:
                           Default: no guest network interface.
   --mount-ro HOST=GUEST   Mount one host directory read-only in the guest.
                           HOST and GUEST must be absolute paths. Repeatable.
+  --checkpoint-dir DIR    Enable checkpoint/restore tools using DIR/latest.kwsnap.
+                          The file contains full guest memory and may contain
+                          secrets; protect the directory accordingly.
+  --checkpoint-timeout MS Maximum time to write one checkpoint before the VM
+                          continues without publishing it (default 600000).
   --command-timeout MS    Default command timeout (default 120000).
   --max-output BYTES      Maximum returned stdout/stderr bytes each
                           (default 65536).
   --help                  Show this help.
 
 MCP tools: unkernel_start_vm, unkernel_run_command, unkernel_vm_status,
-unkernel_reset_vm, unkernel_stop_vm.
+unkernel_reset_vm, unkernel_stop_vm. With --checkpoint-dir:
+unkernel_checkpoint_vm and unkernel_restore_vm.
 `;
 }
 
@@ -58,6 +64,8 @@ async function main(): Promise<void> {
 	let worker = true;
 	let directNet = false;
 	const readOnlyMounts: Record<string, { fs: ReturnType<typeof nodeFs>; readOnly: true }> = {};
+	let checkpointDir: string | undefined;
+	let checkpointCommitTimeoutMs = 600000;
 	let commandTimeoutMs = 120000;
 	let maxOutputBytes = 65536;
 	for (let i = 2; i < process.argv.length; i++) {
@@ -84,6 +92,12 @@ async function main(): Promise<void> {
 			if (!statSync(host, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${host} is not a directory`);
 			readOnlyMounts[guest] = { fs: nodeFs(host), readOnly: true };
 		}
+		else if (a === "--checkpoint-dir") {
+			const dir = value();
+			if (!dir) throw new Error("--checkpoint-dir needs a directory");
+			checkpointDir = path.resolve(dir);
+		}
+		else if (a === "--checkpoint-timeout") checkpointCommitTimeoutMs = integerArg("--checkpoint-timeout", value(), 1000, 3600000);
 		else if (a === "--command-timeout") commandTimeoutMs = integerArg("--command-timeout", value(), 1000, 3600000);
 		else if (a === "--max-output") maxOutputBytes = integerArg("--max-output", value(), 1024, 1048576);
 		else throw new Error(`unknown option ${a} (try --help)`);
@@ -114,15 +128,18 @@ async function main(): Promise<void> {
 	const server = new UnkernelMcpServer({
 		version: pkg.version,
 		commandTimeoutMs,
+		checkpointCommitTimeoutMs,
 		maxOutputBytes,
 		log: (msg) => process.stderr.write(`${msg}\n`),
-		createKernel: async () => createKernelOn(platform, {
+		...(checkpointDir ? { checkpointStore: createMcpCheckpointFileStore(checkpointDir) } : {}),
+		createKernel: async (restore) => createKernelOn(platform, {
 			worker,
 			distro: await loadDistro(),
 			memoryMiB,
 			cpus,
 			net: directNet ? { kind: "net", backend: { kind: "direct" } } : undefined,
 			...(Object.keys(readOnlyMounts).length ? { mounts: readOnlyMounts } : {}),
+			...(restore ? { restore } : {}),
 		}),
 	});
 	const closeStdio = serveMcpStdio(process.stdin, process.stdout, server, (msg) => process.stderr.write(`${msg}\n`));
