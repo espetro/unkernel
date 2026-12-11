@@ -320,6 +320,17 @@ function usedOf(mem: Uint8Array): Uint8Array | undefined {
 	return used && used.length === Math.ceil(mem.byteLength / CHUNK) ? used : undefined;
 }
 
+/** @internal The snapshot module's zero-chunk index for memory it made, copied so callers cannot mutate it. */
+export function snapshotMemoryUsedChunks(memory: Uint8Array): Uint8Array | undefined {
+	return usedOf(memory)?.slice();
+}
+
+/** @internal Mark memory assembled by a snapshot decoder/backend with its nonzero 64 KiB chunks. */
+export function markSnapshotMemoryUsedChunks(memory: Uint8Array, used: Uint8Array): void {
+	if (used.length !== Math.ceil(memory.byteLength / CHUNK)) throw new Error("snapshot used-chunk index has the wrong length");
+	usedChunks.set(memory, used.slice());
+}
+
 /** Snapshot memories this large or larger are shared (newSnapshotMemory). */
 export const SHARED_SNAPSHOT_BYTES = 2 ** 31;
 
