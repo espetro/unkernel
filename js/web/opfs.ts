@@ -15,15 +15,21 @@ export class OpfsUnavailableError extends Error {
 }
 
 // The subset of the File System API used here (lib.dom lacks the worker-only parts).
-interface FileHandle {
+export interface OpfsWritableFileStream {
+	write(data: Uint8Array): Promise<void>;
+	close(): Promise<void>;
+	abort?(): Promise<void>;
+}
+export interface OpfsFileHandle {
 	kind: "file";
 	getFile(): Promise<File>;
 	createSyncAccessHandle?(): Promise<OpfsSyncFile>;
+	createWritable?(o?: { keepExistingData?: boolean; mode?: "exclusive" | "siloed" }): Promise<OpfsWritableFileStream>;
 }
-interface DirHandle {
+export interface OpfsDirHandle {
 	kind: "directory";
-	getDirectoryHandle(name: string, o?: { create?: boolean }): Promise<DirHandle>;
-	getFileHandle(name: string, o?: { create?: boolean }): Promise<FileHandle>;
+	getDirectoryHandle(name: string, o?: { create?: boolean }): Promise<OpfsDirHandle>;
+	getFileHandle(name: string, o?: { create?: boolean }): Promise<OpfsFileHandle>;
 	removeEntry(name: string, o?: { recursive?: boolean }): Promise<void>;
 	keys(): AsyncIterable<string>;
 }
@@ -47,11 +53,12 @@ export function opfsDiskBlocker(): string | null {
 	return null;
 }
 
-async function root(): Promise<DirHandle> {
+/** The OPFS root, or an OpfsUnavailableError explaining why it cannot be used here. */
+export async function opfsRoot(): Promise<OpfsDirHandle> {
 	const why = opfsBlocker();
 	if (why) throw new OpfsUnavailableError(why);
 	try {
-		return await navigator.storage.getDirectory() as unknown as DirHandle;
+		return await navigator.storage.getDirectory() as unknown as OpfsDirHandle;
 	} catch (e) {
 		const err = e as Error;
 		throw new OpfsUnavailableError(`the browser refused OPFS (${err?.name ?? "Error"}: ${err?.message ?? e})`, { cause: e });
@@ -61,7 +68,7 @@ async function root(): Promise<DirHandle> {
 /** Resolves true where navigator.storage.getDirectory() answers (a private window may refuse it). */
 export async function opfsAvailable(): Promise<boolean> {
 	try {
-		await root();
+		await opfsRoot();
 		return true;
 	} catch {
 		return false;
@@ -72,9 +79,9 @@ const isNotFound = (e: unknown) => (e as Error)?.name === "NotFoundError";
 const inUse = (e: unknown) => (e as Error)?.name === "NoModificationAllowedError";
 
 /** The handle of kwdisk/<id> (created with `create`), or null if missing. */
-async function diskHandle(id: string, create: boolean): Promise<DirHandle | null> {
+async function diskHandle(id: string, create: boolean): Promise<OpfsDirHandle | null> {
 	try {
-		return await (await (await root()).getDirectoryHandle(ROOT, { create })).getDirectoryHandle(id, { create });
+		return await (await (await opfsRoot()).getDirectoryHandle(ROOT, { create })).getDirectoryHandle(id, { create });
 	} catch (e) {
 		if (!create && isNotFound(e)) return null;
 		throw e;
@@ -82,7 +89,7 @@ async function diskHandle(id: string, create: boolean): Promise<DirHandle | null
 }
 
 /** An OpfsDiskDir over a directory handle (files opened with createSyncAccessHandle()). */
-export function opfsDir(h: DirHandle): OpfsDiskDir {
+export function opfsDir(h: OpfsDirHandle): OpfsDiskDir {
 	return {
 		async list() {
 			const out: string[] = [];
@@ -161,7 +168,7 @@ export async function removeOpfsDisk(id: string): Promise<boolean> {
 		if (!isNotFound(e)) throw e;
 	}
 	try {
-		await (await (await root()).getDirectoryHandle(ROOT)).removeEntry(id, { recursive: true });
+		await (await (await opfsRoot()).getDirectoryHandle(ROOT)).removeEntry(id, { recursive: true });
 	} catch (e) {
 		if (inUse(e)) throw new DiskInUseError(`OPFS ${ROOT}/${id} is in use (open in another tab or worker)`, { cause: e });
 		if (!isNotFound(e)) throw e;
