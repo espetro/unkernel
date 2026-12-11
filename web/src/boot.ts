@@ -48,6 +48,7 @@ import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
+import { tryFromUrl } from "./try.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
 import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
 import { attachSerial } from "./serial.ts";
@@ -677,8 +678,12 @@ export function start(): void {
 	});
 	KW.windows = terminals; // "windows": the name the browser tests use
 	KW.ready = () => guestReady;
-	// ?showcase: the scripted tour of the demos (launcher.ts).
-	void guestReady.then(showcaseFromUrl, () => {});
+	// ?showcase: the scripted tour of the demos (launcher.ts); ?try= an
+	// external unkernel.json try link (try.ts), confirmed before anything runs.
+	void guestReady.then(() => {
+		showcaseFromUrl();
+		void tryFromUrl();
+	}, () => {});
 	// Fresh apk indexes, fetched by the page over Wisp and pushed in once user space runs (apk.ts).
 	if (cfg.net && alpine) void guestReady.then((vm) => prefetchApkIndexes(vm, { servers: cfg.wisp, log: (m) => ui.log(m, "h") }), () => {});
 	// What the base booted (/run/kw-base: the image id, the upper layer), for the
