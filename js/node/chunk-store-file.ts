@@ -15,6 +15,53 @@ function notFound(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
+export interface FileChunkStoreEntry {
+	key: string;
+	bytes: number;
+}
+
+export interface FileChunkStoreScan {
+	entries: FileChunkStoreEntry[];
+	/** Temporary files left behind by interrupted writes; callers may remove them when no writer is active. */
+	tempFiles: string[];
+}
+
+function invalidScan(message: string): Error {
+	return new Error(`invalid file chunk store: ${message}`);
+}
+
+/**
+ * Scan the file layout strictly. Unknown entries fail rather than being
+ * treated as garbage: the store owns its directory, and ambiguity must not
+ * become data loss. Temporary files are reported separately because an
+ * interrupted write can leave them without a committed chunk key.
+ */
+export async function scanFileChunkStoreEntries(dir: string): Promise<FileChunkStoreScan> {
+	let fanout;
+	try {
+		fanout = await readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (notFound(error)) return { entries: [], tempFiles: [] };
+		throw error;
+	}
+	const entries: FileChunkStoreEntry[] = [];
+	const tempFiles: string[] = [];
+	for (const outer of fanout) {
+		if (!outer.isDirectory() || !/^[0-9a-f]{2}$/.test(outer.name)) throw invalidScan(`unknown top-level entry ${outer.name}`);
+		const outerDir = join(dir, outer.name);
+		for (const inner of await readdir(outerDir, { withFileTypes: true })) {
+			const path = join(outerDir, inner.name);
+			if (inner.isFile() && inner.name.startsWith(".") && inner.name.endsWith(".tmp")) {
+				tempFiles.push(path);
+				continue;
+			}
+			if (!inner.isFile() || !/^[0-9a-f]{62}$/.test(inner.name)) throw invalidScan(`unknown entry ${outer.name}/${inner.name}`);
+			entries.push({ key: `sha256:${outer.name}${inner.name}`, bytes: (await stat(path)).size });
+		}
+	}
+	return { entries, tempFiles };
+}
+
 export class FileChunkStoreBackend implements ChunkStoreBackend {
 	readonly name: string;
 	readonly dir: string;

@@ -7,12 +7,12 @@
 // writes are single-writer per root directory.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer } from "../core/overlay-generations.ts";
-import { FileChunkStoreBackend } from "./chunk-store-file.ts";
-import { FileOverlayStore } from "./file-overlay-store.ts";
+import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
+import { FileOverlayStore, scanFileOverlayChunkReferences } from "./file-overlay-store.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 export interface FileOverlayGenerationMeta {
@@ -126,6 +126,112 @@ export async function forkFileOverlayGeneration(rootDir: string, parent: Layered
 	await mkdir(generationDir(rootDir, id));
 	await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, parent: parentId, createdAt: new Date().toISOString(), sealed: false });
 	return parent.fork((childId) => catalogStore(rootDir, childId, catalogChunks(rootDir)), id);
+}
+
+async function catalogGenerations(rootDir: string): Promise<FileOverlayGenerationMeta[]> {
+	let entries;
+	try {
+		entries = await readdir(rootDir, { withFileTypes: true });
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return [];
+		throw error;
+	}
+	const generations: FileOverlayGenerationMeta[] = [];
+	for (const entry of entries) {
+		if (entry.isDirectory() && entry.name === ".chunks") continue;
+		if (!entry.isDirectory() || !validGenerationId(entry.name)) throw invalid(`unknown catalog entry ${entry.name}`);
+		const meta = await readFileOverlayGeneration(rootDir, entry.name);
+		if (meta.id !== entry.name) throw invalid(`generation directory ${entry.name} carries id ${meta.id}`);
+		generations.push(meta);
+	}
+	return generations;
+}
+
+/**
+ * Delete one leaf generation directory. A generation with children is refused
+ * because removing it would orphan branch history. This does not rewrite or
+ * unseal parents: after deleting a child, continue from the parent by forking
+ * a new generation. Callers must close chains using the generation first, and
+ * must run garbage collection separately to reclaim unreferenced chunks.
+ */
+export async function deleteFileOverlayGeneration(rootDir: string, id: string): Promise<void> {
+	assertId(id);
+	const generations = await catalogGenerations(rootDir);
+	if (!generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} is missing`);
+	const children = generations.filter((meta) => meta.parent === id).map((meta) => meta.id).sort();
+	if (children.length) throw new OverlayGenerationError(`cannot delete overlay generation ${id}: child generation ${children[0]} depends on it`);
+	await rm(generationDir(rootDir, id), { recursive: true, force: true });
+	await syncDirectory(rootDir);
+}
+
+export interface FileOverlayGenerationGcResult {
+	dryRun: boolean;
+	generations: number;
+	storedChunks: number;
+	storedBytes: number;
+	referencedChunks: number;
+	unreferencedChunks: number;
+	unreferencedBytes: number;
+	deletedChunks: number;
+	deletedBytes: number;
+	tempFiles: number;
+	tempFilesRemoved: number;
+}
+
+/**
+ * Reclaim chain-wide chunks not referenced by any generation's final visible
+ * records. References are computed by replaying immutable batch manifests, so
+ * chunks overwritten within one generation are collectable while chunks still
+ * visible in any rewindable generation or sibling branch are retained.
+ *
+ * The catalog remains single-writer: do not run this concurrently with
+ * generation creation, deletion or overlay saves. GC first verifies that every
+ * referenced chunk exists and refuses ambiguous/corrupt catalogs before it
+ * deletes anything. Deletion durability is best-effort; a power loss can
+ * resurrect garbage, never live data, and a later GC can repeat the pass.
+ */
+export async function collectFileOverlayGenerationGarbage(rootDir: string, { dryRun = false }: { dryRun?: boolean } = {}): Promise<FileOverlayGenerationGcResult> {
+	const chunkDir = join(rootDir, ".chunks");
+	const chunks = catalogChunks(rootDir);
+	const scan = await scanFileChunkStoreEntries(chunkDir);
+	const generations = await catalogGenerations(rootDir);
+	const referenced = new Set<string>();
+	for (const meta of generations) {
+		for (const key of await scanFileOverlayChunkReferences(generationDir(rootDir, meta.id))) referenced.add(key);
+	}
+	const stored = new Map(scan.entries.map((entry) => [entry.key, entry.bytes]));
+	for (const key of referenced) if (!stored.has(key)) throw invalid(`a generation references missing chunk ${key}`);
+	let unreferencedChunks = 0, unreferencedBytes = 0, deletedChunks = 0, deletedBytes = 0;
+	for (const entry of scan.entries) {
+		if (referenced.has(entry.key)) continue;
+		unreferencedChunks++;
+		unreferencedBytes += entry.bytes;
+		if (!dryRun) {
+			await chunks.delete(entry.key);
+			deletedChunks++;
+			deletedBytes += entry.bytes;
+		}
+	}
+	let tempFilesRemoved = 0;
+	if (!dryRun) {
+		for (const path of scan.tempFiles) {
+			await rm(path, { force: true });
+			tempFilesRemoved++;
+		}
+	}
+	return {
+		dryRun,
+		generations: generations.length,
+		storedChunks: scan.entries.length,
+		storedBytes: scan.entries.reduce((n, entry) => n + entry.bytes, 0),
+		referencedChunks: referenced.size,
+		unreferencedChunks,
+		unreferencedBytes,
+		deletedChunks,
+		deletedBytes,
+		tempFiles: scan.tempFiles.length,
+		tempFilesRemoved,
+	};
 }
 
 /** Rewind by branching from an immutable historical generation; history itself is never rewritten. */
