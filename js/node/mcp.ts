@@ -6,6 +6,7 @@
 // injected so tests can run without a kernel; js/mcp-cli.ts wires it to Node.
 
 import type { Readable, Writable } from "node:stream";
+import type { KernelSnapshot, SnapshotOptions } from "../core/snapshot.ts";
 import type { ExecOptions, ExecResult } from "../core/tty.ts";
 
 export interface McpKernel {
@@ -14,14 +15,26 @@ export interface McpKernel {
 	readonly memory64: boolean;
 	readonly exited: Promise<{ code?: number; reason?: string }>;
 	exec(file: string, args?: readonly string[], opts?: ExecOptions): Promise<ExecResult<string | Uint8Array>>;
+	snapshot(opts?: SnapshotOptions): Promise<KernelSnapshot>;
 	stop(res?: { code?: number; reason?: string }): Promise<unknown>;
 	stats(): { uptimeMs: number; cpus: number };
 }
 
-export type McpKernelFactory = () => Promise<McpKernel>;
+export type McpKernelFactory = (restore?: KernelSnapshot) => Promise<McpKernel>;
+
+export interface McpCheckpointSave {
+	bytes: number;
+}
+
+export interface McpCheckpointStore {
+	save(snapshot: KernelSnapshot, signal: AbortSignal): Promise<McpCheckpointSave>;
+	load(): Promise<KernelSnapshot | undefined>;
+}
 
 export interface McpServerOptions {
 	createKernel: McpKernelFactory;
+	checkpointStore?: McpCheckpointStore;
+	checkpointCommitTimeoutMs?: number;
 	version?: string;
 	commandTimeoutMs?: number;
 	maxOutputBytes?: number;
@@ -45,7 +58,9 @@ const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 const SERVER_NAME = "unkernel-mcp-server";
 const INSTRUCTIONS = "These tools control one Linux VM. Commands run inside the guest, not on the host. Use unkernel_vm_status before assuming state persists; unkernel_reset_vm and unkernel_stop_vm destroy the current guest state. The server owner, not the MCP client, chooses the distro, memory, CPU count and network access.";
+const CHECKPOINT_INSTRUCTIONS = " Checkpointing is enabled: unkernel_checkpoint_vm stores full guest memory through the owner-configured store and stops the VM; call unkernel_restore_vm before further stateful work. Connections do not survive restore, and the checkpoint may contain secrets from guest memory.";
 const DEFAULT_COMMAND_TIMEOUT_MS = 120000;
+const DEFAULT_CHECKPOINT_COMMIT_TIMEOUT_MS = 600000;
 const DEFAULT_MAX_OUTPUT_BYTES = 65536;
 const MAX_COMMAND_BYTES = 128 * 1024;
 const MAX_INPUT_BYTES = 1024 * 1024;
@@ -123,6 +138,7 @@ const STATUS_OUTPUT_SCHEMA: JsonObject = {
 		cmdline: { type: "string" },
 		exit: { type: "object" },
 		lastError: { type: "string" },
+		checkpointConfigured: { type: "boolean" },
 	},
 	required: ["running", "justStarted", "startCount", "commandCount"],
 };
@@ -153,6 +169,40 @@ const STOP_OUTPUT_SCHEMA: JsonObject = {
 		exit: { type: "object" },
 	},
 	required: ["running", "stopped", "alreadyExited"],
+};
+
+const CHECKPOINT_OUTPUT_SCHEMA: JsonObject = {
+	type: "object",
+	properties: {
+		checkpointed: { type: "boolean" },
+		stopped: { type: "boolean" },
+		bytes: { type: "integer" },
+		memoryBytes: { type: "integer" },
+		freeBytes: { type: "integer" },
+		savedAt: { type: "string" },
+		message: { type: "string" },
+	},
+	required: ["checkpointed", "stopped", "bytes", "memoryBytes", "savedAt"],
+};
+
+const RESTORE_OUTPUT_SCHEMA: JsonObject = {
+	type: "object",
+	properties: {
+		restored: { type: "boolean" },
+		running: { type: "boolean" },
+		justStarted: { type: "boolean" },
+		startCount: { type: "integer" },
+		commandCount: { type: "integer" },
+		memoryMiB: { type: "integer" },
+		memory64: { type: "boolean" },
+		cpus: { type: "integer" },
+		uptimeMs: { type: "number" },
+		startedAt: { type: "string" },
+		cmdline: { type: "string" },
+		exit: { type: "object" },
+		lastError: { type: "string" },
+	},
+	required: ["restored", "running", "justStarted", "startCount", "commandCount"],
 };
 
 const FORMAT_SCHEMA: JsonObject = {
@@ -228,24 +278,68 @@ const TOOLS: JsonObject[] = [
 	},
 ];
 
+const CHECKPOINT_TOOLS: JsonObject[] = [
+	{
+		name: "unkernel_checkpoint_vm",
+		description: "Store a full guest-memory checkpoint through the server owner's checkpoint store, then stop the VM. Active commands are refused. The checkpoint contains guest memory and may contain secrets; network and non-detachable execution connections do not survive restore.",
+		inputSchema: {
+			type: "object",
+			properties: { response_format: FORMAT_SCHEMA },
+			additionalProperties: false,
+		},
+		outputSchema: CHECKPOINT_OUTPUT_SCHEMA,
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+	},
+	{
+		name: "unkernel_restore_vm",
+		description: "Replace the current VM with the stored checkpoint. Any live guest state not in that checkpoint is lost. Network connections and non-detachable execution connections do not survive the restore.",
+		inputSchema: {
+			type: "object",
+			properties: { response_format: FORMAT_SCHEMA },
+			additionalProperties: false,
+		},
+		outputSchema: RESTORE_OUTPUT_SCHEMA,
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+	},
+];
+
 class VmManager {
 	#record: VmRecord | null = null;
 	#starting: Promise<VmRecord> | null = null;
 	#startCount = 0;
 	#commandCount = 0;
+	#activeCommands = 0;
 	#lastError: string | null = null;
+	#lifecycle: Promise<void> = Promise.resolve();
 	#opts: McpServerOptions;
 
 	constructor(opts: McpServerOptions) {
 		this.#opts = opts;
 	}
 
-	async #start(): Promise<VmRecord> {
-		if (this.#record && !this.#record.exit) return this.#record;
+	async #exclusive<T>(fn: () => Promise<T>): Promise<T> {
+		const previous = this.#lifecycle;
+		let release!: () => void;
+		this.#lifecycle = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		await previous;
+		try {
+			return await fn();
+		} finally {
+			release();
+		}
+	}
+
+	async #start(restore?: KernelSnapshot): Promise<VmRecord> {
+		if (this.#record && !this.#record.exit) {
+			if (restore) throw new Error("cannot restore over the running VM; stop it first");
+			return this.#record;
+		}
 		if (this.#starting) return this.#starting;
 		this.#starting = (async () => {
 			try {
-				const vm = await this.#opts.createKernel();
+				const vm = await this.#opts.createKernel(restore);
 				const rec: VmRecord = { vm, startedAt: Date.now() };
 				this.#record = rec;
 				this.#startCount++;
@@ -266,18 +360,26 @@ class VmManager {
 	}
 
 	async start(): Promise<JsonObject> {
-		const starts = this.#startCount;
-		const rec = await this.#start();
-		return this.statusData(rec, this.#startCount > starts);
+		return this.#exclusive(async () => {
+			const starts = this.#startCount;
+			const rec = await this.#start();
+			return this.statusData(rec, this.#startCount > starts);
+		});
 	}
 
 	async reset(): Promise<JsonObject> {
-		await this.stopRunning();
-		const rec = await this.#start();
-		return this.statusData(rec, true);
+		return this.#exclusive(async () => {
+			await this.#stopRunningInner();
+			const rec = await this.#start();
+			return this.statusData(rec, true);
+		});
 	}
 
 	async stopRunning(): Promise<JsonObject> {
+		return this.#exclusive(() => this.#stopRunningInner());
+	}
+
+	async #stopRunningInner(): Promise<JsonObject> {
 		if (this.#starting) {
 			try {
 				await this.#starting;
@@ -296,6 +398,43 @@ class VmManager {
 			}
 		}
 		return { running: false, stopped: !alreadyExited, alreadyExited, exit: rec.exit };
+	}
+
+	async checkpoint(store: McpCheckpointStore): Promise<JsonObject> {
+		return this.#exclusive(async () => {
+			const rec = this.#record;
+			if (!rec || rec.exit) throw new Error("cannot checkpoint: the VM is not running");
+			if (this.#activeCommands) throw new Error(`cannot checkpoint while ${this.#activeCommands} command${this.#activeCommands === 1 ? " is" : "s are"} active; retry after they finish`);
+			let saved: McpCheckpointSave | undefined;
+			const snapshot = await rec.vm.snapshot({
+				commit: async (snap, signal) => {
+					saved = await store.save(snap, signal);
+				},
+				commitTimeoutMs: this.#opts.checkpointCommitTimeoutMs ?? DEFAULT_CHECKPOINT_COMMIT_TIMEOUT_MS,
+			});
+			if (!saved) throw new Error("checkpoint store did not save the snapshot");
+			rec.exit ??= { code: 0, reason: "checkpointed through unkernel_checkpoint_vm" };
+			return {
+				checkpointed: true,
+				stopped: true,
+				bytes: saved.bytes,
+				memoryBytes: snapshot.memory.byteLength,
+				freeBytes: snapshot.freeBytes ?? 0,
+				savedAt: new Date().toISOString(),
+				message: "checkpoint stored; the VM is stopped. Restore it explicitly before running more stateful work.",
+			};
+		});
+	}
+
+	async restore(store: McpCheckpointStore): Promise<JsonObject> {
+		return this.#exclusive(async () => {
+			if (this.#activeCommands) throw new Error(`cannot restore while ${this.#activeCommands} command${this.#activeCommands === 1 ? " is" : "s are"} active; retry after they finish`);
+			const snapshot = await store.load();
+			if (!snapshot) throw new Error("no checkpoint is available in the server owner's checkpoint store");
+			await this.#stopRunningInner();
+			const rec = await this.#start(snapshot);
+			return { restored: true, ...this.statusData(rec, true) };
+		});
 	}
 
 	statusData(rec = this.#record, justStarted = false): JsonObject {
@@ -325,7 +464,15 @@ class VmManager {
 		const user = typeof args.user === "number" ? optionalInteger(args.user, "user", 0, 4294967294) : optionalString(args.user, "user", 256);
 		const timeoutMs = optionalInteger(args.timeout_ms, "timeout_ms", 1, 3600000) ?? defaults.commandTimeoutMs;
 		const maxOutputBytes = Math.min(optionalInteger(args.max_output_bytes, "max_output_bytes", 256, 1048576) ?? defaults.maxOutputBytes, defaults.maxOutputBytes);
-		const rec = await this.#start();
+		const rec = await this.#exclusive(async () => {
+			this.#activeCommands++;
+			try {
+				return await this.#start();
+			} catch (error) {
+				this.#activeCommands--;
+				throw error;
+			}
+		});
 		this.#commandCount++;
 		const ctrl = new AbortController();
 		const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -357,6 +504,7 @@ class VmManager {
 			throw e;
 		} finally {
 			clearTimeout(timer);
+			this.#activeCommands--;
 		}
 	}
 }
@@ -400,9 +548,15 @@ export class UnkernelMcpServer {
 	#version: string;
 	#defaults: Required<Pick<McpServerOptions, "commandTimeoutMs" | "maxOutputBytes">>;
 	#log: (msg: string) => void;
+	#checkpointStore: McpCheckpointStore | undefined;
+	#tools: JsonObject[];
+	#instructions: string;
 
 	constructor(opts: McpServerOptions) {
 		this.#manager = new VmManager(opts);
+		this.#checkpointStore = opts.checkpointStore;
+		this.#tools = opts.checkpointStore ? [...TOOLS, ...CHECKPOINT_TOOLS] : TOOLS;
+		this.#instructions = opts.checkpointStore ? INSTRUCTIONS + CHECKPOINT_INSTRUCTIONS : INSTRUCTIONS;
 		this.#version = opts.version ?? "0.0.0";
 		this.#defaults = {
 			commandTimeoutMs: opts.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
@@ -430,7 +584,7 @@ export class UnkernelMcpServer {
 				supportedVersions: SUPPORTED_PROTOCOL_VERSIONS,
 				capabilities: { tools: { listChanged: false } },
 				_meta: { [META_SERVER_INFO]: { name: SERVER_NAME, version: this.#version } },
-				instructions: INSTRUCTIONS,
+				instructions: this.#instructions,
 				ttlMs: 3600000,
 				cacheScope: "public",
 			};
@@ -442,14 +596,14 @@ export class UnkernelMcpServer {
 				protocolVersion: LEGACY_PROTOCOL_VERSION_SET.has(requested) ? requested : LEGACY_PROTOCOL_VERSION,
 				capabilities: { tools: { listChanged: false } },
 				serverInfo: { name: SERVER_NAME, version: this.#version },
-				instructions: INSTRUCTIONS,
+				instructions: this.#instructions,
 			};
 		}
 		const complete = (result: object): JsonObject => modern
 			? { resultType: "complete", ...(result as JsonObject), _meta: { [META_SERVER_INFO]: { name: SERVER_NAME, version: this.#version } } }
 			: result as JsonObject;
 		if (method === "ping") return complete({});
-		if (method === "tools/list") return complete({ tools: TOOLS });
+		if (method === "tools/list") return complete({ tools: this.#tools });
 		if (method === "resources/list") return complete({ resources: [] });
 		if (method === "prompts/list") return complete({ prompts: [] });
 		if (method !== "tools/call") throw Object.assign(new Error(`method not found: ${method}`), { code: -32601 });
@@ -474,7 +628,7 @@ export class UnkernelMcpServer {
 		}
 		if (name === "unkernel_vm_status") {
 			checkKeys(args, ["response_format"]);
-			const d = this.#manager.statusData();
+			const d = { ...this.#manager.statusData(), checkpointConfigured: !!this.#checkpointStore };
 			return toolResult(d, markdownStatus(d), format);
 		}
 		if (name === "unkernel_run_command") {
@@ -491,6 +645,18 @@ export class UnkernelMcpServer {
 			checkKeys(args, ["response_format"]);
 			const d = await this.#manager.stopRunning();
 			return toolResult(d, d.stopped ? "VM stopped." : d.alreadyExited ? "VM had already exited." : "VM was not running.", format);
+		}
+		if (name === "unkernel_checkpoint_vm") {
+			checkKeys(args, ["response_format"]);
+			if (!this.#checkpointStore) throw new Error("checkpoints are not configured by the server owner");
+			const d = await this.#manager.checkpoint(this.#checkpointStore);
+			return toolResult(d, `Checkpoint stored (${d.bytes} bytes of ${d.memoryBytes} memory bytes). The VM is stopped.`, format);
+		}
+		if (name === "unkernel_restore_vm") {
+			checkKeys(args, ["response_format"]);
+			if (!this.#checkpointStore) throw new Error("checkpoints are not configured by the server owner");
+			const d = await this.#manager.restore(this.#checkpointStore);
+			return toolResult(d, `Checkpoint restored. ${markdownStatus(d)}`, format);
 		}
 		return errorResult(`unknown tool ${name}; use tools/list for the available unkernel tools`);
 	}
