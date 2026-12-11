@@ -75,6 +75,10 @@ export interface HttpDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Bytes to fetch ahead at open, in one streaming request (HttpBaseOptions.prefetch); default: what the image's distro header says; false: none. */
 	prefetch?: number | false;
+	/** End of the warm set fetched in the background once the guest reads in it (HttpBaseOptions.background); default: what the image's distro header says; false: none. */
+	background?: number | false;
+	/** Sequential read-ahead limit in bytes (HttpBaseOptions.readAhead); default 4 MiB; 0 or false: off. */
+	readAhead?: number | false;
 	/** Check every range against the image's size only, not its ETag or Last-Modified (HttpBaseOptions.ignoreValidator): for hosts whose edge nodes disagree on them, such as GitHub Pages. */
 	ignoreValidator?: boolean;
 	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
@@ -186,7 +190,7 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, background: spec.background, readAhead: spec.readAhead, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
