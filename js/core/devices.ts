@@ -19,6 +19,8 @@
 //                  under `persist`; the CLI's --disk URL, openHttpDisk()),
 //                  or with readOnly read straight from the server (a
 //                  distro image)
+//          "file-generations"  Node: a data disk seeded from a template,
+//                  whose copy-on-write generations live in a file catalog
 //          "data"  the persistent data disk (browsers: IndexedDB, or with
 //                  backend "opfs" OPFS extent files in a dedicated worker;
 //                  from the kernel bundle's unkernel.datadisk template or
@@ -100,7 +102,20 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
-export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
+/** A Node data disk seeded once from a template, whose writes persist in a file-backed overlay generation catalog. */
+export interface FileGenerationDiskSpec extends SpecCommon {
+	kind: "file-generations";
+	/** Catalog root directory (relative paths are relative to the process's working directory). */
+	dir: string;
+	/** Generation to open, default "main". */
+	generation?: string;
+	/** A kwsparse image (gzipped or not), or "bundled": the kernel module's unkernel.datadisk section. */
+	template: Uint8Array | "bundled";
+	/** Keep this run's writes in memory instead of a new catalog generation. */
+	snapshot?: boolean;
+}
+
+export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | FileGenerationDiskSpec;
 
 /** The network device: a NetStack over a backend. */
 export interface NetSpec extends SpecCommon {
