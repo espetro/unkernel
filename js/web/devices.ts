@@ -23,7 +23,7 @@ import { IdbStore, openDataDisk } from "./disk.ts";
 export const webDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, background: spec.background, readAhead: spec.readAhead, ignoreValidator: spec.ignoreValidator, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, background: spec.background, readAhead: spec.readAhead, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns ?? true, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await openHttpDiskBase(spec, { ...opts, strict: true }));
 			const base = await openHttpDiskBase(spec, opts);
 			const store = spec.persist && typeof indexedDB !== "undefined" ? new IdbStore(spec.persist, { log: ctx.log }) : null;

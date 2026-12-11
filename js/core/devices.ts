@@ -92,6 +92,8 @@ export interface HttpDiskSpec extends SpecCommon {
 	readAhead?: number | false;
 	/** Check every range against the image's size only, not its ETag or Last-Modified (HttpBaseOptions.ignoreValidator): for hosts whose edge nodes disagree on them, such as GitHub Pages. */
 	ignoreValidator?: boolean;
+	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
+	cacheTurns?: boolean;
 	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
 	sha256?: string;
 }
@@ -285,7 +287,7 @@ export async function openHttpDiskBase(spec: HttpDiskSpec, opts: HttpBaseOptions
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, background: spec.background, readAhead: spec.readAhead, ignoreValidator: spec.ignoreValidator, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, background: spec.background, readAhead: spec.readAhead, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await openHttpDiskBase(spec, { ...opts, strict: true }));
 			return new CowDisk(await openHttpDiskBase(spec, opts), { log: ctx.log });
 		},
