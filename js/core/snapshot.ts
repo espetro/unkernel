@@ -527,6 +527,121 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	return out;
 }
 
+export const SNAPSHOT_DIGEST_ALGORITHM = "sha256-structural-v1" as const;
+
+const SNAPSHOT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const DIGEST_PREFIX = encoder.encode("unkernel.snapshot.sha256-structural.v1\0");
+
+export class SnapshotIntegrityError extends Error {
+	readonly code = "SNAPSHOT_INTEGRITY";
+	readonly expected: string;
+	readonly actual: string;
+	constructor(expected: string, actual: string) {
+		super(`unkernel snapshot digest mismatch: expected ${expected}, got ${actual}`);
+		this.name = "SnapshotIntegrityError";
+		this.expected = expected;
+		this.actual = actual;
+	}
+}
+
+export interface SnapshotDecodeOptions {
+	/** Trusted SHA-256 structural digest required before the decoded snapshot is returned. */
+	digest?: string;
+}
+
+export function validSnapshotDigest(digest: string): boolean {
+	return SNAPSHOT_DIGEST_RE.test(digest);
+}
+
+function assertSnapshotDigest(digest: string): string {
+	if (!validSnapshotDigest(digest)) throw new Error(`invalid unkernel snapshot digest ${JSON.stringify(digest)}`);
+	return digest;
+}
+
+async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+	if (!globalThis.crypto?.subtle) throw new Error("SHA-256 snapshot digests need WebCrypto crypto.subtle");
+	return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", data as Uint8Array<ArrayBuffer>));
+}
+
+function hex(bytes: Uint8Array): string {
+	let out = "";
+	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+	return out;
+}
+
+/**
+ * Digest the exact structural content of one encoding without needing an
+ * incremental host hash primitive: SHA-256 over a domain-separated root made
+ * from the header hash, input hash, chunk count, and each chunk index plus
+ * chunk-content hash. Chunk indexes are bound, so reordering or renumbering
+ * chunks changes the digest even when their bytes do not.
+ */
+async function structuralDigest(header: Uint8Array, input: Uint8Array, chunks: Array<{ index: number; data?: Uint8Array; hash?: Promise<Uint8Array> }>): Promise<string> {
+	const [headerHash, inputHash, chunkHashes] = await Promise.all([
+		sha256Bytes(header),
+		sha256Bytes(input),
+		Promise.all(chunks.map((chunk) => chunk.hash ?? sha256Bytes(chunk.data!))),
+	]);
+	const root = new Uint8Array(DIGEST_PREFIX.length + 32 + 32 + 4 + chunks.length * (4 + 32));
+	root.set(DIGEST_PREFIX, 0);
+	let at = DIGEST_PREFIX.length;
+	root.set(headerHash, at);
+	at += 32;
+	root.set(inputHash, at);
+	at += 32;
+	const dv = new DataView(root.buffer);
+	dv.setUint32(at, chunks.length, true);
+	at += 4;
+	for (let i = 0; i < chunks.length; i++) {
+		dv.setUint32(at, chunks[i]!.index, true);
+		at += 4;
+		root.set(chunkHashes[i]!, at);
+		at += 32;
+	}
+	return `sha256:${hex(await sha256Bytes(root))}`;
+}
+
+/** Trusted-input digest of the exact byte stream encodeSnapshotParts(s) would produce. */
+export async function snapshotDigest(s: KernelSnapshot): Promise<string> {
+	const { header, chunks } = snapshotEncoding(s);
+	return structuralDigest(header, s.input, chunks.map((index) => ({ index, data: s.memory.subarray(index * CHUNK, (index + 1) * CHUNK) })));
+}
+
+async function digestEncodedSnapshot(bytes: Uint8Array): Promise<string> {
+	if (bytes.byteLength < MAGIC.length + 4) throw badSnapshot("truncated header");
+	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let p = MAGIC.length;
+	const hlen = dv.getUint32(p, true);
+	p += 4;
+	if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
+	if (p + hlen > bytes.byteLength) throw badSnapshot("truncated JSON header");
+	const header = bytes.subarray(p, p + hlen);
+	const h = parseSnapshotHeader(header);
+	p += hlen;
+	if (p + h.inputBytes > bytes.byteLength) throw badSnapshot("truncated console input");
+	const input = bytes.subarray(p, p + h.inputBytes);
+	p += h.inputBytes;
+	const chunks: Array<{ index: number; data: Uint8Array }> = [];
+	for (let i = 0; i < h.chunks; i++) {
+		if (p + 4 + CHUNK > bytes.byteLength) throw badSnapshot("truncated memory chunk");
+		chunks.push({ index: dv.getUint32(p, true), data: bytes.subarray(p + 4, p + 4 + CHUNK) });
+		p += 4 + CHUNK;
+	}
+	if (p !== bytes.byteLength) throw badSnapshot("trailing bytes");
+	return structuralDigest(header, input, chunks);
+}
+
+/** Decode a contiguous encoding after verifying its trusted digest. Prefer streaming verification for large snapshots. */
+export async function decodeSnapshotVerified(bytes: Uint8Array, opts: SnapshotDecodeOptions = {}): Promise<KernelSnapshot> {
+	if (opts.digest !== undefined) {
+		const expected = assertSnapshotDigest(opts.digest);
+		const actual = await digestEncodedSnapshot(bytes);
+		if (actual !== expected) throw new SnapshotIntegrityError(expected, actual);
+	}
+	return decodeSnapshot(bytes);
+}
+
 const SNAPSHOT_HEADER_MAX = 4 * 1024 * 1024;
 
 interface SnapshotHeader {
@@ -743,7 +858,7 @@ function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
  * Part boundaries are arbitrary (one-byte parts included); malformed,
  * truncated, out-of-order, duplicate or trailing input is rejected strictly.
  */
-export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<KernelSnapshot> {
+export async function decodeSnapshotParts(parts: SnapshotPartSource, opts: SnapshotDecodeOptions = {}): Promise<KernelSnapshot> {
 	const it = partIterator(parts);
 	let finished = false;
 	try {
@@ -765,19 +880,22 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 		const hlenBytes = await take(4, "header length");
 		const hlen = new DataView(hlenBytes.buffer, hlenBytes.byteOffset, hlenBytes.byteLength).getUint32(0, true);
 		if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
-		const h = parseSnapshotHeader(await take(hlen, "JSON header"));
+		const headerBytes = await take(hlen, "JSON header");
+		const h = parseSnapshotHeader(headerBytes);
 		const inputPart = await take(h.inputBytes, "console input");
 		const input = new Uint8Array(inputPart.byteLength);
 		input.set(inputPart);
 		const memory = newSnapshotMemory(h.memoryBytes);
 		const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
 		let previous = -1;
+		const digestChunks: Array<{ index: number; hash: Promise<Uint8Array> }> = [];
 		for (let i = 0; i < h.chunks; i++) {
 			const raw = await take(4 + CHUNK, "memory chunks");
 			const c = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
 			if (c >= h.memoryBytes / CHUNK) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
 			if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
 			memory.set(raw.subarray(4), c * CHUNK);
+			if (opts.digest !== undefined) digestChunks.push({ index: c, hash: sha256Bytes(raw.subarray(4)) });
 			used[c] = 1;
 			previous = c;
 		}
@@ -790,6 +908,11 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 			}
 			if (end.value instanceof Uint8Array && !end.value.length) continue;
 			throw badSnapshot("trailing byte parts");
+		}
+		if (opts.digest !== undefined) {
+			const expected = assertSnapshotDigest(opts.digest);
+			const actual = await structuralDigest(headerBytes, input, digestChunks);
+			if (actual !== expected) throw new SnapshotIntegrityError(expected, actual);
 		}
 		return snapshotFromParts(h, memory, used, input);
 	} finally {
