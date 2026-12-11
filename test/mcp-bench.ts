@@ -18,6 +18,21 @@ const kernel = {
 	async exec() {
 		return { stdout: "ok", stderr: "", exitCode: 0, signal: null };
 	},
+	async snapshot(opts: { commit?: (snapshot: unknown, signal: AbortSignal) => Promise<void> } = {}) {
+		const snapshot = {
+			version: 1 as const,
+			fingerprint: "bench",
+			memory64: false,
+			memory: new Uint8Array(64 * 1024),
+			monotonicMs: 1,
+			consoleSize: 0,
+			input: new Uint8Array(),
+			disks: [],
+			devices: {},
+		};
+		await opts.commit?.(snapshot, new AbortController().signal);
+		return snapshot;
+	},
 	async stop() { return {}; },
 	stats() { return { uptimeMs: 1, cpus: 1 }; },
 };
