@@ -96,8 +96,13 @@ export function setTermFont(el: HTMLElement, px: number): void {
 	el.style.setProperty("--term-row-height", `${Math.round(px * 1.2)}px`);
 }
 
-/** The options every terminal on the page has (the console's in boot.ts too). */
-export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true } as const;
+/**
+ * The options every terminal on the page has (the console's in boot.ts too).
+ * Painting live output (a program that redraws the screen, like a game) goes
+ * through wterm's WebGL2 renderer, which falls back to "dom" without WebGL2;
+ * the DOM text stays for selection, search and screen readers.
+ */
+export const TERM_OPTIONS = { scrollbackLines: 5000, cursorBlink: true, renderer: "webgl" } as const;
 
 /**
  * On Apple devices Ctrl-C is never copy (⌘C is), but wterm leaves it to the

@@ -1471,6 +1471,26 @@ external buffer), else as wl_shm windows (frames read back).
   invented tool results more often than it called a tool; Qwen3 with fx on
   a GPU is untried. The field names
   follow fx's docs for 0.0.17.
+- The Hex app (`apps/tools/hex.ts`, Tools folder after Zed, described at
+  its top; Debian; `needs.vk`, `wayland`, `net`) is anomalyco/hex, local
+  voice dictation: its window (Rune on wgpu) and its ggml-vulkan speech
+  engine both on kwvk. The installer puts in the Debian package's
+  Depends and Recommends but mesa-vulkan-drivers; `hex.sh` fetches the
+  pinned package (47 MiB) over https itself, as Zed's script does, installs
+  it with apt-get, runs `hex model install` (Parakeet Unified English
+  0.6B, 698 MiB) after checking the free space, then starts Hex in its own
+  session (log `hex.log`) and becomes a menu: the guest has no desktop
+  portal for Hex's shortcut and wland no virtual keyboard for its paste,
+  so Enter dictates (`hex dictation start`, then `stop --print`) and a file
+  dropped on the terminal is transcribed (`hex transcribe`). `stop --print`
+  gives up after 60 s ("Hex didn't answer"), less than the CPU needs for
+  more than about 7 s of speech, so the menu then waits for the text in
+  `hex history --since` (Hex records printed dictations there too).
+  Dictation needs the microphone option. File transcription ran on the CLI
+  (4 CPUs, 2026-12-10: a 3 s clip's text in 40 s on the CPU); on the page
+  (2026-12-11) the install and a dictation ran, and the dictation outlasted
+  `stop --print`. The History wait (checked with a stub `hex` only), the
+  window and GPU inference are untried on the page.
 - The page needs a base bundle with the ICD (vk.md). `test/vk/page-check.mjs`:
   the dev server on a free port with `KW_KERNEL=$KW_BUILD/vk/base/unkernel.wasm`
   where it exists (`--kernel FILE`; `--built`: web/.output, whose kernel
