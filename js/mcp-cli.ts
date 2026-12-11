@@ -4,7 +4,7 @@
 // unkernel's MCP server: one fixed-configuration Linux VM behind newline
 // delimited JSON-RPC on stdio. Logs never go to stdout, which is the MCP channel.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import * as nodeModule from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const PACKAGE_ROOT = new URL("..", String(import.meta.url));
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("package.json", PACKAGE_ROOT)), "utf8")) as { version?: string };
 const {
-	UnkernelMcpServer, createKernelOn, distroFetcher, nodePlatform, serveMcpStdio,
+	UnkernelMcpServer, createKernelOn, distroFetcher, nodeFs, nodePlatform, serveMcpStdio,
 } = await import("./node/mcp-cli-imports.ts");
 
 function usage(): string {
@@ -33,6 +33,8 @@ Options:
                           a worker. Not recommended.
   --net direct            Give the guest direct host TCP/UDP networking.
                           Default: no guest network interface.
+  --mount-ro HOST=GUEST   Mount one host directory read-only in the guest.
+                          HOST and GUEST must be absolute paths. Repeatable.
   --command-timeout MS    Default command timeout (default 120000).
   --max-output BYTES      Maximum returned stdout/stderr bytes each
                           (default 65536).
@@ -55,6 +57,7 @@ async function main(): Promise<void> {
 	let cpus = 1;
 	let worker = true;
 	let directNet = false;
+	const readOnlyMounts: Record<string, { fs: ReturnType<typeof nodeFs>; readOnly: true }> = {};
 	let commandTimeoutMs = 120000;
 	let maxOutputBytes = 65536;
 	for (let i = 2; i < process.argv.length; i++) {
@@ -70,6 +73,17 @@ async function main(): Promise<void> {
 		else if (a === "--inline") worker = false;
 		else if (a === "--net" && value() === "direct") directNet = true;
 		else if (a === "--net") throw new Error('--net must be "direct" (the default is no network)');
+		else if (a === "--mount-ro") {
+			const spec = value();
+			if (!spec) throw new Error("--mount-ro needs HOST=GUEST");
+			const at = spec.lastIndexOf("=");
+			if (at <= 0 || at === spec.length - 1) throw new Error("--mount-ro must be HOST=GUEST");
+			const host = spec.slice(0, at), guest = spec.slice(at + 1);
+			if (!path.isAbsolute(host) || !path.isAbsolute(guest)) throw new Error("--mount-ro paths must be absolute");
+			if (readOnlyMounts[guest]) throw new Error(`duplicate guest mount path ${guest}`);
+			if (!statSync(host, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${host} is not a directory`);
+			readOnlyMounts[guest] = { fs: nodeFs(host), readOnly: true };
+		}
 		else if (a === "--command-timeout") commandTimeoutMs = integerArg("--command-timeout", value(), 1000, 3600000);
 		else if (a === "--max-output") maxOutputBytes = integerArg("--max-output", value(), 1024, 1048576);
 		else throw new Error(`unknown option ${a} (try --help)`);
@@ -108,6 +122,7 @@ async function main(): Promise<void> {
 			memoryMiB,
 			cpus,
 			net: directNet ? { kind: "net", backend: { kind: "direct" } } : undefined,
+			...(Object.keys(readOnlyMounts).length ? { mounts: readOnlyMounts } : {}),
 		}),
 	});
 	const closeStdio = serveMcpStdio(process.stdin, process.stdout, server, (msg) => process.stderr.write(`${msg}\n`));
