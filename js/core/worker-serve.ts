@@ -547,13 +547,13 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			flushSerial();
 			flushBt();
 			// The owner ends the worker when it gets "exit": let every snapshot's result go out
-			// first (one with stop or a commit ends the kernel), then saves in flight commit.
+			// first (one with stop or a commit ends the kernel), then saves in flight commit and owned disks close.
 			// Both waits count awake time, so the timers of a worker frozen in a background
 			// tab, firing late on its return, do not beat the IndexedDB results it waits for.
 			if (snapshots.size) await Promise.race([Promise.all(snapshots.values()), awakeDelay(EXIT_SNAPSHOT_WAIT_MS)]);
 			for (const id of [...snapshots.keys()])
 				answer({ t: "snapshot-result", id, ok: false, error: "snapshot: the kernel ended before its disks became durable" });
-			await Promise.race([vm.settled(), awakeDelay(EXIT_SAVE_WAIT_MS)]);
+			await Promise.race([vm.disksClosed, awakeDelay(EXIT_SAVE_WAIT_MS)]);
 			for (const id of pendingSyncs) post({ t: "synced", id, ok: false });
 			pendingSyncs.clear();
 			const result = cloneableExit(res);

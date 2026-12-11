@@ -18,14 +18,17 @@ export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 		async "file-generations"(spec: FileGenerationDiskSpec, ctx: DeviceContext) {
 			const template = spec.template === "bundled" ? bundledBoot(ctx.module).datadisk : spec.template;
 			if (!template) throw new Error("no template (the kernel has no unkernel.datadisk section)");
-			return (await openFileGenerationDataDisk({
+			const opened = await openFileGenerationDataDisk({
 				dir: spec.dir,
 				generation: spec.generation,
 				template,
 				snapshot: spec.snapshot,
 				log: ctx.log,
 				onError: (e) => ctx.onDiskError(ctx.index, e),
-			})).disk;
+			});
+			// Built spec disks are owned by the kernel instance, which closes them at exit.
+			(opened.disk as CowDisk & { close?: () => Promise<void> }).close = opened.close;
+			return opened.disk;
 		},
 	},
 	backends: {

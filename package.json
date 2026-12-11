@@ -54,7 +54,7 @@
     "test": "pnpm typecheck && pnpm test:jit && pnpm test:block && pnpm test:chunk-store && pnpm test:overlay-generations && pnpm test:net && pnpm test:tty && pnpm test:http && pnpm test:ws && pnpm test:9p && pnpm test:distro-fetch && pnpm test:distro && pnpm test:gl-gpu && pnpm test:vk && pnpm test:va && pnpm test:audio && pnpm test:display && pnpm test:output && pnpm test:simd && pnpm test:serial-host && pnpm test:bluetooth-host && pnpm test:usb-host",
     "test:block": "node --test test/block.test.ts test/opfs-disk.test.ts",
     "test:chunk-store": "node --test test/chunk-store.test.ts",
-    "test:overlay-generations": "node --test test/overlay-generations.test.ts test/file-overlay-store.test.ts test/generation-data-disk.test.ts",
+    "test:overlay-generations": "node --test test/overlay-generations.test.ts test/file-overlay-store.test.ts test/generation-data-disk.test.ts test/generation-locking.test.ts",
     "test:net": "node --test test/net.test.ts test/net-policy.test.ts",
     "test:tty": "node --test test/tty.test.ts",
     "test:9p": "node --test test/9p.test.ts",
