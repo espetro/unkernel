@@ -7,12 +7,12 @@
 // writes are single-writer per root directory.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
-import { FileOverlayStore, scanFileOverlayChunkReferences, type FileOverlayCompactionResult } from "./file-overlay-store.ts";
+import { FileOverlayStore, replayFileOverlayBatches, scanFileOverlayChunkReferences, writeFileOverlayCheckpointStore, type FileOverlayCompactionResult, type FileOverlayRecordEntry } from "./file-overlay-store.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 export interface FileOverlayGenerationMeta {
@@ -243,6 +243,98 @@ export async function collectFileOverlayGenerationGarbage(rootDir: string, { dry
 		deletedBytes,
 		tempFiles: scan.tempFiles.length,
 		tempFilesRemoved,
+	};
+}
+
+export interface FileOverlayGenerationFlattenResult {
+	/** The flattened fresh-root chain. Open it with the caller's disk identity before use. */
+	chain: LayeredOverlayStore;
+	id: string;
+	sourceId: string;
+	depthBefore: number;
+	records: number;
+	zeroRecords: number;
+	chunkReferences: number;
+	logicalBytes: number;
+	checkpointBytes: number;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+	try {
+		await lstat(path);
+		return true;
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
+		throw error;
+	}
+}
+
+/**
+ * Materialize the visible state of a quiescent file-backed chain into a fresh
+ * root generation. This is a checkpoint migration, not history rewriting: the
+ * source chain and every rewindable generation in it are left untouched, while
+ * the new root shares the same content-addressed chunks by reference. Delete
+ * old generations explicitly afterwards only when their rewind points are no
+ * longer wanted. Like the rest of the catalog this is single-writer and must
+ * not run concurrently with saves, forks, deletion or GC.
+ */
+export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string): Promise<FileOverlayGenerationFlattenResult> {
+	assertId(id);
+	const generations = await catalogGenerations(rootDir);
+	if (generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} already exists`);
+	const catalogById = new Map(generations.map((meta) => [meta.id, meta]));
+	const finalRecords = new Map<number, FileOverlayRecordEntry>();
+	let gen = 0;
+	for (const layer of source.layers) {
+		if (!(layer.store instanceof FileOverlayStore)) throw new OverlayGenerationError(`overlay generation ${layer.id} is not file-backed`);
+		if (layer.store.dir !== generationDir(rootDir, layer.id)) throw new OverlayGenerationError(`overlay generation ${layer.id} does not belong to this catalog`);
+		const meta = catalogById.get(layer.id);
+		if (!meta) throw invalid(`generation ${layer.id} is missing`);
+		if ((meta.parent ?? undefined) !== layer.parent) throw invalid(`generation ${layer.id} parent metadata changed`);
+		const replayed = await replayFileOverlayBatches(layer.store.dir);
+		for (const [block, record] of replayed.records) finalRecords.set(block, record);
+		gen = Math.max(gen, replayed.gen);
+	}
+	const chunks = catalogChunks(rootDir);
+	const keys = new Set<string>();
+	let logicalBytes = 0, zeroRecords = 0;
+	for (const record of finalRecords.values()) {
+		if (record.kind === "zero") {
+			zeroRecords++;
+			continue;
+		}
+		keys.add(record.key);
+		logicalBytes += record.bytes;
+	}
+	for (const key of keys) if (!(await chunks.has(key))) throw invalid(`flattened generation references missing chunk ${key}`);
+
+	const parentDir = dirname(rootDir);
+	const stage = join(parentDir, `.flatten-${randomUUID()}`);
+	const target = generationDir(rootDir, id);
+	let published = false;
+	let checkpointBytes = 0;
+	try {
+		await mkdir(stage);
+		checkpointBytes = await writeFileOverlayCheckpointStore(stage, finalRecords, { gen });
+		await writeJsonAtomic(join(stage, "generation.json"), { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, createdAt: new Date().toISOString(), sealed: false });
+		if (await pathExists(target)) throw invalid(`generation ${id} already exists`);
+		await rename(stage, target);
+		published = true;
+		await syncDirectory(rootDir);
+		await syncDirectory(parentDir);
+	} finally {
+		if (!published) await rm(stage, { recursive: true, force: true });
+	}
+	return {
+		chain: await openFileOverlayGenerationChain(rootDir, id),
+		id,
+		sourceId: source.head.id,
+		depthBefore: source.layers.length,
+		records: finalRecords.size,
+		zeroRecords,
+		chunkReferences: keys.size,
+		logicalBytes,
+		checkpointBytes,
 	};
 }
 

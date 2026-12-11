@@ -160,6 +160,57 @@ export async function scanFileOverlayChunkReferences(dir: string): Promise<Set<s
 	return keys;
 }
 
+/**
+ * @internal Write a complete record set as checkpoint sequence 1 in a new,
+ * otherwise empty store directory. This is the atomic materialization primitive
+ * used when a generation chain is flattened into a fresh root generation.
+ * Existing checkpoints or batches are refused; the caller owns staging and
+ * atomic publication of the directory.
+ */
+export async function writeFileOverlayCheckpointStore(dir: string, records: ReadonlyMap<number, FileOverlayRecordEntry>, opts: { gen?: number } = {}): Promise<number> {
+	const batchesDir = join(dir, "batches");
+	let names: string[] = [];
+	try {
+		names = await readdir(batchesDir);
+	} catch (error) {
+		if (!notFound(error)) throw error;
+	}
+	if (names.some((name) => name === "checkpoint.json" || BATCH_RE.test(name))) throw invalid("checkpoint store is not empty");
+	const puts: Array<Record<string, unknown>> = [];
+	for (const [block, record] of [...records.entries()].sort(([a], [b]) => a - b)) {
+		if (!validBlock(block)) throw invalid(`checkpoint block ${block} is invalid`);
+		if (record.kind === "zero") {
+			puts.push(batchPut(block, record));
+			continue;
+		}
+		if (!validChunkKey(record.key)) throw invalid(`checkpoint chunk key for block ${block} is invalid`);
+		if (!Number.isSafeInteger(record.offset) || record.offset < 0 || record.offset >= DEFAULT_CHUNK_SIZE) throw invalid(`checkpoint offset for block ${block} is invalid`);
+		if (!Number.isSafeInteger(record.bytes) || record.bytes < 1 || record.bytes > BLOCK_BYTES || record.offset + record.bytes > DEFAULT_CHUNK_SIZE) throw invalid(`checkpoint span for block ${block} is invalid`);
+		puts.push(batchPut(block, record));
+	}
+	const checkpoint = {
+		schemaVersion: SCHEMA_VERSION,
+		checkpoint: true,
+		seq: 1,
+		...(opts.gen ? { writeGen: opts.gen } : {}),
+		puts,
+		dels: [],
+	};
+	const serialized = `${JSON.stringify(checkpoint)}\n`;
+	const bytes = new TextEncoder().encode(serialized).byteLength;
+	await mkdir(batchesDir, { recursive: true });
+	const tmp = join(batchesDir, `.checkpoint-${randomUUID()}.tmp`);
+	try {
+		await writeFileSyncing(tmp, serialized, true);
+		await rename(tmp, join(batchesDir, "checkpoint.json"));
+		await syncDirectory(batchesDir);
+		await syncDirectory(dir);
+	} finally {
+		await rm(tmp, { force: true });
+	}
+	return bytes;
+}
+
 export interface FileOverlayCompactionResult {
 	seq: number;
 	records: number;
