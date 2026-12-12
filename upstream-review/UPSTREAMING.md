@@ -1,0 +1,529 @@
+# unkernel upstreaming inventory and draft issues
+
+Date: 2026-12-09; refreshed 2026-12-11 after the upstream `60e46a0` synchronization and fork PR diff-shape audit.
+Purpose: fork-only review surface for deciding what to publish upstream. Nothing here has been opened upstream.
+
+## 1. Scope answer
+
+The deep-research report was explored broadly, but **not all recommendations should become upstream code**. Implementation is proceeding as narrow, measurable fork PRs. Several report items remain intentionally deferred, XXL, ecosystem work, or not worth doing.
+
+Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue text below is copy-ready rather than filed as fork issues.
+
+## 2. Fork PRs ready for owner review
+
+Recommended first upstream submission order, balancing exact upstream-issue fit, review size, business/ecosystem ROI, and regression risk:
+
+1. [PR #14 — streaming snapshot encode/decode](https://github.com/espetro/unkernel/pull/14): exact match for open upstream issue #284, narrow memory/interface win, strong streaming evidence.
+2. [PR #16 — workload migration scanner](https://github.com/espetro/unkernel/pull/16): exact match for open upstream issue #292, ecosystem/integration value, no runtime hot-path risk.
+3. [PR #12 — asynchronous file-image flush with waiter ordering](https://github.com/espetro/unkernel/pull/12): directly addresses the correctness race that caused upstream #236 to be reverted; high value but needs careful maintainer framing because it is a correctness-sensitive replacement of a reverted approach.
+4. [PR #15 — dual-era MCP server](https://github.com/espetro/unkernel/pull/15): exact match for open upstream issue #132 and high agent-adoption ROI; larger surface, so submit after the narrower wins and frame checkpoint/restore/mounts as explicit owner-opt-in boundaries.
+5. [PR #81 — reproducible Alpine image](https://github.com/espetro/unkernel/pull/81): tiny supply-chain/reproducibility fix with byte-identical controlled rebuild evidence.
+
+[PR #80 — browser timezone boot parameter](https://github.com/espetro/unkernel/pull/80) is no longer a first-wave candidate because upstream [pithings#330](https://github.com/pithings/unkernel/pull/330) now covers the same issue; hold it as a possible Alpine-zoneinfo follow-up only.
+
+Do not lead with the broad network-policy, storage-generation, or sandbox-placement chains. They are strategically important but large enough that upstream review should start only after the small exact-issue PRs establish trust. Keep exact duplicates/backup branches out of upstream: PR #13 duplicates upstream #289; PR #10 overlaps the broader upstream #155; PR #49 is behind upstream #288; PR #37/#30 overlap upstream #52; PR #25 depends on the upstream #172 export decision; PR #3 overlaps upstream #331; PR #23 overlaps upstream #329; PR #80 overlaps upstream #330. Because upstream previously closed an apparently unattended automated submission, each publication needs explicit human ownership, context, and follow-through rather than batch-opening PRs. A reasonable second wave is the connectivity pair [PR #60](https://github.com/espetro/unkernel/pull/60) (local Wisp server, upstream #24) then [PR #78](https://github.com/espetro/unkernel/pull/78) (Wisp v2 password authentication, upstream #317). Multipart HTTP images should wait for upstream #329 rather than racing it.
+
+| Fork PR | Upstream topic | Status and evidence |
+|---|---|---|
+| [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Closed as a duplicate/backup because upstream [pithings#331](https://github.com/pithings/unkernel/pull/331) directly implements the same offline backend/spec with strong validation. Our branch remains available as independent implementation/real-kernel evidence: 44/44 net tests; deterministic refusal measurement plus real-kernel network-snapshot restore validation in PR (offline restore boots, guest state survives, DNS SERVFAIL/direct TCP fails). Reopen only if #331 stalls or leaves a concrete gap |
+| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 4.10) | First implementation slice. Typecheck and focused router checks pass |
+| [PR #5 — net: add declarative L4/DNS egress policies](https://github.com/espetro/unkernel/pull/5) | New network-policy issue | Base of the split network-policy chain |
+| [PR #6 — net: export policy audit events as OCSF](https://github.com/espetro/unkernel/pull/6) | New network-policy issue | Stacked on PR #5 |
+| [PR #7 — net: add endpoint-scoped credential injection](https://github.com/espetro/unkernel/pull/7) | New network-policy issue | Stacked on PR #6 |
+| [PR #8 — net: add policy diff and proposal tooling](https://github.com/espetro/unkernel/pull/8) | New network-policy issue | Stacked on PR #7 |
+| [PR #9 — net: add tamper-evident policy audit exports](https://github.com/espetro/unkernel/pull/9) | New network-policy issue | Stacked on PR #8 |
+| [PR #10 — net: add selective TLS HTTP policy termination](https://github.com/espetro/unkernel/pull/10) | New network-policy issue | Do not publish in current form: upstream [PR #155](https://github.com/pithings/unkernel/pull/155) is a much more complete TLS-intercept implementation (CA install, TLS 1.3, handler, measurements). Reuse/review that first; retain only clearly distinct policy-integration deltas if it stalls |
+| [PR #11 — net: proxy custom backends in worker mode](https://github.com/espetro/unkernel/pull/11) | [#15](https://github.com/pithings/unkernel/issues/15), worker custom `NetBackend` | Implementation-ready. Typecheck and worker-proxy tests pass; round-trip measurements plus real-kernel worker-mode DNS/TCP/source/half-close validation in PR |
+| [PR #12 — disk: flush file images off the vCPU thread](https://github.com/espetro/unkernel/pull/12) | [#197](https://github.com/pithings/unkernel/issues/197), fsync stalls | High-priority correctness-fixed async-flush candidate. Upstream [pithings#236](https://github.com/pithings/unkernel/pull/236) landed and was reverted because its flush waiter could resolve before the kernel consumed completion and finished journal writeback; this branch carries the missing ordering guard plus the regression proof. Isolated 64 MiB flush event-loop lag improved from 69.5 ms synchronous to 1.4 ms asynchronous; focused FileDisk/requestSync tests pass. The upstream `HttpBase` read-ahead test failure observed during validation is pre-existing on upstream `main` and covered separately by PR #13/upstream #289 |
+| [PR #13 — test: wait for the read-ahead request](https://github.com/espetro/unkernel/pull/13) | Test correctness prerequisite | Exact duplicate of upstream [pithings#289](https://github.com/pithings/unkernel/pull/289) (same `until` helper and read-ahead wait). Hold/backup only; do not publish a competing upstream PR |
+| [PR #46 — test: make vsock refusal injection deterministic](https://github.com/espetro/unkernel/pull/46) | Test reliability prerequisite | Removes a probabilistic vsock assertion observed failing once during validation; deterministic first/seventh-packet refusal preserves retry coverage, focused inline+worker test repeated 5/5 runs (10/10 instances), typecheck pass |
+| [PR #14 — snapshot: stream encode and decode parts](https://github.com/espetro/unkernel/pull/14) | [#284](https://github.com/pithings/unkernel/issues/284), stream snapshot encode/decode | Exact match for the newly opened upstream issue and a high-priority upstream candidate. Post-rebase validation: 10/10 focused tests including direct web `ReadableStream` input/cancellation, typecheck and packaging-validated build. Real-kernel validation wrote a marker in a 128 MiB base-shell machine, streamed a 15,140,249-byte snapshot through 463 parts and 997-byte decode boundaries, restored a new instance and reread the marker. Current benchmark: 256 MiB contiguous encode 140.9 ms plus a 256 MiB retained output allocation versus streaming/null-sink encode 3.0 ms with max part 65,536 bytes; streaming decode 187.9 ms versus 183.1 ms contiguous |
+| [PR #15 — node: add a dual-era MCP server](https://github.com/espetro/unkernel/pull/15) | [#132](https://github.com/pithings/unkernel/issues/132), official MCP server | High-priority agent-integration candidate. Dual-era protocol server, agent guide, read-only host mounts, and owner-opt-in checkpoint/restore. Post-rebase validation: typecheck plus 16/16 MCP lifecycle/security tests; real base-kernel smoke executed exact guest output; controlled 128 MiB base-shell medians 56.9 ms checkpoint / 125.2 ms restore / 15.1 MB snapshot |
+| [PR #16 — cli: add a workload migration scanner](https://github.com/espetro/unkernel/pull/16) | [#292](https://github.com/pithings/unkernel/issues/292), scan workloads for migration evidence | Exact upstream-issue match and one of the clearest candidates after PR #14. Post-rebase validation: typecheck plus 23/23 fixture tests covering ELF/WASI/Node/TypeScript, lockfile transitive native evidence, FastAPI/Pydantic migration evidence, and Docker/OCI archive metadata |
+| [PR #17 — sandbox: add explicit local and remote placement SPI](https://github.com/espetro/unkernel/pull/17) | New remote-fallback issue (draft 4.12) | Alpha implementation. 13/13 contract tests; root/web typechecks and packaging-validated build pass; zero-cost router/audit overhead measurements in PR |
+| [PR #48 — sandbox: derive placement from scan evidence](https://github.com/espetro/unkernel/pull/48) | New remote-fallback issue (draft 4.12) | Scanner/SPI bridge stacked on PR #17. 21/21 sandbox tests; deterministic route/fit mapping, stable audit evidence and external-runtime boundaries; 0.96 µs/decision benchmark |
+| [PR #18 — storage: add a content-addressed chunk-store port](https://github.com/espetro/unkernel/pull/18) | New chunk-store issue (draft 4.5) | Foundation implementation. 13/13 memory/file conformance tests; write/read/dedup and fsync-mode measurements in PR |
+| [PR #62 — snapshot: store memory chunks content-addressed](https://github.com/espetro/unkernel/pull/62) | New streaming/chunked snapshot issue (draft 4.6) | Semantic checkpoint-storage slice stacked on PR #18. 18/18 chunk-store tests, typecheck and packaging-validated build pass; strict digest-verified manifests and memory/input/metadata round trips, including SharedArrayBuffer-backed real snapshot memory (copied only for WebCrypto hashing). Real 128 MiB base-shell snapshot stored 231 nonzero chunks/15.1 MiB in 125.0 ms and restored a guest marker byte-for-byte. Synthetic repeated-checkpoint benchmark: identical 16 MiB payload writes 0 new memory bytes; one-byte generation writes 64 KiB versus about 16 MiB whole-snapshot payload, while honestly disclosing continued hashing cost |
+| [PR #64 — snapshot: parallelize chunk io](https://github.com/espetro/unkernel/pull/64) | New streaming/chunked snapshot issue (draft 4.6) | Performance slice stacked on PR #62. Bounded `{ concurrency }` (1-32, default 8) overlaps hashing/backend IO without changing manifest ordering, validation or dedupe semantics. 19/19 chunk-store tests, root/web typechecks and packaging-validated build pass. Three-run file-backend medians for 128 MiB memory/16 MiB nonzero payload: first save 135.1 ms sequential to 42.6 ms default (3.2x), identical save 50.6 ms to 10.3 ms (4.9x), one-byte checkpoint 53.1 ms to 12.8 ms (4.1x), digest-verified load 150.2 ms to 46.9 ms (3.2x) |
+| [PR #69 — snapshot: compress chunk payloads](https://github.com/espetro/unkernel/pull/69) | New streaming/chunked snapshot issue (draft 4.6) | Optional compression slice stacked on PR #64. Schema 2 marks only payloads whose deflate form is smaller; raw schema-1 output remains default and readers enforce exact bounded decompression. 22/22 chunk-store tests, typecheck and packaging-validated build pass. Real 2 GiB base-shell snapshot benchmark: 43.94 MiB logical memory payload compressed to 4.60 MiB (89.5% reduction) with write/read throughput about 263/249 MiB/s versus 1026/733 MiB/s raw; benchmark verified restored memory byte-for-byte |
+| [PR #63 — cli: checkpoint snapshots into chunk stores](https://github.com/espetro/unkernel/pull/63) | New streaming/chunked snapshot issue (draft 4.6) | CLI usability slice now stacked on PR #69. `{save-chunks=DIR}`/`{suspend-chunks=DIR}` write digest-verified chunks before atomically updating `DIR/latest`; `--restore-chunks` reads latest and `--restore-chunk-key` selects an older manifest. `--snapshot-compression deflate` is opt-in and auto-detected on restore. 23/23 chunk-store tests, typecheck and packaging-validated build pass; compressed real-kernel marker restore passed. Paired fresh 128 MiB Alpine checkpoints: raw 18.3 MiB/19,164,788 B usage in 127 ms versus deflate 3.6 MiB/3,856,305 B usage in 272 ms (about 80% fewer bytes for +145 ms). |
+| [PR #47 — storage: add an OPFS chunk backend](https://github.com/espetro/unkernel/pull/47) | New chunk-store issue (draft 4.5) | Browser/OPFS adapter slice stacked on PR #18. 19/19 chunk-store tests including 6 File System API model tests; torn chunks fail safe and are repairable; 5/5 rewrite chunks reused with 0 bytes written; framing exactly 16 bytes/chunk (0.0015% at 1 MiB); browser validation intentionally not run |
+| [PR #40 — storage: add an HTTP object chunk backend](https://github.com/espetro/unkernel/pull/40) | New chunk-store issue (draft 4.5) | Object-storage portability slice stacked on PR #18. 20/20 conformance tests against a real local HTTP object endpoint; redacted errors, object-key layout, missing-write refusal, custom headers/fetch coverage; loopback adapter measurements in PR (not cloud throughput) |
+| [PR #19 — disk: add copy-on-write overlay generation chains](https://github.com/espetro/unkernel/pull/19) | New disk-generations issue (draft 4.3) | Universal immutable-chain semantics. 11/11 focused tests; root/web typechecks and packaging-validated build pass |
+| [PR #20 — disk: add file-backed overlay generation catalogs](https://github.com/espetro/unkernel/pull/20) | New disk-generations issue (draft 4.3) | File-backed persistence/catalog implementation stacked on PR #19. 21/21 focused tests; synced/unsynced write, durable fork, read and dedup measurements in PR |
+| [PR #21 — snapshot: add verified restore provenance digests](https://github.com/espetro/unkernel/pull/21) | New snapshot-provenance issue (draft 4.6) | Foundation implementation stacked on PR #14. 14/14 snapshot tests; strict tamper rejection; digest and verification-overhead measurements in PR |
+| [PR #22 — kernel: make bundled kernel fetch caching configurable](https://github.com/espetro/unkernel/pull/22) | [#272](https://github.com/pithings/unkernel/issues/272), bundled-kernel cache revalidation | Closed superseded: upstream implemented `kernelFetch` cache control and closed #272 |
+| [PR #23 — disk: serve multipart HTTP images](https://github.com/espetro/unkernel/pull/23) | [#228](https://github.com/pithings/unkernel/issues/228), one HTTP disk as several files | Closed as a duplicate/backup because upstream [pithings#329](https://github.com/pithings/unkernel/pull/329) directly implements the same feature with fresh API/integration validation. Our branch remains available as independent evidence after rebasing across upstream #271: typecheck pass, 56/56 block tests, multipart benchmark green; distro-spec, prefetch/background and boundary-read coverage plus real Alpine multipart distro boots inline+worker in PR. Reopen only if #329 stalls or if cache-turn/prefetch integration remains a concrete upstream gap |
+| [PR #24 — cli: size newly created data disks](https://github.com/espetro/unkernel/pull/24) | [#119](https://github.com/pithings/unkernel/issues/119), `--disk-size` for new data images | Overlaps upstream [PR #174](https://github.com/pithings/unkernel/pull/174), an exact `--data-size` implementation with maintainer-facing validation. Do not publish ours unless that PR stalls/rejects the approach; ours can then serve as an alternative with real-kernel growfs evidence |
+| [PR #25 — ws: add a browser-shaped guest client facade](https://github.com/espetro/unkernel/pull/25) | [#169](https://github.com/pithings/unkernel/issues/169), browser-compatible guest WebSocket client | Partly overlaps upstream [PR #172](https://github.com/pithings/unkernel/pull/172), which exports the existing `websocketOver` client. Our browser-shaped facade remains a distinct follow-up if maintainers want constructor/events/readyState compatibility, but publication should wait for or explicitly build on the export decision |
+| [PR #26 — snapshot: add CLI provenance trust policy](https://github.com/espetro/unkernel/pull/26) | New snapshot-provenance issue (draft 4.6) | CLI trust-policy slice stacked on PR #21. 11/11 snapshot tests; wrong digests fail before kernel loading; digest/verification overhead measurements in PR |
+| [PR #27 — wasi: measure module cache reuse](https://github.com/espetro/unkernel/pull/27) | New WASI-productization issue (draft 4.7) | Observability slice. 3/3 focused cache tests; direct-compile versus cache-hit measurements in PR; no behavior/cache-policy change |
+| [PR #33 — wasi: structure program failure taxonomy](https://github.com/espetro/unkernel/pull/33) | New WASI-productization issue (draft 4.7) | Failure-taxonomy slice stacked on PR #27. 10/10 focused WASI tests; stable `KWASI_*` stderr codes plus structured rejection/failure counters; packaging-validated build evidence in PR |
+| [PR #28 — disk: collect garbage from file overlay generations](https://github.com/espetro/unkernel/pull/28) | New disk-generations issue (draft 4.3) | Lifecycle/reclaim slice stacked on PR #20. 38/38 focused storage tests; strict corrupt-catalog refusal; scan/reclaim/delete measurements in PR |
+| [PR #29 — disk: compact file overlay batch checkpoints](https://github.com/espetro/unkernel/pull/29) | New disk-generations issue (draft 4.3) | Batch-checkpoint compaction slice stacked on PR #28. 41/41 focused storage tests; open median improved 3.66 ms to 0.12 ms in the PR benchmark; GC composition measured |
+| [PR #30 — sdk: add guest file transfer helpers](https://github.com/espetro/unkernel/pull/30) | [#41](https://github.com/pithings/unkernel/issues/41), upload/download files in the guest | Do not publish in current form: upstream [PR #52](https://github.com/pithings/unkernel/pull/52) is a much more complete buffered transfer implementation (atomic modes, cancellation, permissions, large test matrix). Reposition only the streaming memory-boundary delta after that PR's disposition |
+| [PR #31 — test: cover overlay generations with random differential IO](https://github.com/espetro/unkernel/pull/31) | New disk-generations issue (draft 4.3) | Validation hardening stacked on PR #29. 44/44 focused storage tests; 360 deterministic random saves, 27 forks, compaction/GC/reopen composition and validation-cost measurements in PR |
+| [PR #32 — disk: flatten file overlay generation chains](https://github.com/espetro/unkernel/pull/32) | New disk-generations issue (draft 4.3) | Chain-depth flattening slice stacked on PR #31. 46/46 focused storage tests; 32-generation reopen median improved 5.10 ms to 0.14 ms with zero copied chunk objects in the PR benchmark |
+| [PR #34 — disk: open data disks from file generation catalogs](https://github.com/espetro/unkernel/pull/34) | New disk-generations issue (draft 4.3) | Node data-disk/CLI integration slice stacked on PR #32. 37/37 focused storage tests; self-contained template seeding, worker-crossing spec, seed/reopen/write-flush measurements, and real base-shell boot/write/reboot/read and snapshot ephemeral-write validation in PR |
+| [PR #36 — kernel: cache verified SMP kernel derivations](https://github.com/espetro/unkernel/pull/36) | [#43](https://github.com/pithings/unkernel/issues/43), host-side SMP derivation | Implementation-ready host-side slice. Verified-hit median 21.6–25.8 ms versus 126.7–129.3 ms cold on the exact release bundle; byte-identical output, package build/typecheck/focused tests pass, real-kernel two-boot smoke shows one hit. Guest RCU/`udhcpc` and first-boot cost are explicitly out of scope |
+| [PR #49 — kernel: expose SMP bring-up timing](https://github.com/espetro/unkernel/pull/49) | [#283](https://github.com/pithings/unkernel/issues/283), first spawn waits for deferred CPU bring-up | Host-side workaround/configuration slice, not the kernel root fix. Typed SDK/worker/CLI control; focused inline+worker tests pass; real-kernel 4-CPU first-program median improved 559 ms deferred to 234 ms `boot` or 260 ms `first-idle` in the PR reproduction on the e33fa0c artifact; rerun against the next release because upstream has since changed fork-child CPU placement |
+| [PR #50 — test: measure stock guest Node.js runtime cost](https://github.com/espetro/unkernel/pull/50) | [#233](https://github.com/pithings/unkernel/issues/233), host-accelerated JavaScript runtime | Measurement-harness slice. Real Alpine/kw-shim e33fa0c-artifact baseline (now behind upstream kernel performance patches): first-use install+version 9.9 s; warm Node startup median 1591 ms vs 26.8 ms host (59.4x); integer workload wall 44.5x and in-process 12.2x; `/bin/true` baseline isolates process/vsock overhead. No runtime behavior change |
+| [PR #52 — jit: detect blocked synchronous wasm compilation](https://github.com/espetro/unkernel/pull/52) | New workerd/serverless issue (draft 4.1) | Narrow correctness/performance slice after real workerd reproduction. Blocked synchronous codegen is detected once instead of failing every hot JIT block; unit tests 3/3, typecheck passes, probe cost 3.3 µs median, and workerd 1.20261207.1 booted the statically imported kernel to a base-shell echo in 117 ms with no JIT log spam. Cross-invocation persistence remains an explicit issue-draft topic, not falsely claimed as fixed |
+| [PR #71 — cli: checkpoint chunk snapshots periodically](https://github.com/espetro/unkernel/pull/71) | New streaming/chunked snapshot issue (draft 4.4/4.5) | Operational checkpointing slice stacked on PR #63/#69. Opt-in `--checkpoint-chunks DIR --checkpoint-interval SECONDS` writes digest-verified content-addressed checkpoints and atomically updates `DIR/latest`; overlapping ticks are skipped rather than queued. Real 2 GiB base-shell validation completed three one-second checkpoints: first 43.4 MiB/694 nonzero chunks in 272 ms after a 28 ms park/copy, then only 2.4 MiB/39 chunks and 2.2 MiB/35 chunks, demonstrating incremental dedupe. 23/23 chunk-store tests, typecheck and packaging-validated build pass |
+| [PR #72 — cli: collect snapshot chunk garbage](https://github.com/espetro/unkernel/pull/72) | New streaming/chunked snapshot issue (draft 4.4/4.5) | Operational GC slice stacked on PR #71. `unkernel snapshot-gc` roots traversal at `latest` plus explicit keep manifests, removes only unreachable recognized chunk objects, preserves unknown files, refuses rootless deletion, and serializes writers/collection through an atomic fail-closed host lock with narrow stale-pid recovery. 18/18 focused tests, typecheck pass; compressed schema-2 reachability, lock contention, dry-run/delete, keep roots and unknown-file preservation covered. Ordinary reads intentionally remain lock-free; callers retaining non-latest keys use `--keep` |
+| [PR #66 — core: add a host-job pump for host commands](https://github.com/espetro/unkernel/pull/66) | New host-job pump issue (draft 4.8) | Portable serverless/client-side host-command driver. 11/11 unit tests plus real kwcmd integration pass; typecheck/web typecheck/packaging-validated build pass. Real workerd smoke completed a fetch-backed host command through the pump with guest `hostjob-ok`/`rc=0`. Adapter overhead: 4.174 µs sequential median and 1.367 µs/job batched median. Explicit boundary: isolate-local token registry, not a cross-invocation warm-VM lifecycle design |
+| [PR #53 — docs: distinguish unkernel from library unikernels](https://github.com/espetro/unkernel/pull/53) | [#25](https://github.com/pithings/unkernel/issues/25) | Documentation-only terminology clarification |
+| [PR #54 — test: measure stock guest curl latency](https://github.com/espetro/unkernel/pull/54) | [#194](https://github.com/pithings/unkernel/issues/194) | Measurement-harness slice. Real Alpine e33fa0c-artifact baseline (now behind upstream kernel performance patches): warm curl startup 4.7x host, loopback HTTP curl-internal TTFB 3.3x but only 1.8 ms median, public HTTPS TTFB 272.5 ms guest vs 77.9 ms host. Supports the TLS/userland-CPU interpretation; no runtime behavior change |
+| [PR #55 — test: benchmark S3 object chunk stores](https://github.com/espetro/unkernel/pull/55) | external generation storage object-backend validation | Measurement-harness slice stacked on [PR #51](https://github.com/espetro/unkernel/pull/51). LocalStack S3 SigV4/ListObjectsV2 validation: 16 MiB writes 72.4 MiB/s, verified reads 117.8 MiB/s, dedup rewrite 78.8 ms, cleanup verified independent of the implementation |
+| [PR #56 — test: cover console command history keys](https://github.com/espetro/unkernel/pull/56) | [#104](https://github.com/pithings/unkernel/issues/104) | Regression-evidence slice. Current base shell already supports Up/Down history when standard ANSI bytes reach it; real-kernel test passes inline, shared-worker and message-worker. Browser wterm mapping remains unverified because browser tests are not run unless asked |
+| [PR #57 — cli: add a cached npm update check](https://github.com/espetro/unkernel/pull/57) | [#55](https://github.com/pithings/unkernel/issues/55) | Conservative implementation: explicit `--update-check`, packaged interactive background check at most daily, source/noninteractive auto-check disabled, opt-outs, fail-closed cache/network behavior. Fresh-cache cost 0.0097 ms median; real packed-package npm registry validation passed |
+| [PR #58 — docs: add a built with unkernel section](https://github.com/espetro/unkernel/pull/58) | [#63](https://github.com/pithings/unkernel/issues/63) | Business/ecosystem documentation. Ten verified projects across Nix playgrounds, browser VMs, networking labs, OCI containers, coding-agent sandboxes, browser-hosted versioned filesystem Workspaces and agent tool backends; derived-but-no-longer-embedding go-unkernel/roomette deliberately omitted |
+| [PR #59 — web: add confirmed external try links](https://github.com/espetro/unkernel/pull/59) | [#1](https://github.com/pithings/unkernel/issues/1) | High business/adoption ROI. Confirmed `unkernel.json` execution with strict schema validation, pinned downloads, launcher reuse, aarch64-first plus qemu-user fallback, real jq measurements and README schema documentation. Browser click-through explicitly unvalidated because browser tests are not run unless asked |
+| [PR #60 — net: add a local Wisp server](https://github.com/espetro/unkernel/pull/60) | [#24](https://github.com/pithings/unkernel/issues/24), local-network-access server | High connectivity/business ROI. Dependency-free local Wisp v1 server plus `unkernel wisp-server`, tokenized loopback endpoint, TCP credit flow control, UDP datagram preservation and close-reason mapping. 61/61 net tests, typecheck/packaging-validated build pass; loopback medians 0.067 ms versus 0.021 ms direct for 1 KiB echo and 40.1 ms versus 4.7 ms direct for 8 MiB echo; real base-shell kernel fetched `lna-ok` through the guest network, and a worker-mode real-kernel regression now downloads a deterministic 4 MiB payload through the local server with matching in-guest sha256 in about 3.4 s. Browser tests not run; README now documents the local-server flow and the unavailable-server diagnostic now tells users to check connectivity or configure another Wisp server |
+| [PR #73 — net: make Wisp offline diagnostics actionable](https://github.com/espetro/unkernel/pull/73) | [#299](https://github.com/pithings/unkernel/issues/299), first-use network failure diagnostics | Tiny high-ROI diagnostic split-out: an unavailable Wisp server now tells users to check connectivity or configure another server instead of leaving a bare failure. Intended as the smallest upstream piece of the #299 reliability cluster |
+| [PR #74 — guest: retry first-use shim downloads](https://github.com/espetro/unkernel/pull/74) | [#299](https://github.com/pithings/unkernel/issues/299), opencode first-use download failure | Small resilience implementation. One truncated first-use shim download is retried by default while preserving checksum verification; focused shim tests 2/2 and typecheck pass. Does not claim the reporter's network root cause |
+| [PR #75 — cli: race comma-separated Wisp servers](https://github.com/espetro/unkernel/pull/75) | [#299](https://github.com/pithings/unkernel/issues/299), Wisp failover | Small CLI exposure of existing browser behavior: `--net-wisp URL[,URL...]` races multiple endpoints and fails closed on an empty list. Focused net tests 2/2, root/web typechecks, build, and invalid-input CLI smoke pass |
+| [PR #76 — disk: expose HTTP image fetch controls](https://github.com/espetro/unkernel/pull/76) | HTTP image performance/control topic | Small SDK/spec surface for the already implemented `HttpBase` prefetch/background/read-ahead controls through HTTP disk specs and `openDistroDisk`. Typecheck, web typecheck, and block tests pass; useful for large-image and static-host tuning without changing defaults |
+| [PR #78 — net: negotiate Wisp v2 password authentication](https://github.com/espetro/unkernel/pull/78) | [#317](https://github.com/pithings/unkernel/issues/317), authenticated self-hosted Wisp | High connectivity/security ROI stacked on PR #60. Client/server v2 password negotiation, explicit unsupported key-auth refusal, v1 compatibility, and CLI `--auth`. Typecheck and Wisp auth tests 10/10; real released-kernel smoke booted through an authenticated local v2 tunnel, fetched exact `WISP_AUTH_OK` content from inside the guest with `WISP_RC:0`, and logged a v2 handshake |
+| [PR #79 — cli: overlap worker startup with kernel compile](https://github.com/espetro/unkernel/pull/79) | cold-start performance | Focused startup-latency optimization: pass kernel bytes into `createKernel()` so worker startup overlaps compilation while preserving bundle custom-section parsing without a compiled module. Typecheck and wasm-section tests pass; accidental upstream merge pollution removed, leaving a narrow 1-commit diff |
+| [PR #80 — guest: boot the page's machines in the browser's time zone](https://github.com/espetro/unkernel/pull/80) | [#320](https://github.com/pithings/unkernel/issues/320), guest timezone | Closed as a duplicate/backup because upstream [pithings#330](https://github.com/pithings/unkernel/pull/330) includes the same page-to-guest `kw.tz` flow and guest-preservation rule. Our remaining differentiated candidate is Alpine libc timezone support through packaged zoneinfo; upstream intentionally leaves Alpine libc on UTC while relying on ICU/readlink behavior. Reopen only if reviewers explicitly want that Alpine delta despite its image-size cost |
+| [PR #81 — guest: make the Alpine image reproducible](https://github.com/espetro/unkernel/pull/81) | Alpine image reproducibility | Tiny supply-chain/reproducibility fix: remove apk's wall-clock/host-dependent install log from the staged image. Controlled rebuilt initramfs content was validated using the existing bundle kernel through the explicit `initrd` override |
+| [PR #61 — sdk: add a host-accelerated Node.js command](https://github.com/espetro/unkernel/pull/61) | [#233](https://github.com/pithings/unkernel/issues/233), host-accelerated JavaScript runtime | Explicit trusted-workspace slice, not transparent guest Node.js. 4/4 unit tests, typecheck and packaging-validated build pass; real base-shell validation passed. Real Alpine measurements: hostNodeCommand startup 42.1 ms versus 1599.0 ms stock emulated guest Node.js (38.0x wall improvement), integer workload wall 43.7 ms versus 1704.0 ms (39.0x), with only +8–17 ms transport/adapter overhead over direct host Node. Browser/runtime-transparent acceleration explicitly out of scope |
+| [PR #67 — test: measure package activation byte profiles](https://github.com/espetro/unkernel/pull/67) | Slim distribution/modularity topic | Measurement-harness disposition evidence. Current dist payload 17.754 MiB raw/6.366 MiB gzip; browser first boot 14.428 MiB raw/5.300 MiB gzip; kernel is 88.1% raw and 90.5% gzip of browser first boot, while already-lazy GL+Vulkan assets are only 10.3% of package gzip bytes. Indicates optional-asset splitting has limited first-activation ROI; meaningful slimming must start with kernel payload slicing, not JS/media rearrangement |
+| [PR #68 — test: measure kernel payload composition](https://github.com/espetro/unkernel/pull/68) | Slim distribution/modularity topic | Kernel-side measurement-harness slice. Current kernel: executable code 7.115 MiB raw/2.599 MiB gzip (54.2% of per-section gzip), SMP patch 2.166/0.943 MiB (19.7%), base initramfs 1.538/0.856 MiB (17.9%), linear-memory data 1.505/0.232 MiB (4.8%). Identifies lazy/external SMP delivery and kernel code/config reduction as the meaningful first slimming candidates; initramfs uncompressed storage is a deliberate boot-latency tradeoff documented by kernel/build.sh |
+| [PR #70 — test: measure sched_yield host wall cost](https://github.com/espetro/unkernel/pull/70) | [#291](https://github.com/pithings/unkernel/issues/291), `sched_yield()` cost | Measurement-only harness; no runtime fix. Real released-kernel five-round medians: forced two-thread CPU0 contention 936.8 ns/op native versus 1088.0 ns UP (1.16x) and 1175.6 ns SMP2 (1.26x), far below the reported 25–85x; user-code control is 3.0–3.7x native. This shifts the next requirement to an umkaos-shaped reproducer rather than a blind scheduler patch |
+| [PR #37 — sdk: stream large guest file transfers](https://github.com/espetro/unkernel/pull/37) | [#41](https://github.com/pithings/unkernel/issues/41), large-file/atomic guest transfer | Potentially useful only as a follow-up to upstream [PR #52](https://github.com/pithings/unkernel/pull/52): that PR already supplies atomic writes but buffers whole files, while ours demonstrates near-zero extra memory for 64 MiB streaming transfers. Do not publish until rebased onto whichever transfer helper upstream accepts |
+| [PR #38 — tty: make pipe sessions detachable](https://github.com/espetro/unkernel/pull/38) | [#102](https://github.com/pithings/unkernel/issues/102), detachable PIPES sessions | Implementation-ready userspace/SDK slice. `pnpm test:api` 177/0 with current bundle (new test skips there), tty 28/28, http 24/24, ws 16/16, typecheck/web typecheck/build pass. Real modified-base integration passes 2/2 inline+worker with detach/restore/attach, detached stdout/stderr preservation, stdin/EOF propagation and exit status. Residual kernel/vsock in-flight transport ambiguity is disclosed in the PR |
+| [PR #39 — disk: serialize file generation catalog writers](https://github.com/espetro/unkernel/pull/39) | New disk-generations issue (draft 4.3) | Concurrency/lifecycle slice stacked on PR #34. 45/45 focused storage tests, random differential IO 3/3, `pnpm test:api` 177/0, typecheck/web typecheck/build pass. Real-kernel inline and `--worker` concurrent CLI validation: second boot exits 1 with a concise lock error; first exits 0 and removes `.lock`. Parent/branch medians in PR: open 0.951 ms to 1.384 ms, flush 3.275 ms to 3.040 ms, lifetime lock acquire+release 0.785 ms; low-level operation-locked save 3.402 ms to 3.806 ms |
+| [PR #41 — disk: bind external generation chunk stores](https://github.com/espetro/unkernel/pull/41) | New disk-generations issue (draft 4.3) | External-backend binding slice stacked on PR #39. 41/41 focused storage tests; strict split-brain/malformed-binding refusal; temporary composition with PR #40 wrote 8 MiB through a real loopback HTTP object endpoint, reopened byte-exact, used 9 object chunks and 0 local `.chunks` objects (write+flush median 97.74 ms, post-reopen single-block read 6.546 ms); legacy-open binding-probe overhead measured +0.022–0.026 ms |
+| [PR #42 — disk: add serializable external chunk-store specs](https://github.com/espetro/unkernel/pull/42) | New chunk-store/disk-generations issues (drafts 4.3 and 4.5) | Worker/CLI serialization slice on the pushed PR #40+#41 integration base. 62/62 focused storage tests, `test:api` 177/0, typecheck/web typecheck/packaging-validated build pass; real loopback object endpoint validation in inline and `--worker` modes wrote, power-cycled and reread markers with zero local `.chunks` objects (27 endpoint objects across the two-catalog run); spec-resolution median 2.278 µs, p95 4.732 µs |
+| [PR #43 — storage: rotate HTTP chunk credentials](https://github.com/espetro/unkernel/pull/43) | New chunk-store issue (draft 4.5) | Credential-rotation slice stacked on PR #42. 66/66 focused storage tests; strict rotating `headersFile`, one refreshed retry after HTTP 401/403, CLI validation before boot, real `--worker` object-backed reboot persistence validation; loopback HEAD medians 297.1 µs static versus 298.2 µs headers-file (no measurable normal-request overhead), initial validation median 10.7 µs/open |
+| [PR #44 — storage: sign HTTP chunk objects with SigV4](https://github.com/espetro/unkernel/pull/44) | New chunk-store issue (draft 4.5) | Direct S3/R2-style signing slice stacked on PR #43. AWS IAM, S3 ranged-GET and six query canonicalization vectors match byte-for-byte; 28/28 chunk-store tests, 58/58 overlay-generation tests, `test:api` 177/0, typecheck/web typecheck/packaging-validated build pass. Real `--worker` CLI loopback validation persisted 17 object chunks across reboot with 61 signed requests and 17/17 endpoint-verified PUT payload hashes. Signing medians: 0.081 ms empty body, 2.889 ms signed 1 MiB payload, 0.061 ms opt-in `UNSIGNED-PAYLOAD` |
+| [PR #45 — storage: rotate SigV4 object signing credentials](https://github.com/espetro/unkernel/pull/45) | New chunk-store issue (draft 4.5) | Rotating SigV4 credential-file slice stacked on PR #44. Strict file schema, compile-time env-or-file union, reactive fail-closed refresh after 401/403, CLI support; 28/28 chunk-store tests, 61/61 overlay-generation tests, typecheck/web typecheck/packaging-validated build pass. Real `--worker` validation persisted 17 object chunks with 66 signed requests and 17/17 endpoint-verified PUT payload hashes. Isolated overhead: 103.5 µs/request median rotating versus 102.9 µs static over 20,000 rounds; open cost 8.1 µs versus 3.4 µs median |
+| [PR #51 — storage: collect external object generation garbage](https://github.com/espetro/unkernel/pull/51) | New chunk-store/disk-generations issues (drafts 4.5/4.3) | Ownership-checked external GC stacked on PR #45. Optional validated backend listing, opt-in strict S3 ListObjectsV2 pagination, spec/CLI propagation, dedicated-namespace invariant; loopback 12 MiB benchmark reclaimed 6 MiB/24 chunks in 14.4 ms; no cloud-account validation |
+| [PR #35 — snapshot: do not retain completed hold snapshots](https://github.com/espetro/unkernel/pull/35) | [#177](https://github.com/pithings/unkernel/issues/177) | Closed superseded: upstream already landed a more precise per-hold signal design; kept only as fork-local validation evidence |
+
+Superseded: [PR #1](https://github.com/espetro/unkernel/pull/1) was closed unmerged and replaced by the focused chain PR #5 through PR #10.
+
+Validation note: the exact npm release artifacts for upstream `e33fa0c` (`unkernel@0.3.0-261208-e33fa0c`) were copied into the gitignored `vendor/build/` locations on this VM. A real base-shell kernel boot succeeds against that release, so real-kernel rows remain useful release-artifact evidence, but they do not measure current upstream `60e46a0`. There is no npm artifact for `60e46a0` and no modified-kernel toolchain here, so performance-sensitive rows (especially SMP, guest CPU, curl/Node and disk-write measurements) should be rerun after the next upstream release before publication. Browser tests were not run because repository instructions say not to run them unless asked.
+
+Fork synchronization note: fork `main` was fast-forwarded to upstream `60e46a0` on 2026-12-11. All 76 open fork PRs were then audited as mergeable, with zero GitHub-visible conflicts and zero mismatches between GitHub commit/file counts and the actual git diff against each PR base. The dependent network-policy, overlay-generation, snapshot-chunk, Wisp-auth, snapshot-provenance and independent branches were rebased serially; each cascade branch passed typecheck plus its focused tests where present. Stale/polluted compare shapes were corrected: PR #2 was squashed to one inventory commit, PR #12/#15/#16/#81 were rebased into narrow diffs, and PR #79 had its accidental upstream merge commit removed. PR #13 was also rebased and validated as the test-only fix for the pre-existing upstream `HttpBase` read-ahead race (block tests 51/51 versus 50/51 on unmodified upstream `main` in this VM).
+
+## 2a. Open upstream PR overlap audit (refreshed 2026-12-09)
+
+Upstream has several open community/maintainer PRs that overlap fork drafts. These are not merged, so the fork branches are retained as evidence/alternatives, but they should not be pushed as competing upstream PRs unless the corresponding upstream PR stalls or maintainers reject its design.
+
+| Upstream PR | Overlap | Fork disposition |
+|---|---|---|
+| [pithings#174](https://github.com/pithings/unkernel/pull/174) `--data-size` | exact overlap with fork [PR #24](https://github.com/espetro/unkernel/pull/24) | hold/backup only |
+| [pithings#172](https://github.com/pithings/unkernel/pull/172) export `websocketOver` | partial overlap with fork [PR #25](https://github.com/espetro/unkernel/pull/25) | browser-shaped facade can be a follow-up after the export decision |
+| [pithings#52](https://github.com/pithings/unkernel/pull/52) guest file transfer helpers | strong overlap with fork [PR #30](https://github.com/espetro/unkernel/pull/30), partial overlap with [PR #37](https://github.com/espetro/unkernel/pull/37) | hold; only streaming memory behavior is differentiated |
+| [pithings#155](https://github.com/pithings/unkernel/pull/155) TLS intercept | strong overlap with fork [PR #10](https://github.com/espetro/unkernel/pull/10) and part of the network-policy chain | prefer upstream design; extract only policy composition gaps later |
+| [pithings#163](https://github.com/pithings/unkernel/pull/163) `isPublicAddress()` | overlaps the SSRF-guard portion of fork [PR #5](https://github.com/espetro/unkernel/pull/5) | complementary small helper; not a blocker |
+| [pithings#128](https://github.com/pithings/unkernel/pull/128) in-memory snapshot disk forks | overlaps the fork/rewind product goal, but not persistent disk generations | position fork generations as the persistent follow-up, not a replacement |
+| [pithings#83](https://github.com/pithings/unkernel/pull/83) Wisp WebSocket subprotocols | adjacent overlap with fork [PR #60](https://github.com/espetro/unkernel/pull/60) and the network-policy chain | not the same feature, but it conflicts textually with PR #60 in `net-wisp.ts` and improves browser token transport privacy; sequence PR #60/policy follow-ups after maintainer disposition rather than publishing competing handshake changes |
+| [pithings#95](https://github.com/pithings/unkernel/pull/95) CLI `--run`/`--cwd` | no direct fork feature overlap; textual conflicts with fork [PR #15](https://github.com/espetro/unkernel/pull/15) in CLI/package wiring | high agent-first ROI already exists upstream; do not duplicate it. Rebase MCP/agent integrations onto it if accepted, because it removes fragile timed-console automation for scripted command execution |
+| [pithings#149](https://github.com/pithings/unkernel/pull/149) boot linux/arm64 Docker images | no fork overlap | strategically important upstream ecosystem work; do not duplicate. If accepted it materially improves migration/scanning evidence for OCI-shaped workloads, while aarch64/user-space-emulation limits remain |
+| [pithings#204](https://github.com/pithings/unkernel/pull/204) snapshot network names/data-disk import | complementary to fork [PR #14](https://github.com/espetro/unkernel/pull/14), [PR #21](https://github.com/espetro/unkernel/pull/21), [PR #26](https://github.com/espetro/unkernel/pull/26), and [PR #3](https://github.com/espetro/unkernel/pull/3) | do not duplicate. Its distro-sha256 portion is already upstream through #253; remaining open work restores backend DNS-name state and imports data disks by snapshot uid/gen. Rebase provenance/offline-restore work onto its final snapshot device schema if accepted |
+| [pithings#224](https://github.com/pithings/unkernel/pull/224) standalone Tailscale SDK extraction | no direct fork overlap; adjacent to networking/control-plane ambitions | large standalone-package surface, not a validation prerequisite; avoid duplicating network-stack extraction work in the fork |
+| [pithings#166](https://github.com/pithings/unkernel/pull/166) terminal history/replay | overlaps the product area of fork [PR #56](https://github.com/espetro/unkernel/pull/56), though ours is only regression evidence | low priority; do not publish separately unless upstream leaves the base-shell regression uncovered |
+| [pithings#236](https://github.com/pithings/unkernel/pull/236) FileDisk flush off the kernel thread | exact overlap with fork [PR #12](https://github.com/espetro/unkernel/pull/12) | merged and then reverted upstream because the waiter could resolve before the kernel consumed completion and finished journal writeback; PR #12 is now a correctness-fixed replacement candidate, not merely duplicate measurement evidence |
+| [pithings#289](https://github.com/pithings/unkernel/pull/289) wait for the read-ahead request | exact duplicate of fork [PR #13](https://github.com/espetro/unkernel/pull/13) | identical patch shape; hold/close ours rather than publishing a duplicate |
+| [pithings#271](https://github.com/pithings/unkernel/pull/271) browser HttpBase cache turns/block URLs | adjacent overlap with fork [PR #23](https://github.com/espetro/unkernel/pull/23) | merged upstream; PR #23 was rebased across it and now splits composite multipart warming at cache-turn block boundaries rather than bypassing those semantics |
+| [pithings#282](https://github.com/pithings/unkernel/pull/282) deferred exec CPU placement | no direct fork overlap; relevant to SMP/process-placement measurements behind fork [PR #49](https://github.com/espetro/unkernel/pull/49) and [PR #70](https://github.com/espetro/unkernel/pull/70) | upstream kernel-patch implementation exists; do not duplicate kernel scheduling work in the fork, and rerun SMP/process benchmarks after it lands |
+| [pithings#288](https://github.com/pithings/unkernel/pull/288) synchronous SMP CPU bring-up after boot | direct overlap with the problem addressed by fork [PR #49](https://github.com/espetro/unkernel/pull/49) | upstream's kernel/kwtty fix is the correct root fix; hold PR #49 as host-side evidence/configuration only, and do not publish it as a competing fix |
+| [pithings#290](https://github.com/pithings/unkernel/pull/290) larger kwemu decoded-block cache/JIT threshold | no fork overlap | upstream implementation already exists; rerun local CPU benchmarks after it lands rather than duplicating it |
+| [pithings#293](https://github.com/pithings/unkernel/pull/293) scalar FP zero-extending loads/FMA operand shuffles | no fork overlap | upstream implementation already exists; reported fp-guest cycles -12.70% and throughput +14.8%, but workload-specific; rerun local CPU benchmarks after it lands rather than duplicating it |
+| [pithings#294](https://github.com/pithings/unkernel/pull/294) direct forward JIT region hops | no fork overlap | upstream implementation exists; reported geomean only -0.89% cycles and it conflicts textually with pithings#297 in `src/emu/jitcore.zig`; do not duplicate or publish a competing JIT patch |
+| [pithings#295](https://github.com/pithings/unkernel/pull/295) intra-block SoftTLB coalescing | no fork overlap | upstream implementation exists and is the largest current JIT-performance candidate: reported -4.01% later-run geomean, up to -13.4% on perl rows, -7.0% generated wasm bytes, and precise-fault/SMC fallback design; it conflicts textually with the memory-path parts of pithings#293/#296, so maintainer sequencing is required |
+| [pithings#296](https://github.com/pithings/unkernel/pull/296) scalar FP lane stores/FMA writeback | no fork overlap | upstream implementation exists; reported fp cycles -6.38% and throughput 253→274 MIPS, but workload-specific; conflicts textually with pithings#293 in JIT tests and pithings#295 in `mem.zig` |
+| [pithings#297](https://github.com/pithings/unkernel/pull/297) slimmer JIT chained exits | no fork overlap | upstream implementation exists; reported -0.85% geomean and about -1% module bytes with much tighter run variance; conflicts textually with pithings#294 in `jitcore.zig`, so maintainer sequencing is required |
+| [pithings#298](https://github.com/pithings/unkernel/pull/298) NZCV liveness/CMP-zero folding | no fork overlap | upstream implementation exists; reported -1.43% module bytes, -0.87% combined geomean, and up to -5.3% on selected rows; does not conflict in the sampled pairwise merges with pithings#295/#297, but still should be upstream-led |
+
+2026-12-09 performance synthesis: upstream `main` is still `0de96fd`; it already includes `7fc2d4e`, which boots with guest ASLR off by default, so that low-hanging repeated-process JIT reuse win is already in the baseline rather than a fork opportunity. pithings#293-#298 are open, not merged. Even treating their self-reported measurements at face value, they are incremental JIT improvements rather than a removal of the user-space emulation gap: low-single-digit geomean movement on broad workloads, with larger wins only in FP or memory-access-heavy slices. They increase upstream momentum and make duplicate JIT work in the fork low ROI, but they do not invalidate the routing thesis that browser-native/direct-wasm lanes should carry performance-sensitive JavaScript/TypeScript work. Textual merge probes here show pithings#294/#297 conflict in `jitcore.zig`, pithings#295 conflicts with pithings#293/#296 in `mem.zig`, and pithings#293/#296 conflict in JIT tests; this is maintainer sequencing work, not a fork opportunity.
+
+## 3. Existing upstream issue disposition
+
+| Upstream issue | Current upstream state | Fork disposition |
+|---|---|---|
+| [#1](https://github.com/pithings/unkernel/issues/1) “try it” links configured by `unkernel.json` | Open | Addressed by PR #59, pending owner review; high adoption ROI with strict confirmation/schema validation and real jq evidence |
+| [#2](https://github.com/pithings/unkernel/issues/2) Chrome extension for internet/network access | Open | Potentially high network-distribution ROI, but a security/architecture design issue first; not a quick implementation PR |
+| [#15](https://github.com/pithings/unkernel/issues/15) custom `NetBackend` in worker mode | Open | Addressed by PR #11, pending owner review |
+| [#24](https://github.com/pithings/unkernel/issues/24) local-network-access server | Open | Addressed by PR #60, pending owner review; tokenized loopback trust boundary, no runtime dependencies, protocol tests, measurements, small-fetch real-kernel validation and a 4 MiB checksum-verified guest download regression included |
+| [#25](https://github.com/pithings/unkernel/issues/25) avoid confusion with Anil's Unikernel | Open | Addressed by PR #53, pending owner review; low-risk terminology clarification |
+| [#30](https://github.com/pithings/unkernel/issues/30) virtio-gpu HOST3D mappable blob shm | Open | GPU/kernel architecture work; XXL and browser/GPU-validation blocked here |
+| [#34](https://github.com/pithings/unkernel/issues/34) sound underruns while main thread is busy with GL | Open | Real browser-performance issue; needs browser profiling and scheduling design, not a blind host patch |
+| [#41](https://github.com/pithings/unkernel/issues/41) upload/download files in the guest | Open | Upstream [PR #52](https://github.com/pithings/unkernel/pull/52) is the leading implementation and is stronger than fork PR #30. Fork PR #37's only clearly differentiated value is streaming memory behavior; hold both fork PRs pending upstream PR #52 disposition |
+| [#43](https://github.com/pithings/unkernel/issues/43) SMP first program starts about 350 ms later | Open | Host-side repeated-derivation slice addressed by PR #36; guest RCU/`udhcpc` cost, secondary CPU bring-up and first-boot derivation remain open |
+| [#48](https://github.com/pithings/unkernel/issues/48) more distros | Open | Ecosystem/templates topic; broad distro support is explicitly not a high-ROI core implementation item |
+| [#55](https://github.com/pithings/unkernel/issues/55) CLI automatic update check | Open | Addressed conservatively by PR #57, pending owner review; upstream may still reject any automatic network check despite source/noninteractive disablement and opt-outs |
+| [#56](https://github.com/pithings/unkernel/issues/56) Kwtty-like host file sharing alternative | Open | Overlaps PR #30 and host filesystem mounts; collect use cases before another transport |
+| [#63](https://github.com/pithings/unkernel/issues/63) projects using unkernel | Open | Addressed by PR #58, pending owner review; nine verified examples plus link to the upstream running list |
+| [#79](https://github.com/pithings/unkernel/issues/79) host filesystem invalidation/inotify | Open | Correctness-important but cross-layer kernel/9p/host protocol work; not a quick isolated PR |
+| [#92](https://github.com/pithings/unkernel/issues/92) native x86-64/i386 kwemu frontend | Open | XXL multi-year ISA maintenance commitment; not recommended as a near-term ROI item |
+| [#101](https://github.com/pithings/unkernel/issues/101) native sshd integration | Open | Needs security/deployment design rather than a Settings toggle: the browser page cannot accept arbitrary inbound TCP, so real external SSH depends on forwarding/Tailscale/proxy topology plus credential and exposure policy. Not an implementation-first fork PR |
+| [#102](https://github.com/pithings/unkernel/issues/102) detachable PIPES sessions through snapshot restore | Open | Addressed by PR #38, pending owner review; real modified-base inline+worker validation passes and the residual kernel/vsock in-flight transport question is explicitly disclosed rather than hidden |
+| [#104](https://github.com/pithings/unkernel/issues/104) terminal up/down command support | Open | Regression coverage addressed by PR #56; current base/Alpine shell history already works when ANSI Up/Down reaches it. Browser wterm key mapping remains unvalidated |
+| [#105](https://github.com/pithings/unkernel/issues/105) UI language switch | Open | Product localization effort; outside core ROI priorities |
+| [#115](https://github.com/pithings/unkernel/issues/115) Landlock config | Closed upstream | OpenShell composition remains an integration validation topic, not a config implementation issue |
+| [#119](https://github.com/pithings/unkernel/issues/119) `--disk-size` for new data images | Open | Upstream [PR #174](https://github.com/pithings/unkernel/pull/174) is the leading exact implementation. Fork PR #24 is a backup alternative only; do not publish it while upstream review is active |
+| [#124](https://github.com/pithings/unkernel/issues/124) snapshot boot never settles | Closed upstream | No fork action needed unless regression evidence appears |
+| [#125](https://github.com/pithings/unkernel/issues/125) distro snapshot restore from another source of the same image | Closed upstream | The distro content-sha256 portion is already in upstream `main` through #253. Open upstream [PR #204](https://github.com/pithings/unkernel/pull/204) now carries adjacent snapshot-mobility work (network backend names and data-disk import); no fork implementation is needed |
+| [#126](https://github.com/pithings/unkernel/issues/126) offline network restore | Open; upstream [PR #331](https://github.com/pithings/unkernel/pull/331) is a direct proposed implementation | Fork PR #3 is closed as a duplicate/backup behind upstream PR #331 rather than publishing a competing backend. Keep aware of upstream [PR #204](https://github.com/pithings/unkernel/pull/204): its remaining snapshot network-backend state changes are complementary but may alter the snapshot device schema either implementation restores against |
+| [#130](https://github.com/pithings/unkernel/issues/130) kernel config for Debian ufw netfilter pieces | Open | Small kernel-config change but modified-kernel build/validation is toolchain-blocked here |
+| [#131](https://github.com/pithings/unkernel/issues/131) enable `CONFIG_KALLSYMS` | Open | Small kernel-config change but modified-kernel build/validation is toolchain-blocked here |
+| [#132](https://github.com/pithings/unkernel/issues/132) official MCP server | Open | Alpha addressed by PR #15, pending owner review. Sequencing caveat: upstream [PR #95](https://github.com/pithings/unkernel/pull/95) conflicts textually in CLI/package wiring and would materially improve scripted agent execution (`--run`/`--cwd`), so rebase the MCP server onto it if accepted rather than duplicating that CLI feature |
+| [#136](https://github.com/pithings/unkernel/issues/136) upstream Android work | Open | Platform ecosystem epic; not a near-term fork implementation |
+| [#144](https://github.com/pithings/unkernel/issues/144) Android Adreno WebGPU matvec failure | Open | Device/GPU reproduction blocked in this VM |
+| [#169](https://github.com/pithings/unkernel/issues/169) browser-compatible WebSocket client | Open | Upstream [PR #172](https://github.com/pithings/unkernel/pull/172) covers the low-level export. Fork PR #25 may remain useful only as a browser-shaped facade follow-up after the export API decision |
+| [#177](https://github.com/pithings/unkernel/issues/177) snapshot memory retention | Closed upstream | Upstream fixed with a per-hold signal; fork PR #35 was validation only and is closed superseded |
+| [#191](https://github.com/pithings/unkernel/issues/191) requests being filtered | Open | Needs reproduction/details; too vague for an implementation PR. Existing policy/audit work can become evidence once a concrete filtered-request case is supplied |
+| [#192](https://github.com/pithings/unkernel/issues/192) patch automation at `/init` time | Open | Not recommended as core automation: remote shell provisioning at init is a supply-chain and trust-boundary escalation. Prefer signed/versioned image artifacts, external chunk/object distribution and explicit migration tooling |
+| [#194](https://github.com/pithings/unkernel/issues/194) curl TTFB about 0.55 s versus 0.09 s host | Open | Investigated on the exact release bundle (2026-12-08, Node v26.13.1, 8-vCPU Xeon VM): guest HTTP TTFB tracks host closely (about 30–37 ms versus 27–47 ms), while HTTPS `time_appconnect` is about 236–289 ms guest versus 53–56 ms host. The overhead is TLS/userland CPU emulation, not kwnet; no host-network patch is justified. Likely mitigation is CPU/JIT reuse or an explicit crypto/TLS accelerator, not transparent routing |
+| [#196](https://github.com/pithings/unkernel/issues/196) compiled code not reused across PIE processes with ASLR | Open, but materially narrowed upstream | Upstream commit `7fc2d4e` already boots the bundled initramfs with ASLR off by default and documents `aslr: true`/`--aslr` for Linux-default randomization. Independent verification on the e33fa0c Debian artifact here (2026-12-09, one vCPU, host-wall medians of three fresh boots, best of two in-boot loops): 20x `perl -e 0` 93.2 ms ASLR off versus 156.9 ms on; 20x `curl --version` 719.4 ms versus 1228.0 ms; 50x `/bin/true` 32.5 ms versus 58.0 ms. So the documented/default mitigation is real, no fork implementation is needed, and the remaining upstream question is only the harder ASLR-on/persistent/page-keyed reuse design |
+| [#197](https://github.com/pithings/unkernel/issues/197) fsync stalls every vCPU | Open; upstream [PR #236](https://github.com/pithings/unkernel/pull/236) landed and was reverted because its flush waiter could resolve before the kernel consumed completion and finished journal writeback | Fork PR #12 is a correctness-fixed replacement candidate carrying the missing ordering guard and regression proof. Isolated 64 MiB flush event-loop lag improved from 69.5 ms synchronous to 1.4 ms asynchronous; focused FileDisk/requestSync tests pass. Frame carefully because it replaces a reverted upstream approach |
+| [#201](https://github.com/pithings/unkernel/issues/201) unkernel-in-unkernel Easter egg | Open | Not worth core effort: novelty/demo value only, with nested CPU-emulation cost and maintenance surface; a community demo would be preferable |
+| [#211](https://github.com/pithings/unkernel/issues/211) iPadOS Safari crash | Open | Device/browser reproduction blocked in this VM |
+| [#214](https://github.com/pithings/unkernel/issues/214) Podman success story | Open | Ecosystem documentation/evidence, not runtime code; suitable for the upstream running list after independent verification rather than a fork code PR |
+| [#228](https://github.com/pithings/unkernel/issues/228) one HTTP disk as several files | Open; upstream [PR #329](https://github.com/pithings/unkernel/pull/329) is a direct proposed implementation | Fork PR #23 is closed as a duplicate/backup behind upstream PR #329 rather than publishing a competing implementation. PR #23's possible remaining value is cache-turn-aware composite multipart prefetch/background integration, but only after comparing the final upstream shape |
+| [#229](https://github.com/pithings/unkernel/issues/229) OpenClaw launcher entry | Open | Not recommended now: npm metadata shows the package alone unpacks to about 309 MB with 20,968 files, before dependencies, requires Node >=24.16 or >=26.1, and ships native/heavy dependency surface (`node-pty`, resvg, photon, Playwright). Under the emulated Node baseline this is poor launcher ROI versus existing fx/opencode/Claude entries; revisit after host-accelerated JS and a maintainer-supported install path |
+| [#230](https://github.com/pithings/unkernel/issues/230) wasm-ld patch stamping | Merged upstream | No fork action needed |
+| [#231](https://github.com/pithings/unkernel/issues/231) whether current 3D frame rate is a ceiling | Open | Measurement/documentation question; needs browser/GPU profiling rather than speculative code. No defensible fork action in this VM |
+| [#232](https://github.com/pithings/unkernel/issues/232) control available storage per distro | Open | Potentially useful but data-migration-sensitive: current persistence is one `/data` disk with distro-specific overlay paths. Per-distro quotas/disks need OPFS/IndexedDB keying, migration and reset semantics plus browser validation; not worth risking in an unreviewed fork implementation |
+| [#233](https://github.com/pithings/unkernel/issues/233) host-accelerated JavaScript runtime | Open | PR #50 supplies the stock-emulated baseline; PR #61 now supplies a measured explicit trusted-workspace escape hatch (38–39x wall improvement in its reproduction). Transparent browser/guest-semantics acceleration remains a large architecture/product decision and is not claimed |
+| [#283](https://github.com/pithings/unkernel/issues/283) first spawn waits for deferred SMP CPU bring-up | Open; upstream [PR #288](https://github.com/pithings/unkernel/pull/288) is a proposed root fix | Hold fork PR #49: upstream's kernel/kwtty implementation is the correct layer. PR #49 remains only host-side timing/configuration evidence if the upstream PR stalls |
+| [#284](https://github.com/pithings/unkernel/issues/284) stream snapshot encode/decode | Open | Addressed exactly by PR #14, pending owner review; this is currently the clearest first upstream implementation PR because the upstream issue text and patch acceptance criteria align |
+| [#291](https://github.com/pithings/unkernel/issues/291) `sched_yield()` two orders slower in umkaos | Open | Measurement harness addressed by PR #70, pending owner review. The host-wall synthetic benchmark does not reproduce a general 25–85x `sched_yield` cost: forced same-CPU two-thread contention is about 1.16–1.26x native while integer user code is 3.0–3.7x native. Next step is an umkaos-shaped reproducer; do not ship a blind scheduler patch |
+| [#292](https://github.com/pithings/unkernel/issues/292) scan workloads for migration evidence | Open | Exact match for PR #16, now one of the clearest upstream candidates after PR #14. The upstream issue already frames the remaining questions as placement and taxonomy stabilization rather than missing implementation evidence |
+| [#299](https://github.com/pithings/unkernel/issues/299) opencode first-use download failed | Open | Do not treat as an established opencode or guest-network bug yet. The reporter's own log ends with `wisp server wss://wisp.unkernel.dev:6680/ unavailable; guest network offline` before the truncated download, so the evidenced failure is loss of the hosted Wisp path or client connectivity to it, with root cause still unknown. This strengthens the ROI case for PR #60's local Wisp server (whose updated real-kernel regression now covers the multi-MiB checksum-verified download shape locally) and for first-use network diagnostics/retry guidance; PR #60 now also makes the unavailable-server diagnostic actionable and documents the local-server flow. Do not implement a competing network fix without a reproducer |
+| [#317](https://github.com/pithings/unkernel/issues/317) Wisp v2 | Open | Addressed by PR #78 stacked on PR #60, pending owner review; authenticated v2 real-kernel smoke passes. Key authentication remains explicitly descoped/refused rather than silently weak |
+| [#320](https://github.com/pithings/unkernel/issues/320) browser timezone inside the guest | Open; upstream [PR #330](https://github.com/pithings/unkernel/pull/330) is a direct proposed implementation | Fork PR #80 is closed as a duplicate/backup behind upstream PR #330 rather than publishing a competing implementation. Reuse only the Alpine-zoneinfo delta if reviewers explicitly want libc timezone behavior there despite the image-size cost |
+| [#234](https://github.com/pithings/unkernel/issues/234) let JavaScript set kwnet MTU/netif capabilities | Open | Performance/correctness-relevant but crosses the kernel network interface; modified-kernel validation blocked here |
+| [#245](https://github.com/pithings/unkernel/issues/245) upstream KBuild changes | Open | Kernel-build upstreaming/maintenance topic, not near-term runtime ROI |
+| [#250](https://github.com/pithings/unkernel/issues/250) LayerFS integration | Open | Ecosystem/integration validation, not an immediate core implementation PR. Public `layerfs-unkernel` reports a real guest FUSE client served by browser-wasm LayerFS with OPFS state at a self-reported 1.89x Docker ARM64 median after moving the daemon out of ARM64 emulation. This validates external adoption and the explicit accelerator-seam thesis, but also exposes a durability boundary: their qualification says live FUSE/vsock service restoration across tabs is blocked because ordinary guest vsock connections reset on restore. Fork PR #58 now lists the project; deeper filesystem/checkpoint integration needs a dedicated design rather than blind chunk-store work |
+| [#272](https://github.com/pithings/unkernel/issues/272) bundled kernel `no-cache` revalidation | Closed upstream | Upstream implemented `kernelFetch`; fork PR #22 is closed superseded |
+
+## 4. Copy-ready new upstream issue drafts
+
+### 4.1 serverless invocation lifetime and wasm-codegen constraints
+
+Title: `document and design serverless-invocation kernel lifetime`
+
+```markdown
+## Summary
+
+A local workerd reproduction shows that unkernel can boot in a serverless isolate when the kernel is deployed as a statically imported `WebAssembly.Module`, but two constraints define the product boundary:
+
+1. runtime wasm code generation is disallowed, so kwemu's dynamic JIT cannot compile hot blocks (PR #52 now detects this cleanly and falls back rather than spamming per-block failures);
+2. a VM created in one invocation does not advance after that invocation ends. Even after a successful in-invocation boot, a second request cannot progress the guest unless the original invocation context is still alive.
+
+In local workerd 1.20261207.1, a base-shell boot plus echo completed in 117-159 ms within one invocation. Keeping the first invocation alive with `ctx.waitUntil()` allowed a later command to complete in 43 ms locally, but Cloudflare documents a 30-second post-response `waitUntil` limit for HTTP-triggered Workers. Therefore indefinite keep-alive is not a production persistence design.
+
+## Design question
+
+Should serverless support be shaped as single-invocation execution plus snapshot restore, a request-held streaming session, a Durable Object/queue lifecycle with explicit host-job pumping, or some combination? The answer should avoid pretending that warm kernel continuations can migrate arbitrarily between isolate invocations.
+
+## Acceptance metrics
+
+- a reproducible workerd harness is upstreamed or documented with exact versions and byte-size/memory measurements;
+- single-invocation boot/exec/exit and snapshot/restore semantics are deterministic;
+- JIT-disabled interpreter/decoded-tier performance is measured rather than hidden;
+- any multi-invocation warm mode has explicit lifetime limits and failure behavior;
+- no API claims durable warm execution across invocations unless the runtime contract actually provides it.
+```
+
+Status: evidence gathered and PR #52 implements only the narrow blocked-codegen detection slice. Runtime harness/lifecycle design intentionally not upstreamed yet because indefinite `ctx.waitUntil()` is production-limited and the correct serverless shape is a maintainer/product decision.
+
+### 4.2 Optional swap-enabled kernel variant
+
+Title: `optional swap-enabled kernel build profile`
+
+```markdown
+## Summary
+
+Long-running or memory-pressured guest workloads fail hard when the guest memory allocation is small. An optional kernel build profile with swap/zswap/zram support would make pause/resume and mostly-idle durable workloads more practical without changing the default kernel footprint.
+
+## First PR scope
+
+Add an optional config fragment/build profile analogous to computerplease: `CONFIG_SWAP`, `ZSWAP`, `ZRAM`, and suitable compression. Keep it out of the default build.
+
+## Acceptance metrics
+
+- a 64 MiB guest OOM reproduction completes or fails later with the profile enabled;
+- kernel compressed/uncompressed size and boot memory overhead are reported;
+- default build size/config is unchanged;
+- documentation states the performance and security tradeoff.
+```
+
+Status: superseded before publication. Upstream closed [#120](https://github.com/pithings/unkernel/issues/120) by adding zram/zswap swap as SDK, CLI and page options (visible in current upstream `main`), so this draft should not be opened.
+
+### 4.3 Rewind/fork disk generations
+
+Title: `immutable disk generations for rewind and workspace fork`
+
+```markdown
+## Summary
+
+unkernel snapshots preserve memory/state, but durable agent workspaces also need cheap disk rewind and fork semantics. Immutable copy-on-write generations would enable templates, checkpoint/rewind, reproducible agent branches, and Bertie-like workspace products.
+
+## First PR scope
+
+Add immutable overlay generation semantics to the `CowDisk`/store abstraction. Keep the first implementation in-memory/file-backed only; no cloud object storage and no control plane.
+
+## Acceptance metrics
+
+- fork time and bytes copied/shared are reported;
+- restore correctness after journal replay is covered;
+- generation mismatch is refused deterministically;
+- random-I/O reference tests pass;
+- storage bytes by generation are observable.
+```
+
+Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, chain-depth flattening in PR #32, the opt-in Node data-disk/CLI path in PR #34, advisory host-local writer locking/concurrency lifecycle in PR #39, fail-closed external chunk-backend binding in PR #41, and worker/CLI-serializable HTTP object-backend configuration in PR #42, and rotating credential-file/unauthorized-refresh support in PR #43. Direct S3/R2-style SigV4 signing is implemented in PR #44, with rotating SigV4 credential files in PR #45. Remaining work: broader platform/filesystem power-loss validation, OPFS adapters, authenticating proxies or a fuller AWS credential-provider chain for object stores, list-capable external GC or catalog-owned reference indexing, snapshot-path composition, and disk growth/custom sizing.
+
+### 4.4 Streaming snapshot encode/decode
+
+Title: `streaming chunked snapshot encode/decode`
+
+```markdown
+## Summary
+
+Current snapshot export/import requires large contiguous host-side allocations, making large-memory snapshots expensive and fragile. Chunked streaming encode/decode with a versioned manifest is required before snapshots become a durable-execution primitive.
+
+## First PR scope
+
+Replace one contiguous `encodeSnapshot` output allocation with a chunked/streaming writer and reader, plus a versioned manifest and strict format rejection.
+
+## Acceptance metrics
+
+- peak host memory for 512 MiB and 2 GiB snapshots;
+- encode/decode wall time and restore time;
+- chunk count/size distribution;
+- corrupt/truncated/chunk-order rejection tests.
+```
+
+Status: first slice implemented in fork PR #14. Real base-shell suspend/restore validation is now recorded in PR #14 (128 MiB memory, 14.2 MiB snapshot, shell state preserved). PR #71 adds periodic incremental checkpoints and PR #72 adds fail-closed chunk-store GC, making the CLI file-store path operational for durable execution. Remaining work: object-store integration beyond the CLI file-store path added in PR #63, browser integration, read/write lease semantics beyond explicit `--keep`, and larger memory measurements.
+
+### 4.5 Content-addressed chunk-store port
+
+Title: `content-addressed chunk-store port for disks and snapshots`
+
+```markdown
+## Summary
+
+Disk generations, snapshot chunks, distro images, templates, and compiler artifacts all need the same storage properties: deduplication, cacheability, resumability, and backend portability. A small content-addressed chunk-store port would avoid baking one storage backend into the runtime.
+
+## First PR scope
+
+Define a minimal chunk-store interface plus conformance tests. Implement file/OPFS adapters first; leave R2/S3 examples outside core or behind examples.
+
+## Acceptance metrics
+
+- random-I/O conformance suite passes on all included adapters;
+- dedup ratio and cache hit rate are measurable;
+- cold/warm read MB/s are reported;
+- storage bytes by generation/snapshot are observable.
+```
+
+Status: foundation implemented in fork PR #18, OPFS portability in fork PR #47, HTTP object portability in fork PR #40, generation-catalog external-backend binding in fork PR #41, and worker/CLI-serializable backend descriptors in fork PR #42, and rotating credential-file/unauthorized-refresh support in fork PR #43. Direct S3/R2-style SigV4 signing is implemented in fork PR #44, with rotating SigV4 credential files in fork PR #45. Real loopback HTTP-object/data-disk composition validation is recorded in PRs #41, #42, #43, #44 and #45; external ownership-checked GC is PR #51, and bounded parallel overlay chunk IO is PR #65. Remaining work: browser OPFS validation and generation-catalog/worker wiring, authenticating proxies or a fuller AWS credential-provider chain, garbage collection/reference ownership for non-file stores, and OPFS/object integration of the semantic snapshot-chunk format now implemented for backends in PR #62; bounded parallel IO is PR #64, optional deflate payload compression is PR #69, the Node CLI file-store checkpoint path with opt-in compression is PR #63, periodic incremental checkpoints are PR #71, and fail-closed snapshot chunk GC is PR #72.
+
+### 4.6 Snapshot integrity and provenance
+
+Title: `snapshot integrity, provenance, and trusted-input manifest`
+
+```markdown
+## Summary
+
+Snapshots are trusted input: restoring one can control guest memory, kernel state, and subsequent host-mediated behavior. Before snapshots/templates are shared across users or control planes, unkernel needs integrity and provenance metadata while keeping network policy external to snapshot state.
+
+## First PR scope
+
+Add an optional signed/hash-protected provenance manifest and explicit trusted-input warnings. Keep unsigned local snapshots available only behind an explicit trust/compatibility path.
+
+## Acceptance metrics
+
+- restore rejects tampered or mismatched manifests;
+- unsigned local snapshots behave according to an explicit documented trust mode;
+- policy is not serialized into snapshot state;
+- verification time and bytes/snapshot overhead are measured.
+```
+
+Status: foundation implemented in fork PR #21 and CLI trust policy in fork PR #26. They add versioned structural digests, strict provenance manifests, opt-in verified restore, `--save-provenance`, `--restore-digest` and `--restore-provenance` with tamper measurements. Real base-shell verified suspend/restore and wrong-digest refusal validation is now recorded in PRs #21/#26. Remaining work: signing/key management and optional default-restore policy wiring after maintainer review.
+
+### 4.7 Productize WASI execution, phase 1
+
+Title: `productize host-WASI execution phase 1`
+
+```markdown
+## Summary
+
+`kwwasi` is already a major acceleration seam, but it is not yet a productized, measurable execution path. Phase 1 should make it explicit, diagnosable, cacheable, and testable without transparent workload routing.
+
+## First PR scope
+
+Add explicit opt-in CLI/API surface, browser/Node smoke matrix, module-cache metrics, structured failure codes, and snapshot-behavior documentation/tests.
+
+## Acceptance metrics
+
+- first and warm execution time;
+- module-cache hit rate;
+- memory use;
+- failure-code coverage;
+- snapshot behavior;
+- browser support matrix.
+```
+
+Status: observability slice implemented in fork PR #27 and failure taxonomy in fork PR #33: module identity/compile-cache hit rates, stable `KWASI_*` failure codes and structured rejection/failure counters are measured, with focused wire/worker tests. Real Alpine kernel validation is now recorded in PRs #27/#33 (`test/wasi-binfmt.ts` all passed, including module-cache and failure-code counters). Remaining work: browser/Node smoke matrix and snapshot-behavior documentation/tests.
+
+### 4.8 Host-job pump/driver abstraction
+
+Title: `host-job pump/driver abstraction for async host commands`
+
+```markdown
+## Summary
+
+Serverless and client-side hosts need a disciplined way to run host commands as separately driven asynchronous jobs rather than wedging the kernel/event loop. The computerplease integration demonstrates a useful pattern that should be extracted or documented as a stable host-job pump/driver abstraction.
+
+## First PR scope
+
+Extract or specify the minimal host-job request/completion pattern, with a delayed-async-I/O fixture and no application-specific control plane.
+
+## Acceptance metrics
+
+- serverless-style host command completion without wedge;
+- no regression in browser/Node harnesses;
+- lines of duplicated integration code reduced or avoided;
+- delayed completion, error, cancellation, and close fixtures pass.
+```
+
+Status: first portable slice implemented in fork PR #66. It provides tokenized host-job submission, needed()/pump()/run(token) driving, command wrapping, cooperative cancellation, launcher/body failure separation and stats, with unit, real-kernel and workerd smoke validation plus microbenchmarks. PR #52 separately covers blocked synchronous wasm codegen. Remaining work: durable cross-invocation VM lifecycle/product design, isolate-eviction failure or snapshot policy, and real vendor control-plane adapters.
+
+### 4.9 Slim distribution profiles
+
+Title: `slim distribution profiles and first-activation manifests`
+
+```markdown
+## Summary
+
+The current package/download shape mixes core runtime, distro/media/demo assets, SMP, compiler payloads, and optional accelerators. Integrators need small profiled distributions and explicit first-activation byte budgets.
+
+## First PR scope
+
+Split optional SMP/media/dev/demo/compiler assets behind profile manifests and publish compressed/uncompressed first-activation measurements. Do not redesign the runtime architecture in the same PR.
+
+## Acceptance metrics
+
+- compressed/uncompressed bytes by profile;
+- first-activation bytes;
+- boot memory by profile;
+- cache hit behavior;
+- browser matrix for core/profile loading.
+```
+
+Status: measured in PR #67. The evidence weakens the original assumptions: distro images are already external, GL/Vulkan renderer assets are already outside the browser first-boot import closure, and those optional assets are only about 10.3% of per-file gzip package bytes. `unkernel.wasm` is about 90% of compressed browser first-boot bytes. Therefore a media/JS asset split is low first-activation ROI. PR #68 now supplies the kernel payload breakdown: executable code is the largest compressed component, the SMP patch about one fifth of compressed section bytes, and the intentionally uncompressed initramfs close behind. Any serious slimming work should begin with kernel code/config/dead-code reduction or lazy/external SMP-patch delivery, while treating initramfs compression as an explicit boot-latency/size tradeoff rather than an automatic win. Profile manifests may still be useful for integrators, but should be justified by install-disk or compliance needs rather than browser cold-start savings.
+
+### 4.10 PR smoke CI and agent check router
+
+Title: `PR smoke CI and agent check router`
+
+```markdown
+## Summary
+
+unkernel's validation matrix is deep but expensive and partly manual. Agent-driven development needs a fast PR smoke lane plus a machine-readable router from changed files to the smallest useful checks.
+
+## First PR scope
+
+Add a fast static/unit/adapter smoke workflow and an `agent:check` command that emits exact check selections and machine-readable results. Do not replace the full release matrix.
+
+## Acceptance metrics
+
+- CI wall time;
+- failure signal precision;
+- cost per PR;
+- agent time/tokens to first useful failure;
+- coverage of changed-area routing fixtures.
+```
+
+Status: first slice implemented in fork PR #4.
+
+### 4.11 Workload migration scanner alpha
+
+Title: `workload migration scanner alpha`
+
+```markdown
+## Summary
+
+Businesses evaluating unkernel need to know whether a package, binary, or container workload fits Linux/aarch64 emulation, host-WASI acceleration, Bolo, scriptc/pyscriptc compilation, or remote-native fallback. A scanner with coded diagnostics is the migration wedge.
+
+## First PR scope
+
+Static scan of package/binary/container inputs producing architecture/syscall/network/filesystem/compiler-fit diagnostics. Use stable coded output inspired by scriptc/pyscriptc diagnostics. No automatic rewriting.
+
+## Acceptance metrics
+
+- detection precision/recall on a fixture corpus;
+- report generation time;
+- actionable rewrite/routing hints;
+- machine-readable schema version.
+```
+
+Status: alpha implemented in fork PR #16, including conservative exact-token lockfile evidence for transitive native Node/Python dependencies. Remaining work: full package-manager reachability semantics, workload corpora precision measurements, and optional import into the remote-fallback SPI.
+
+### 4.12 Remote-execution fallback SPI
+
+Title: `remote-execution fallback service provider interface`
+
+```markdown
+## Summary
+
+unkernel should be the main workspace surface where local execution fits, while unsupported browsers, x86-only binaries, sustained CPU, raw networking, stronger isolation, and GPU/heavy compute can route to remote native sandboxes. A stable fallback SPI avoids every integrator inventing a different split-brain API.
+
+## First PR scope
+
+Define the adapter interface for remote native sandboxes/microVMs. First implementation may be mock/manual; the important part is contract testing and explicit placement/audit events.
+
+## Acceptance metrics
+
+- same facade operations pass contract tests locally and remotely;
+- placement decisions are logged;
+- unsupported capabilities fail deterministically;
+- no hidden fallback or silent workload movement.
+```
+
+Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement, deterministic capability failures and audit events with a local/manual/memory implementation. Scanner-to-placement evidence bridging is implemented in fork PR #48. Remaining work: real remote vendor adapters, durable execution/session lifecycle integration and conformance corpora.
+
+## 5. Not worth opening upstream now
+
+| Candidate | Recommendation |
+|---|---|
+| Guest process/binary network attribution | Do not open as implemented work. Open only as a design/research issue if maintainers want kernel/netstack attribution semantics; otherwise it invites false security claims |
+| GraphQL/MCP/JSON-RPC/WebSocket protocol-aware L7 | Do not open yet beyond documenting demand. Needs body buffering/reassembly, conformance corpora, upgrade semantics, and redaction design |
+| Native x86-64 frontend | Do not prioritize; XXL multi-year ISA maintenance commitment. Revisit only with measured demand |
+| Generic GPU/vector offload | Not worth upstreaming as a general promise; only explicit accelerator APIs/libraries make sense |
+| Per-process CRIU-like checkpointing | Defer. Whole-machine snapshots plus explicit continuation boundaries are the feasible near-term model |
+| Browser-inside-browser / desktop showcase breadth | Demo/niche, not core upstream ROI |
+| Broad distro-museum support | Prefer OCI/templates and curated aarch64 images |
+| Full SaaS control plane | Not upstream core. Build ecosystem/control-plane adapters after stable ports exist |
+
+## 6. Recommended review/publication order
+
+1. Test correctness prerequisites: PR #13 and PR #46.
+2. Small upstream-issue implementations: PR #11 (#15), PR #36 (#43 host-side), PR #49 (#283 host-side). PR #12 is a correctness-fixed replacement candidate for the reverted upstream #236 attempt; hold PR #3 behind upstream #331, PR #13 behind exact duplicate upstream #289, PR #23 behind upstream #329, and PR #80 behind upstream #330. Hold PR #24/#30/#37 behind upstream PRs #174/#52; hold PR #25 behind the export decision in upstream PR #172.
+3. Agent validation infrastructure: PR #4.
+4. Durable-execution storage: PR #14 and provenance PRs #21/#26, chunk-store PR #18, semantic snapshot chunks PR #62, parallel chunk IO PR #64, compression PR #69, CLI checkpoints PR #63, periodic checkpoints PR #71, fail-closed GC PR #72 and backend adapters PR #47/#40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39, #41, #42, #43, #44 and #45; external ownership-checked GC is PR #51.
+5. Network-policy chain PR #5 through PR #9 after maintainer orientation on the security boundary. Hold PR #10 behind upstream PR #155 rather than publishing a competing TLS intercept.
+6. MCP alpha PR #15 after maintainers decide whether the server belongs in the core package or an ecosystem repository.
+7. Scanner PR #16 and remote-fallback SPI PRs #17/#48 together, so maintainers can review diagnostics and placement as one migration story.
+8. WASI productization slices PR #27 and PR #33, then host-job pump PR #66 with the serverless lifecycle issue rather than as a standalone claim of workerd support.
+9. Investigation-before-code performance items: #194 is now measured (TLS/userland CPU cost, not kwnet); #102 is implemented in PR #38 with real modified-base validation and a disclosed residual transport-window boundary; #233 baseline measurement is PR #50.
+10. Kernel/toolchain/environment items only after their blockers are removed: optional swap, WASI matrix, workerd wedge, iPadOS reproduction, #130/#131 kernel config, #196 ASLR/JIT reuse, #234 kwnet capabilities.
+
+## 7. Explicitly blocked or pending rather than silently done
+
+- PR-specific real kernel boot/API validation: now possible for base-shell paths with the exact npm release bundle, but still has to be run and interpreted per PR; the Alpine distro image is available here for distro-specific validation.
+- Modified-kernel validation: still blocked because this VM has the release binary but not the kernel/toolchain source build needed for changed kernels.
+- Browser validation: intentionally not run without being asked.
+- Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): missing modified-kernel toolchain/validation.
+- workerd wakeup reproduction: PR #52 supplies the opt-in guard, but still needs a credible workerd harness/environment.
+- iPadOS and Android/GPU reproductions: need the affected browsers/devices.
+- x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
