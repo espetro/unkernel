@@ -206,6 +206,18 @@ export interface CreateKernelOptions {
 	 */
 	cpus?: number;
 	/**
+	 * SMP secondary-CPU bring-up timing. Default "deferred" preserves the
+	 * kernel's prompt-first behavior: CPUs 1..N come up after init when CPU 0
+	 * first idles long enough. "boot" appends `kw.smp=boot`, paying the
+	 * bring-up before init so programs started immediately by a host do not
+	 * wait for the deferred work. "first-idle" appends `kw.smp=0`, scheduling
+	 * bring-up at CPU 0's first idle after init; it is often the fastest cold
+	 * programmatic start but may interleave with early distro boot work. The
+	 * option only tunes existing kernel cmdline behavior; it is not a fix for
+	 * the deferred bring-up latency itself.
+	 */
+	smpBringup?: "deferred" | "boot" | "first-idle";
+	/**
 	 * A display: the guest gets /dev/fb0 (kwfb, XRGB8888; straight ARGB8888
 	 * when booted with kwfb.alpha=1), and frame() / display read what it
 	 * draws. true = 640x480; or a size; or a function
@@ -744,6 +756,14 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
 }
 
+/** The command line's SMP bring-up argument for CreateKernelOptions.smpBringup, or "" for the kernel default. */
+function smpBringupArgs(opts: Pick<CreateKernelOptions, "smpBringup" | "cmdline">): string {
+	const mode = opts.smpBringup ?? "deferred";
+	if (mode !== "deferred" && mode !== "boot" && mode !== "first-idle") throw new BootError("boot", `smpBringup must be deferred, boot or first-idle, not ${JSON.stringify(mode)}`);
+	if (mode !== "deferred" && opts.cmdline !== undefined && /(?:^|\s)kw\.smp=/.test(opts.cmdline)) throw new BootError("boot", "smpBringup conflicts with kw.smp in cmdline");
+	return mode === "boot" ? " kw.smp=boot" : mode === "first-idle" ? " kw.smp=0" : "";
+}
+
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
@@ -1235,6 +1255,7 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
+	smpBringupArgs(opts);
 	const restoring = opts.restore;
 	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
 	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
@@ -1312,7 +1333,7 @@ export async function bootLocalKernel(
 	}
 	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
-		+ (opts.aslr ? " kw.aslr=1" : "");
+		+ smpBringupArgs(opts) + (opts.aslr ? " kw.aslr=1" : "");
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;

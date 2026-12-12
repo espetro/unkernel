@@ -3943,6 +3943,21 @@ console.log(stdout.trim());
 		assert.ok(logs.some((l) => /this kernel is not SMP: 2 CPUs asked, it runs on one/.test(l)), logs.join("\n"));
 	});
 
+	for (const { worker, name } of MODES) test(`smpBringup boot and first-idle reach the kernel command line (${name})`,
+		{ skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, async (t) => {
+		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		for (const [mode, arg] of [["boot", "kw.smp=boot"], ["first-idle", "kw.smp=0"]] as const) {
+			const vm = await boot(t, { worker, kernel: smp, cpus: 2, memoryMiB: 512, vsock: false, cmdline: "console=hvc0 rdinit=/bin/true", smpBringup: mode, log: () => {} });
+			assert.ok(vm.cmdline.endsWith(` ${arg}`), vm.cmdline);
+			await vm.stop({ reason: "test" });
+		}
+	});
+
+	test("smpBringup rejects invalid values and kw.smp command-line conflicts before boot", async () => {
+		await assert.rejects(createKernel({ kernel: testKernel, cpus: 2, smpBringup: "now" as never, log: () => {} }), /smpBringup must be deferred, boot or first-idle/);
+		await assert.rejects(createKernel({ kernel: testKernel, cpus: 2, cmdline: "console=hvc0 rdinit=/bin/true kw.smp=boot", smpBringup: "first-idle", log: () => {} }), /conflicts with kw\.smp/);
+	});
+
 	for (const { worker, name } of MODES) test(`stats().cpus is what the guest runs on (${name}): 2 as asked; more than MAX_CPUS gives MAX_CPUS (nproc), with stats().cpuLimit${worker ? "" : ", and a snapshot records and restores that many"}`,
 		{ skip: (!hasSmpPatch && "the kernel under test carries no SMP kernel") || (!kernelHasVsock && "the kernel under test has no kwvsock") }, async (t) => {
 		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
