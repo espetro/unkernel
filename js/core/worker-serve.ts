@@ -687,7 +687,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				signal.addEventListener("abort", () => holds.delete(id), { once: true });
 			}) : undefined;
 			const opts: SnapshotOptions = commit ? { commit, commitTimeoutMs: msg.commitTimeoutMs, ...(hold ? { hold } : {}) } : { stop: msg.stop };
-			if (msg.dropCaches !== undefined) opts.dropCaches = msg.dropCaches;
+			opts.dropCaches = msg.dropCaches;
+			opts.forkDisks = msg.forkDisks;
 			snapshots.set(id, instance.snapshot(opts).then(
 				(snapshot) => commit ? answer({ t: "snapshot-result", id, ok: true }) : answer({ t: "snapshot-result", id, ok: true, snapshot: sentSnapshot(snapshot) }, snapshotTransfer(snapshot.memory)),
 				(e) => answer({

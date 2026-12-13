@@ -149,7 +149,8 @@ parts that are easy to get wrong.
   `hold(snapshot, signal)` (with `commit`) replaces the stop after a
   successful commit: the kernel stays at its consistent point, with no
   timeout, until the value it returns settles: "continue" goes on as after
-  a snapshot without `stop` (the stored snapshot is stale from then on),
+  a snapshot without `stop` (the stored snapshot is stale from then on,
+  unless `forkDisks` kept its disks' overlays),
   "stop", anything else or a rejection stops there; snapshot() resolves
   with the snapshot once the hold ends, also when the kernel ends meanwhile
   (`signal` aborts; the snapshot is good). While it waits the guest runs
@@ -219,7 +220,16 @@ parts that are easy to get wrong.
   worker mode (continued: the same tasks and sessions, input queued
   meanwhile, clocks as above, the disk written after; held then stopped,
   and held while the kernel ended, each restored in a new kernel).
-- Disks in snapshots (core/block.ts, data-disk.md): disks are not copied.
+- Disks in snapshots (core/block.ts, data-disk.md): `forkDisks` freezes
+  the changed blocks of writable in-memory CowDisks at the snapshot point:
+  the snapshot gets a copy of the block map, not of the blocks, and every
+  buffer in it is shared (`SHARED`), so the next write to its block, in
+  the disk or a fork, copies that block (`#put`). Posting the snapshot and
+  `encodeSnapshot()` copy the blocks. Restore checks the base and every
+  overlay first (`checkSnapshotOverlay()`), then loads each into the
+  CowDisk the caller gave (`loadSnapshotOverlay()`, in place: the caller's
+  object and options stay in use, its earlier writes are dropped), sharing
+  the blocks the same way. By default, disk contents stay in their original backends.
   `BlockDevice.snapshotState()` gives a disk's identity, write generation
   and (files) a stamp; `snapshotSeal()`, called at the consistent point,
   makes the content durable and starts a new generation at the next
@@ -240,8 +250,8 @@ parts that are easy to get wrong.
   by the first snapshot that includes the image, then rewritten and
   synced before the first write of each generation); the image's size and
   mtime are the stamp. A CowDisk without a store can be in a snapshot only
-  while unwritten and over a base with an identity (FileBase: path, size,
-  mtime; HttpBase: URL, size, ETag). A disk without these methods (a
+  over a base with an identity (FileBase: path, size, mtime; HttpBase: URL,
+  size, ETag) and while unwritten unless `forkDisks` is set. A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
   content (`DistroDisk`), with the underlying disk's stamp, or the

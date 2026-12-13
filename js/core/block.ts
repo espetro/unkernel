@@ -135,10 +135,22 @@ export interface DiskSnapshotState {
 	name: string;
 	/** Which disk: stays the same across processes for the same content source. */
 	identity: string;
-	/** Write generation: differs whenever the content may differ. */
+	/** Write generation for disks whose contents are checked on restore. */
 	gen: number;
 	/** What changes when another program writes the disk (a file's size and mtime), if known. */
 	stamp?: string;
+	/**
+	 * A forkable CowDisk's changed blocks (forkDisks): block index ->
+	 * Uint8Array(4096), or an empty array for a block that reads as zeros.
+	 * The buffers are shared with the disk and its forks and never written
+	 * (a write copies its block first); posting the snapshot or
+	 * encodeSnapshot() copies them.
+	 */
+	overlay?: Map<number, Uint8Array>;
+}
+
+export function isReadOnlyDisk(disk: BlockDevice): boolean {
+	return !!disk.readOnly || !!((disk.flags ?? 0) & F_RO);
 }
 
 /**
@@ -445,12 +457,81 @@ const BLOCK = 4096;
 /** Overlay value of a block that reads as zeros (stored as an empty record). */
 export const ZERO_BLOCK: Uint8Array = new Uint8Array(0);
 const ZERO = ZERO_BLOCK;
+/**
+ * Overlay buffers shared with a forkable snapshot (CowDisk.forkSnapshotSeal).
+ * They are never written again: a write to their block copies it first.
+ */
+const SHARED: WeakSet<Uint8Array> = new WeakSet();
+
+function overlayBlocks(overlay: ReadonlyMap<number, Uint8Array>): Array<[number, Uint8Array]> {
+	return [...overlay].sort(([a], [b]) => a - b).map(([b, v]): [number, Uint8Array] => [b, !v.length || isZeroBlock(v) ? ZERO : v]);
+}
+
+/** The byte length of encodeOverlayParts() concatenated. */
+export function encodedOverlayBytes(overlay: ReadonlyMap<number, Uint8Array>): number {
+	return overlayBlocks(overlay).reduce((n, [, v]) => n + 8 + v.length, 4);
+}
+
+/**
+ * A snapshot overlay as ordered byte parts: the block count, then each block
+ * index shifted left by one, with bit 0 set for a block that reads as zeros
+ * (no data bytes), followed by its 4096 bytes otherwise. Little-endian. Block
+ * data parts are zero-copy views of the overlay.
+ */
+export function* encodeOverlayParts(overlay: ReadonlyMap<number, Uint8Array>): Generator<Uint8Array, void, undefined> {
+	const blocks = overlayBlocks(overlay);
+	const count = new Uint8Array(4);
+	new DataView(count.buffer).setUint32(0, blocks.length, true);
+	yield count;
+	for (const [b, v] of blocks) {
+		const head = new Uint8Array(8);
+		new DataView(head.buffer).setBigUint64(0, (BigInt(b) << 1n) | (v === ZERO ? 1n : 0n), true);
+		yield head;
+		if (v !== ZERO) yield v;
+	}
+}
+
+/** encodeOverlayParts() concatenated into one array. */
+export function encodeOverlay(overlay: ReadonlyMap<number, Uint8Array>): Uint8Array {
+	const parts = [...encodeOverlayParts(overlay)];
+	const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+	let off = 0;
+	for (const part of parts) {
+		out.set(part, off);
+		off += part.length;
+	}
+	return out;
+}
+
+/** Parse encodeOverlay() bytes; the blocks are views of one copy of `bytes`. */
+export function decodeOverlay(bytes: Uint8Array): Map<number, Uint8Array> {
+	if (bytes.length < 4) throw new Error("invalid snapshot disk overlay");
+	const buf = new Uint8Array(bytes); // a copy with its own buffer, also from a Buffer view
+	const view = new DataView(buf.buffer);
+	const count = view.getUint32(0, true);
+	const out = new Map<number, Uint8Array>();
+	let off = 4, prev = -1;
+	for (let i = 0; i < count; i++) {
+		if (off + 8 > buf.length) throw new Error("truncated snapshot disk overlay");
+		const record = view.getBigUint64(off, true);
+		const b = Number(record >> 1n);
+		const end = off + 8 + (record & 1n ? 0 : BLOCK);
+		if (!Number.isSafeInteger(b) || b <= prev || end > buf.length) throw new Error("invalid block in snapshot disk overlay");
+		out.set(b, end === off + 8 ? ZERO : buf.subarray(off + 8, end));
+		prev = b;
+		off = end;
+	}
+	if (off !== buf.length) throw new Error("invalid snapshot disk overlay length");
+	return out;
+}
 
 /** A read-only disk image: the base of a CowDisk. */
 export interface DiskBase {
 	size: number;
 	/** Identifies the image's content (e.g. URL + size + ETag); a store refuses or drops an overlay saved for another one. */
 	identity?: string;
+	/** Check the base is still unchanged before capturing or restoring a forkable snapshot. */
+	snapshotIdentity?(): string;
 	/** The base reads as all zeros (ZeroBase): discarding a block deletes its record instead of storing zeros. */
 	zero?: boolean;
 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
@@ -926,13 +1007,13 @@ export class CowDisk implements BlockDevice {
 	#put(b: number, src: Uint8Array, at: number): void {
 		let blk = this.mem.get(b);
 		if (src.length === BLOCK) {
-			if (!blk || blk === ZERO || this.frozen.has(blk)) blk = new Uint8Array(BLOCK);
+			if (!blk || blk === ZERO || this.frozen.has(blk) || SHARED.has(blk)) blk = new Uint8Array(BLOCK);
 		} else if (blk === undefined) {
 			throw new Error("internal: partial put of a block not in memory");
 		} else if (blk === ZERO) {
 			blk = new Uint8Array(BLOCK);
-		} else if (this.frozen.has(blk)) {
-			blk = blk.slice(); // an in-flight save holds the old buffer
+		} else if (this.frozen.has(blk) || SHARED.has(blk)) {
+			blk = new Uint8Array(blk); // an in-flight save or a snapshot holds the old buffer (a copy, also for a Buffer)
 		}
 		blk.set(src, at);
 		this.mem.set(b, blk);
@@ -1056,6 +1137,64 @@ export class CowDisk implements BlockDevice {
 	}
 
 	// --- snapshots -----------------------------------------------------------
+
+	/** Identity of the base needed by a forkable snapshot. The overlay carries the writes. */
+	forkSnapshotState(): DiskSnapshotState {
+		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.base instanceof HttpBase && !this.base.validator) throw new Error("forkable snapshots need an HTTP base opened in strict mode with a validator");
+		const name = this.base.snapshotIdentity?.() ?? this.base.identity;
+		if (!name) throw new Error("its base image has no identity to check on restore");
+		return { name, identity: `fork base ${name} size=${this.size}`, gen: 0 };
+	}
+
+	/**
+	 * At the kernel's consistent point: share the overlay's blocks with the
+	 * snapshot instead of copying them. Only the block map is copied; each
+	 * buffer is marked shared, so the next write to its block, here or in a
+	 * fork, copies that one block first.
+	 */
+	forkSnapshotSeal(): { state: DiskSnapshotState; done: Promise<void> } {
+		const state = this.forkSnapshotState();
+		const overlay = new Map(this.mem);
+		for (const v of overlay.values()) if (v !== ZERO) SHARED.add(v);
+		return { state: { ...state, overlay }, done: Promise.resolve() };
+	}
+
+	/**
+	 * Check a snapshot's overlay against this disk without changing it: the
+	 * blocks to load with loadSnapshotOverlay(). A Buffer (Node) is copied
+	 * once, since its slice() would not copy. Throws on an invalid overlay.
+	 */
+	checkSnapshotOverlay(overlay: ReadonlyMap<number, Uint8Array>): Map<number, Uint8Array> {
+		if (!(overlay instanceof Map)) throw new Error("invalid snapshot disk overlay");
+		if (this.store) throw new Error("forkable snapshots require an in-memory CowDisk without a store");
+		if (this.busy.size) throw new Error("a write to the disk is in flight");
+		const blocks = new Map<number, Uint8Array>();
+		for (const [b, v] of overlay) {
+			if (!Number.isSafeInteger(b) || b < 0 || b * BLOCK >= this.size || !(v instanceof Uint8Array) || (v.length !== BLOCK && v.length !== 0))
+				throw new Error("invalid block in snapshot disk overlay");
+			blocks.set(b, !v.length ? ZERO : Object.getPrototypeOf(v) === Uint8Array.prototype ? v : new Uint8Array(v));
+		}
+		return blocks;
+	}
+
+	/**
+	 * Restore a snapshot's overlay into this disk, in place: its blocks become
+	 * the snapshot's, and writes it had before are dropped. The disk keeps its
+	 * options and stays the caller's object. It shares the buffers with the
+	 * snapshot until it writes their blocks, so the snapshot can be restored
+	 * again. `blocks` comes from checkSnapshotOverlay().
+	 */
+	loadSnapshotOverlay(blocks: ReadonlyMap<number, Uint8Array>): void {
+		this.mem.clear();
+		// As a fresh disk with these blocks: unwritten since the snapshot (a plain snapshot then sees only the blocks).
+		this.gen = 0;
+		this.#sealed = true;
+		for (const [b, blk] of blocks) {
+			if (blk !== ZERO) SHARED.add(blk);
+			this.mem.set(b, blk);
+		}
+	}
 
 	snapshotState(): DiskSnapshotState {
 		if (this.persistent) {

@@ -3520,6 +3520,7 @@ console.log(stdout.trim());
 		assert.ok(vm instanceof sdk.KernelInstance);
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
+		await assert.rejects(vm.snapshot({ forkDisks: true, stop: true }), /disk wda: forkable snapshots require an in-memory CowDisk/);
 		// /data/synced reaches the disk; /data/dirty stays in the page cache (writeback and commits slowed down).
 		vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
 			"echo synced-1 > /data/synced; sync; mount -o remount,commit=600 /data; echo dirty-2 > /data/dirty; echo ready-$((6*7))\n");
@@ -3544,6 +3545,51 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap2, disks: [disk()], log: () => {} }),
 			/snapshot: disk wda \(.*data\.img\) was written after the snapshot \(generation \d+, the snapshot has \d+\)/);
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap, disks: [disk()], log: () => {} }), /was written after the snapshot/);
+	});
+
+	for (const { worker, name } of MODES) test(`snapshot({ forkDisks }) restores three independent data disks (${name})`,
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-fork-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const kernel = await compileTestKernel();
+		const file = path.join(dir, "data.img");
+		await createImageFromKwsparse(file, bundledBoot(kernel).datadisk!);
+		const options: BootOptions = { kernel, worker, memoryMiB: 256, disks: [{ kind: "file", path: file, snapshot: true }], log: () => {} };
+		const source = await boot(t, options);
+		const put = async (vm: Instance, marker: string) => {
+			assert.equal((await vm.exec("sh", ["-c", "echo \"$1\" > /data/fork-marker && sync", "sh", marker])).exitCode, 0);
+		};
+		const get = async (vm: Instance) => (await vm.exec("cat", ["/data/fork-marker"])).stdout;
+		await put(source, "template");
+		let captured: Awaited<ReturnType<Instance["snapshot"]>>;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				captured = await source.snapshot({ forkDisks: true, dropCaches: true });
+				break;
+			} catch (e) {
+				// The exec response can arrive before the last vsock packets drain.
+				if (attempt >= 9 || !/vsock packets in flight/.test(String(e))) throw e;
+				await new Promise((r) => setTimeout(r, 20));
+			}
+		}
+		const snap = sdk.decodeSnapshot(sdk.encodeSnapshot(captured));
+		await put(source, "source");
+		const [first, second] = await Promise.all([
+			boot(t, { ...options, restore: snap }), boot(t, { ...options, restore: snap }),
+		]);
+		assert.deepEqual(await Promise.all([get(first), get(second)]), ["template\n", "template\n"]);
+		await Promise.all([put(first, "first"), put(second, "second")]);
+		const third = await boot(t, { ...options, restore: snap });
+		assert.deepEqual(await Promise.all([get(source), get(first), get(second), get(third)]), ["source\n", "first\n", "second\n", "template\n"]);
+		if (worker) return;
+		// A CowDisk the caller opened and passed in is the disk the restore writes to (not a copy).
+		const own = await sdk.openDisk(file, { snapshot: true });
+		assert.ok(own instanceof sdk.CowDisk);
+		const overlay = snap.disks[0]!.overlay!;
+		const fourth = await boot(t, { ...options, disks: [own], restore: snap });
+		assert.equal(await get(fourth), "template\n");
+		await put(fourth, "fourth");
+		assert.ok([...own.mem].some(([b, v]) => v !== overlay.get(b)), "the guest's write reached the caller's disk");
 	});
 
 	test("worker mode: snapshot() in the worker, resumed inline and in a worker (a 2 GiB memory is shared, not detached; transferRestore drops the caller's view)", async (t) => {

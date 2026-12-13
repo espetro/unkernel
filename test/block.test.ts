@@ -17,8 +17,10 @@ import { gzipSync } from "node:zlib";
 import { BaseDisk, BlockHost, CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { openHttpDiskBase } from "../js/core/devices.ts";
 import { DistroDisk } from "../js/core/distro.ts";
-import { restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
+import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, gzipBlob, gzipPartsTo, gzipStreamTo, isZeroBlock, readKwsparse, streamAsyncIterable } from "../js/core/kwsparse.ts";
+import { createKernel } from "../js/node.ts";
+
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse, openDistroDisk as openNodeDistroDisk, parseByteSize } from "../js/node/disk.ts";
@@ -105,6 +107,14 @@ async function until(done: () => boolean, what: string, timeout = 2000): Promise
 		await tick();
 	}
 }
+
+/** A restore's disk: a new CowDisk over `src`'s base, with the snapshot's overlay loaded in place. */
+function forkOf(src: CowDisk, overlay: ReadonlyMap<number, Uint8Array>): CowDisk {
+	const d = new CowDisk(src.base);
+	d.loadSnapshotOverlay(d.checkSnapshotOverlay(overlay));
+	return d;
+}
+
 
 async function rd(d: CowDisk, off: number, len: number): Promise<Uint8Array> {
 	const v = new Uint8Array(len);
@@ -852,6 +862,164 @@ test("snapshots: a CowDisk without a store can be in one only while unwritten, o
 	assert.throws(() => d.snapshotState(), /keeps its writes in memory only/);
 	assert.throws(() => d.snapshotSeal(), /keeps its writes in memory only/);
 	assert.throws(() => new CowDisk(new ZeroBase(8 * B)).snapshotState(), /no identity/);
+});
+
+test("snapshots: a fork preserves discarded blocks and partial writes while each overlay can change", async () => {
+	const base = Object.assign(new SparseBase(2 * B + 512, new Map([[0, fill(1)], [2, fill(2)]])), { identity: "base v1" });
+	const original = new CowDisk(base);
+	await original.discard(0, B);
+	await wr(original, 2 * B + 511, Uint8Array.of(3));
+	const { state } = original.forkSnapshotSeal();
+	const encoded = encodeSnapshot({ version: 1, fingerprint: "test", memory64: false, memory: new Uint8Array(65536),
+		monotonicMs: 0, consoleSize: 0, input: new Uint8Array(), disks: [state], devices: {} });
+	assert.throws(() => decodeSnapshot(encoded.subarray(0, -1)), /invalid disk overlay length/);
+	const saved = decodeSnapshot(encoded).disks[0]!;
+	await wr(original, 0, fill(4));
+	assert.equal(snapshotDiskMismatch([saved], [original]), null);
+	assert.match(snapshotDiskMismatch([saved], [new CowDisk(Object.assign(new ZeroBase(base.size), { identity: "base v2" }))])!, /is not the disk/);
+	const first = forkOf(original, saved.overlay!);
+	const second = forkOf(original, saved.overlay!);
+	await wr(first, 2 * B + 510, Uint8Array.of(5));
+	assert.deepEqual(await rd(first, 2 * B + 510, 2), Uint8Array.of(5, 3));
+	assert.deepEqual(await rd(second, 2 * B + 510, 2), Uint8Array.of(2, 3));
+	assert.deepEqual(await rd(second, 0, B), fill(0));
+	assert.deepEqual(await rd(original, 0, B), fill(4));
+	const third = forkOf(original, saved.overlay!);
+	assert.deepEqual(await rd(third, 2 * B + 510, 2), Uint8Array.of(2, 3));
+});
+
+test("snapshots: a fork shares the frozen blocks; a write copies only its block, in the source and in each fork", async () => {
+	const base = Object.assign(new SparseBase(4 * B, new Map([[1, fill(1)]])), { identity: "base v1" });
+	const source = new CowDisk(base);
+	await wr(source, 0, fill(7));
+	await wr(source, B + 10, Uint8Array.of(9));
+	const { state } = source.forkSnapshotSeal();
+	const overlay = state.overlay!;
+	assert.deepEqual([...overlay.keys()], [0, 1]);
+	// No data was copied: the snapshot holds the source's own buffers.
+	assert.equal(overlay.get(0), source.mem.get(0));
+	// The source writes on; the snapshot keeps the content at the seal.
+	await wr(source, 10, Uint8Array.of(42));
+	assert.notEqual(source.mem.get(0), overlay.get(0));
+	assert.equal(overlay.get(0)![10], 7);
+	const first = forkOf(source, overlay), second = forkOf(source, overlay);
+	assert.equal(first.mem.get(1), overlay.get(1));
+	assert.equal(second.mem.get(1), overlay.get(1));
+	await wr(first, B + 10, Uint8Array.of(5));
+	assert.notEqual(first.mem.get(1), overlay.get(1));
+	assert.equal(second.mem.get(1), overlay.get(1));
+	assert.deepEqual(await rd(first, B + 9, 3), Uint8Array.of(1, 5, 1));
+	assert.deepEqual(await rd(second, B + 9, 3), Uint8Array.of(1, 9, 1));
+	assert.deepEqual(await rd(second, 10, 1), Uint8Array.of(7));
+	assert.deepEqual(await rd(source, 10, 1), Uint8Array.of(42));
+	// A posted snapshot (structured clone) has its own buffers and forks the same way.
+	const cloned = forkOf(source, structuredClone(overlay));
+	assert.notEqual(cloned.mem.get(1), overlay.get(1));
+	await wr(cloned, B + 10, Uint8Array.of(6));
+	assert.deepEqual(await rd(cloned, B + 9, 3), Uint8Array.of(1, 6, 1));
+	assert.deepEqual(await rd(second, B + 9, 3), Uint8Array.of(1, 9, 1));
+	assert.throws(() => source.checkSnapshotOverlay(new Map([[4, fill(1)]])), /invalid block/);
+	assert.throws(() => source.checkSnapshotOverlay(new Map([[0, new Uint8Array(5)]])), /invalid block/);
+});
+
+test("snapshots: a restore loads the overlay into the given disk in place, dropping its own writes, and leaves the snapshot reusable", async () => {
+	const logs: string[] = [];
+	const disk = new CowDisk(Object.assign(new ZeroBase(4 * B), { identity: "zero v1" }), { log: (m) => logs.push(m) });
+	await wr(disk, 0, fill(5));
+	const { state } = disk.forkSnapshotSeal();
+	const overlay = state.overlay!;
+	await wr(disk, 0, fill(6));
+	await wr(disk, 2 * B, fill(8));
+	const mem = disk.mem, log = disk.log;
+	disk.loadSnapshotOverlay(disk.checkSnapshotOverlay(overlay));
+	assert.equal(disk.mem, mem, "the same block map, so handles to the disk stay current");
+	assert.equal(disk.log, log, "its options are kept");
+	assert.equal(disk.mem.get(0), overlay.get(0), "the blocks are shared, not copied");
+	assert.deepEqual(await rd(disk, 0, B), fill(5));
+	assert.deepEqual(await rd(disk, 2 * B, B), fill(0), "a write made after the snapshot is dropped");
+	await wr(disk, 3, Uint8Array.of(9));
+	assert.deepEqual(overlay.get(0), fill(5), "a write after the restore copies its block");
+	disk.loadSnapshotOverlay(disk.checkSnapshotOverlay(overlay));
+	assert.deepEqual(await rd(disk, 0, B), fill(5), "the snapshot restores again");
+	// A bad overlay is refused before the disk changes.
+	await wr(disk, 0, fill(7));
+	assert.throws(() => disk.checkSnapshotOverlay(new Map([[0, fill(1)], [9, fill(1)]])), /invalid block/);
+	assert.deepEqual(await rd(disk, 0, B), fill(7));
+	// An empty overlay leaves the disk as unwritten as a new one, so a plain snapshot works again.
+	const empty = new CowDisk(disk.base).forkSnapshotSeal().state.overlay!;
+	disk.loadSnapshotOverlay(disk.checkSnapshotOverlay(empty));
+	assert.equal(disk.gen, 0);
+	assert.doesNotThrow(() => disk.snapshotSeal());
+});
+
+/** A wasm module with just the exports a restore checks, to reach the disk part of Kernel.boot() without a kernel build. */
+function stubKernelModule(): WebAssembly.Module {
+	const str = (t: string) => [t.length, ...Buffer.from(t)];
+	const section = (id: number, bytes: number[]) => [id, bytes.length, ...bytes];
+	return new WebAssembly.Module(Uint8Array.from([
+		0, 97, 115, 109, 1, 0, 0, 0,
+		...section(1, [1, 0x60, 0, 0]),
+		...section(2, [1, ...str("env"), ...str("memory"), 2, 0, 1]),
+		...section(3, [1, 0]),
+		...section(6, [1, 0x7f, 0, 0x41, 0, 0x0b]),
+		...section(7, [3, ...str("wasm_host_irqs"), 3, 0, ...str("ret_from_fork"), 0, 0, ...str("kw_resume"), 0, 0]),
+		...section(10, [1, 2, 0, 0x0b]),
+	]));
+}
+
+test("snapshots: a refused restore leaves the caller's CowDisks as they were, and one disk object cannot take two overlays", async () => {
+	const base = Object.assign(new ZeroBase(2 * B), { identity: "zero v1" });
+	const sealed = async (byte: number) => { const d = new CowDisk(base); await wr(d, 0, fill(byte)); return d.forkSnapshotSeal().state; };
+	const [a, b] = [await sealed(5), await sealed(7)];
+	const restore = (disks: CowDisk[], states: DiskSnapshotState[], fingerprint: string, more: object = {}) => createKernel({
+		kernel: stubKernelModule(), disks, vsock: false, log: () => {}, ...more,
+		restore: { version: 1, cpus: 1, devices: {}, memory: new Uint8Array(65536), memory64: false, fingerprint, disks: states, input: new Uint8Array(0), monotonicMs: 0, consoleSize: null } as never,
+	});
+	const own = new CowDisk(base);
+	await wr(own, B, fill(9));
+	await assert.rejects(restore([own], [a], "another kernel"), /saved by another kernel build/);
+	assert.deepEqual(await rd(own, B, B), fill(9), "the disk keeps its writes");
+	assert.equal(own.mem.get(0), undefined);
+	// Aborted while instantiating, before the guest starts.
+	const ac = new AbortController();
+	await assert.rejects(restore([own], [a], "", { signal: ac.signal, onProgress: (p: { stage: string }) => { if (p.stage === "instantiate") ac.abort(); } }), /aborted/);
+	assert.deepEqual(await rd(own, B, B), fill(9), "an aborted restore leaves the disk as it was");
+	const twice = new CowDisk(base);
+	await assert.rejects(restore([twice, twice], [a, b], ""), /wdb: the same CowDisk is given for another disk/);
+	assert.equal(twice.mem.size, 0);
+});
+
+test("snapshots: decodeSnapshot refuses an overlay whose records do not match its length", () => {
+	const disk = new CowDisk(Object.assign(new ZeroBase(4 * B), { identity: "zero v1" }));
+	disk.mem.set(0, fill(3));
+	const { state } = disk.forkSnapshotSeal();
+	const snap = { version: 1 as const, fingerprint: "test", memory64: false, memory: new Uint8Array(65536),
+		monotonicMs: 0, consoleSize: 0, input: new Uint8Array(), disks: [state], devices: {} };
+	const bytes = encodeSnapshot(snap);
+	const at = bytes.length - (4 + 8 + B);
+	assert.equal(new DataView(bytes.buffer).getUint32(at, true), 1);
+	const bad = bytes.slice();
+	new DataView(bad.buffer).setUint32(at, 2, true);
+	assert.throws(() => decodeSnapshot(bad), /truncated snapshot disk overlay/);
+	assert.deepEqual(decodeSnapshot(bytes).disks[0]!.overlay!.get(0), fill(3));
+});
+
+test("snapshots: a fork overlay read from a Node Buffer decodes, and a fork write never reaches the shared Buffer", async () => {
+	const disk = new CowDisk(Object.assign(new ZeroBase(4 * B), { identity: "zero v1" }));
+	disk.mem.set(1, fill(7));
+	const { state } = disk.forkSnapshotSeal();
+	const bytes = encodeSnapshot({ version: 1, fingerprint: "test", memory64: false, memory: new Uint8Array(65536),
+		monotonicMs: 0, consoleSize: 0, input: new Uint8Array(), disks: [state], devices: {} });
+	// readFile() gives a Buffer, often a view into a larger pool.
+	const file = Buffer.concat([Buffer.alloc(24), Buffer.from(bytes)]).subarray(24);
+	assert.deepEqual(decodeSnapshot(file).disks[0]!.overlay!.get(1), fill(7));
+	const shared = Buffer.from(fill(7));
+	const overlay = new Map([[1, shared as Uint8Array]]);
+	const first = forkOf(disk, overlay), second = forkOf(disk, overlay);
+	await wr(first, B + 3, Uint8Array.of(42));
+	assert.equal(shared[3], 7);
+	assert.deepEqual(await rd(second, B + 3, 1), Uint8Array.of(7));
+	assert.deepEqual(await rd(first, B + 3, 1), Uint8Array.of(42));
 });
 
 test("snapshots: snapshotDiskMismatch names the disk that is missing, extra, another one, or written since", () => {

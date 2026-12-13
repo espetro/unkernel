@@ -10,9 +10,10 @@ import { coreDevices, extendDevices, type DeviceContext, type DeviceRegistry, ty
 import { CowDisk } from "../core/block.ts";
 import { HttpChunkStoreBackend, type HttpChunkStoreFetch } from "../core/chunk-store-http.ts";
 import { SigV4RequestSigner, sigV4Fetch, type SigV4SignerOptions } from "../core/sigv4.ts";
-import { FileBase, FileDisk } from "./disk.ts";
+import { FileCowDisk, FileDisk } from "./disk.ts";
 import { openFileGenerationDataDisk } from "./generation-disk.ts";
 import { bundledBoot } from "../core/kernel.ts";
+
 import { directBackend } from "./net.ts";
 
 function invalidChunkStore(message: string): Error {
@@ -246,7 +247,7 @@ export function fileGenerationChunkStoreOptions(spec: FileGenerationChunkStoreSp
 export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 	disks: {
 		file: (spec: FileDiskSpec, ctx: DeviceContext) =>
-			spec.snapshot && !spec.readOnly ? new CowDisk(new FileBase(spec.path), { log: ctx.log }) : new FileDisk(spec.path, { readOnly: spec.readOnly }),
+			spec.snapshot && !spec.readOnly ? new FileCowDisk(spec.path, ctx.log) : new FileDisk(spec.path, { readOnly: spec.readOnly }),
 		async "file-generations"(spec: FileGenerationDiskSpec, ctx: DeviceContext) {
 			const template = spec.template === "bundled" ? bundledBoot(ctx.module).datadisk : spec.template;
 			if (!template) throw new Error("no template (the kernel has no unkernel.datadisk section)");
@@ -264,6 +265,7 @@ export const nodeDevices: DeviceRegistry = extendDevices(coreDevices, {
 			(opened.disk as CowDisk & { close?: () => Promise<void> }).close = opened.close;
 			return opened.disk;
 		},
+
 	},
 	backends: {
 		direct: () => directBackend(),
