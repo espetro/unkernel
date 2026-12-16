@@ -8,6 +8,7 @@
 // benchmark, not a CI test: first use of Alpine's curl shim needs network access.
 //
 //   node test/curl-runtime-bench.ts [--runs N] [--https URL]
+//   UNKERNEL_TEST_KERNEL=path ... another bundle
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
@@ -137,6 +138,7 @@ console.log(`date: ${new Date().toISOString().slice(0, 10)}; host curl ${hostCur
 
 const http = await startServer();
 const vm = await createKernel({
+	...(process.env.UNKERNEL_TEST_KERNEL ? { kernel: path.resolve(process.env.UNKERNEL_TEST_KERNEL) } : {}),
 	distro,
 	net: { kind: "net", backend: { kind: "direct" }, hostLoopback: true },
 	log: () => {},
