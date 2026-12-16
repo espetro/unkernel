@@ -53,7 +53,7 @@ static int write_all(int fd, const void *buf, size_t len)
  * clock_gettime() per 32-bit output word, then one 512-byte write and one
  * sched_yield(). It is not umkaos code; it preserves the syscall/transport
  * shape so host-wall measurements can separate compute from stdout cost. */
-static int umshape(unsigned long n, int nullout, unsigned long *out)
+static int umshape(unsigned long n, int nullout, volatile unsigned long *out)
 {
 	uint32_t block[128];
 	struct timespec ts;
