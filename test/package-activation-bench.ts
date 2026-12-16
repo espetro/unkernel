@@ -9,6 +9,7 @@
 //   node test/package-activation-bench.ts
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -136,7 +137,10 @@ const largestFiles = [...cache.values()]
 	.slice(0, 8)
 	.map((value) => ({ file: value.file, miB: mib(value.bytes), gzipMiB: mib(value.gzipBytes), brotliMiB: mib(value.brotliBytes) }));
 
+const kernelSha256 = createHash("sha256").update(readFileSync(path.join(dist, "unkernel.wasm"))).digest("hex");
+
 console.log(JSON.stringify({
+	kernelSha256,
 	note: "compressed sizes are per-file sums with brotli quality 9, not an npm tarball measurement; browser first-boot excludes dynamic GL/Vulkan assets",
 	profiles: printable,
 	largestFiles,
