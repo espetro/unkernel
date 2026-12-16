@@ -4,7 +4,7 @@
 // user experience costs before any host-accelerated runtime exists. This is a
 // manual benchmark, not a CI test: the first guest run intentionally uses the
 // Alpine kw shim and therefore needs network access for its one-time Node.js
-// download.
+// download. Set UNKERNEL_TEST_KERNEL to compare a locally built kernel.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -117,6 +117,7 @@ console.log("node-runtime baseline (stock emulated guest Node.js)");
 console.log(`date: ${new Date().toISOString().slice(0, 10)}; host node ${process.version}; host cpus ${hostCpus().length}; memory ${(totalmem() / 1024 ** 3).toFixed(1)} GiB; runs ${runs}`);
 
 const vm = await createKernel({
+	kernel: process.env.UNKERNEL_TEST_KERNEL,
 	distro,
 	net: { kind: "net", backend: { kind: "direct" }, hostLoopback: true },
 	log: () => {},
