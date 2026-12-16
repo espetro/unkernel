@@ -18,6 +18,13 @@ code, not emulated, so programs get Linux's own behavior down to the edge
 cases. Only user programs are emulated: unmodified aarch64 (arm64) Linux
 binaries, so Alpine and Debian packages run as they are.
 
+Despite the name, unkernel is not a
+[unikernel](https://mort.io/publications/pdf/asplos13-unikernels.pdf) in
+the library-operating-system sense: it does not statically link one
+application with specialized OS code. It is the general-purpose Linux
+kernel compiled to WebAssembly, booting unmodified multi-process Linux
+userlands.
+
 [Open a page](#-try-it-in-the-browser) and you have a Linux machine with a
 shell, a package manager, a persistent disk, internet access, and a screen
 with sound. It runs entirely on your device, with nothing to install and no
