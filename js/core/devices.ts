@@ -39,6 +39,8 @@ import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
 import { wispBackend } from "./net-wisp.ts";
+import { declarativePolicyBackend } from "./net-policy-declarative.ts";
+import type { NetPolicyAuditEvent, NetPolicySpec } from "./net-policy-spec.ts";
 
 /** The spec format. A spec may carry `v`; a factory refuses other versions. */
 export const DEVICE_SPEC_VERSION = 1;
@@ -114,6 +116,13 @@ export interface NetSpec extends SpecCommon {
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
+	/**
+	 * A serializable declarative egress policy (net-policy-spec.ts), enforced
+	 * next to the backend in inline and worker modes. Policy is host
+	 * configuration: it is not snapshot state. Audit events go to
+	 * CreateKernelOptions.onNetPolicyAudit.
+	 */
+	policy?: NetPolicySpec;
 	mtu?: number;
 	mac?: string;
 	/**
@@ -173,6 +182,8 @@ export interface DeviceContext {
 	log: (msg: string) => void;
 	/** A save of disk `index` failed (e.g. QuotaExceededError); the guest sees EIO for that flush. */
 	onDiskError: (index: number, error: unknown) => void;
+	/** A declarative network policy emitted a structured audit event. */
+	onNetPolicyAudit?: (event: NetPolicyAuditEvent) => void;
 	/** The disk's index in the specs (-1: the distro image). */
 	index: number;
 }
@@ -280,7 +291,8 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
-		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		let backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
+		if (spec.policy) backend = declarativePolicyBackend(backend, spec.policy, { log: ctx.log, audit: ctx.onNetPolicyAudit });
 		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
