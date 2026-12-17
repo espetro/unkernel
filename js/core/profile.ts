@@ -710,9 +710,11 @@ function symbolAt(e: ElfSyms, off: number): string | undefined {
 	if (at < 0) return undefined;
 	const delta = va - e.addrs[at]!;
 	const size = e.sizes[at]!;
-	// Far past a sized symbol (a stripped file's local code): no name.
-	if (size && delta - size > 0x10000) return undefined;
-	return `${e.names[at]}+0x${delta.toString(16)}${size && delta >= size ? "?" : ""}`;
+	// Far past a sized symbol (a stripped file's local code), or far past a
+	// zero-sized assembly stub: no name.
+	if (size ? delta - size > 0x10000 : delta > 0x10000) return undefined;
+	const uncertain = size ? delta >= size : delta !== 0;
+	return `${e.names[at]}+0x${delta.toString(16)}${uncertain ? "?" : ""}`;
 }
 
 /**
