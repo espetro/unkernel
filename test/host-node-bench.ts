@@ -3,7 +3,8 @@
 // Manual comparison for upstream #233: the stock emulated guest Node.js,
 // the hostNodeCommand escape hatch, direct host Node.js and the guest
 // process baseline. Not a CI test: the first stock guest run needs network
-// access for the kw shim's one-time Node.js download.
+// access for the kw shim's one-time Node.js download. UNKERNEL_TEST_KERNEL
+// and UNKERNEL_TEST_DISTRO select the exact artifacts under test.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { createKernel, hostNodeCommand, nodeFs } from "../js/node.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const distro = path.resolve(process.env.UNKERNEL_TEST_DISTRO ?? path.join(root, "vendor/build/distro/alpine.erofs"));
 const runs = Number(process.env.BENCH_RUNS ?? 5);
 if (!Number.isInteger(runs) || runs < 1) throw new Error("BENCH_RUNS must be a positive integer");
@@ -77,8 +79,10 @@ function report(name: string, host: Run[], accelerated: Run[], stock: Run[]): vo
 const workspace = await mkdtemp(path.join(tmpdir(), "unkernel-host-node-bench-"));
 console.log("host-node comparison (stock emulated guest Node.js versus explicit host acceleration)");
 console.log(`date: ${new Date().toISOString().slice(0, 10)}; host node ${process.version}; host cpus ${hostCpus().length}; memory ${(totalmem() / 1024 ** 3).toFixed(1)} GiB; runs ${runs}`);
+console.log(`kernel: ${kernel ?? "bundled"}; distro: ${distro}`);
 try {
 	const vm = await createKernel({
+		kernel,
 		distro,
 		net: { kind: "net", backend: { kind: "direct" }, hostLoopback: true },
 		mounts: { "/workspace": nodeFs(workspace) },
