@@ -51,6 +51,22 @@
   Wasm page to the minimum of `env.memory` (170 to 171), and 120-180 KiB
   of RAM after boot at 512 MiB to 2 GiB (2026-11-28, LLVM 22.1.8 and
   Binaryen 133).
+- k3s's NetworkPolicy controller and the portmap CNI plugin's hostPort
+  rules, in `kw_smp.config` only: ipset hash:ip/hash:net, the set,
+  physdev and multiport matches, NFLOG with its netlink logger, and the
+  legacy iptables filter, nat and mangle tables with the xt limit match.
+  The legacy tables are there because k3s's bundled iptables detection
+  chooses legacy on Alpine, kube-proxy uses nat and mangle, and
+  kube-router's iptables backend logs through NFLOG. The SMP
+  `vmlinux32.wasm` grows 122,914 bytes (10,780,169 to 10,903,083), 35,961
+  bytes with `gzip -n -9` (3,411,763 to 3,447,724), with no new imports,
+  8 KiB less memory available after boot at 2 GiB, and a 4 ms longer
+  median guest time to `/init` across three 2-CPU boots (56.2 to 60.1
+  ms; wall time unchanged at about 3.4 s). Alpine 3.24's ipset,
+  iptables-nft `set` match and iptables-legacy chain, set, multiport,
+  NFLOG, physdev, nat and mangle probes all succeed; the kernel without
+  the fragment reports the missing ipset/xt_set/legacy-table support
+  (2026-12-17, LLVM 22.1.8 and Binaryen 133).
 - OVERLAY_FS without optional features (data-disk.md; +116 KiB, 43 KiB
   gzip), the devices (devices.md), 9p (devices.md).
 - kwvirtio with DRM, DRM_VIRTIO_GPU and DRM_VIRTIO_GPU_KMS (devices.md),
