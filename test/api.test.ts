@@ -2671,6 +2671,27 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { restore: snap, log: () => {} }), /snapshot: the snapshot has no vsock device, but this machine is given one/);
 	});
 
+	test("snapshot() restored twice reseeds the guest random generator", async (t) => {
+		const randomCommand = "echo R$(dd if=/dev/urandom bs=16 count=1 2>/dev/null | od -An -tx1 -v | tr -d '[:space:]')E\n";
+		const readRandom = async (vmx: Instance) => {
+			const out = screen(vmx);
+			vmx.write(randomCommand);
+			await out.waitFor(/R[0-9a-f]{32}E/);
+			return out.s.text.match(/R([0-9a-f]{32})E/)![1]!;
+		};
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		vm.write(randomCommand);
+		await a.waitFor(/R[0-9a-f]{32}E/);
+		const snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
+
+		const vm2 = await boot(t, { vsock: false, restore: snap, log: () => {} });
+		const vm3 = await boot(t, { vsock: false, restore: snap, log: () => {} });
+		const [first, second] = await Promise.all([readRandom(vm2), readRandom(vm3)]);
+		assert.notEqual(first, second);
+	});
+
 	test("snapshot() asked for as soon as createKernel() resolves, while the kernel boots, settles; the guest and its restore boot on", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {} });
 		const a = screen(vm);
