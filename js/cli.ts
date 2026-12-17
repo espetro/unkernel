@@ -182,7 +182,7 @@ signature. Environment variable names and credential-file paths, not secret
 values, cross the worker boundary.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
-default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
+default: --no-net disables it, --net-mtu N sets the device MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-policy FILE reads a declarative L4/DNS egress policy JSON document
 (js/core/net-policy-spec.ts); policy-load, denied and error audit events are logged.

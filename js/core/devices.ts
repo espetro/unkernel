@@ -40,6 +40,7 @@ import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { NetStack, type NetBackend, type NetTunnel, type NetUdpSpec } from "./net.ts";
 import { offlineBackend } from "./net-offline.ts";
+import type { NetDeviceFeatures } from "./kernel.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
@@ -208,7 +209,10 @@ export interface NetSpec extends SpecCommon {
 	 * CreateKernelOptions.onNetPolicyAudit.
 	 */
 	policy?: NetPolicySpec;
+	/** MTU of the device and advertised by DHCP (option 26), default 1500. */
 	mtu?: number;
+	/** kwnet offload features the host network can carry; absent members default to true. */
+	features?: NetDeviceFeatures;
 	mac?: string;
 	/**
 	 * Join a tailnet: the guest reaches its peers (100.64.0.0/10, and with
@@ -391,7 +395,7 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 		let backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
 		if (spec.policy) backend = declarativePolicyBackend(backend, spec.policy, { log: ctx.log, audit: ctx.onNetPolicyAudit });
 		const udp = spec.backend.kind === "direct" || spec.backend.kind === "wisp" ? spec.backend.udp : undefined;
-		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, udp, log: ctx.log });
+		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, features: spec.features, mac: spec.mac, udp, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);

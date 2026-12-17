@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import dgram from "node:dgram";
+import { encodeNetInit } from "../js/core/kernel.ts";
 import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
 import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
@@ -19,6 +20,14 @@ import { buildNet, coreDevices, type DeviceRegistry } from "../js/core/devices.t
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
+
+test("kwnet init encodes MTU and offload features compatibly", () => {
+	const send = () => {};
+	assert.equal(encodeNetInit({ send }), 0x400f0000n, "all current offloads on, no MTU override");
+	assert.equal(encodeNetInit({ send, mtu: 1400 }), 0x400f0578n);
+	assert.equal(encodeNetInit({ send, mtu: 1400, features: { tso: false, rxChecksum: false } }), 0x40030578n);
+	assert.equal(encodeNetInit({ send, features: { sg: false, txChecksum: false, tso: false, rxChecksum: false } }), 0x40000000n);
+});
 
 test("Internet checksum covers short and full-size packets at an odd offset", () => {
 	const bytes = Uint8Array.from({ length: 65537 }, (_, i) => (i * 73 + (i >>> 8)) & 255);

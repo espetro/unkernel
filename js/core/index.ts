@@ -3,7 +3,7 @@
 // The universal part of the SDK, re-exported by both entries (node.ts, web.ts).
 
 export { IRQ_SYNC, Kernel, bundledBoot, bundledBootBytes, moduleIsMemory64, moduleIsMemory64Bytes } from "./kernel.ts";
-export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetDevice } from "./kernel.ts";
+export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetDevice, NetDeviceFeatures } from "./kernel.ts";
 export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SNAPSHOT_DIGEST_ALGORITHM, SnapshotCommitError, SnapshotIntegrityError, decodeSnapshot, decodeSnapshotParts, decodeSnapshotVerified, encodeSnapshot, encodeSnapshotParts, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDigest, snapshotDiskMismatch, validSnapshotDigest } from "./snapshot.ts";
 export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotDecodeOptions, SnapshotHoldDecision, SnapshotOptions, SnapshotPartSource } from "./snapshot.ts";
 export { SNAPSHOT_PROVENANCE_SCHEMA_VERSION, SnapshotProvenanceError, createSnapshotProvenance, snapshotProvenanceMismatch, validateSnapshotProvenance } from "./snapshot-provenance.ts";
