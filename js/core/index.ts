@@ -4,8 +4,10 @@
 
 export { IRQ_SYNC, Kernel, bundledBoot, moduleIsMemory64 } from "./kernel.ts";
 export type { BootStage, ExitKind, ExitResult, KernelConfig, KernelStats, MemoryStage, NetDevice } from "./kernel.ts";
-export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, decodeSnapshot, decodeSnapshotParts, encodeSnapshot, encodeSnapshotParts, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch } from "./snapshot.ts";
-export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotHoldDecision, SnapshotOptions, SnapshotPartSource } from "./snapshot.ts";
+export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SNAPSHOT_DIGEST_ALGORITHM, SnapshotCommitError, SnapshotIntegrityError, decodeSnapshot, decodeSnapshotParts, decodeSnapshotVerified, encodeSnapshot, encodeSnapshotParts, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDigest, snapshotDiskMismatch, validSnapshotDigest } from "./snapshot.ts";
+export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotDecodeOptions, SnapshotHoldDecision, SnapshotOptions, SnapshotPartSource } from "./snapshot.ts";
+export { SNAPSHOT_PROVENANCE_SCHEMA_VERSION, SnapshotProvenanceError, createSnapshotProvenance, snapshotProvenanceMismatch, validateSnapshotProvenance } from "./snapshot-provenance.ts";
+export type { SnapshotProvenance } from "./snapshot-provenance.ts";
 export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";
 export type { BlockDevice, BlockStats, CowDiskOptions, CowDiskStats, DiskBase, DiskSnapshotState, DistroHeader, HttpBaseOptions, HttpBaseStats, MaybePromise, OverlayStore, StoreIndex } from "./block.ts";
 export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
