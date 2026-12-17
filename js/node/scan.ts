@@ -811,15 +811,14 @@ export async function scanWorkload(inputPath: string, opts: ScanOptions = {}): P
 		const gzip = prefix.byteLength > 2 && prefix[0] === 0x1f && prefix[1] === 0x8b;
 		if (archiveCandidate(inputPath, prefix)) {
 			await scanImageArchive(inputPath, gzip, facts);
+		} else if (path.basename(inputPath) === "Dockerfile" || path.basename(inputPath) === "Containerfile") {
+			facts.forms.add("containerfile");
+			await scanContainerfile([inputPath], facts, maxBytes);
 		} else {
 			const data = await readLimited(inputPath, facts, maxBytes);
 			if (data) {
 				scanElf(data, facts);
 				if (!facts.forms.has("elf")) scanWasm(data, facts);
-				if (!facts.forms.has("elf") && !facts.forms.has("wasm") && (path.basename(inputPath) === "Dockerfile" || path.basename(inputPath) === "Containerfile")) {
-					facts.forms.add("containerfile");
-					await scanContainerfile([inputPath], facts, maxBytes);
-				}
 			}
 		}
 	} else if (st.isDirectory()) {
