@@ -5,10 +5,11 @@
 // bytes to its real destination, but does not allocate/copy them into one
 // contiguous output first.
 //
-//   node test/snapshot-stream-bench.ts [--quick]   (--expose-gc for steadier allocation deltas)
+//   node test/snapshot-stream-bench.ts [--quick] [--overlay]   (--expose-gc for steadier allocation deltas)
 import { decodeSnapshot, decodeSnapshotParts, encodeSnapshot, encodeSnapshotParts, type KernelSnapshot } from "../js/core/snapshot.ts";
 
 const quick = process.argv.includes("--quick");
+const withOverlay = process.argv.includes("--overlay");
 const SIZE = (quick ? 64 : 256) << 20;
 const ROUNDS = quick ? 1 : 3;
 const CHUNK = 65536;
@@ -42,7 +43,16 @@ function split(bytes: Uint8Array, n: number): Uint8Array[] {
 }
 
 const snap = fixture();
-console.log(`${SIZE >> 20} MiB snapshot memory, every 64 KiB chunk non-zero, ${ROUNDS} round(s), ${new Date().toISOString().slice(0, 10)}`);
+if (withOverlay) {
+	const blocks = new Map<number, Uint8Array>();
+	for (let b = 0; b < SIZE / 4 / 4096; b++) {
+		const block = new Uint8Array(4096);
+		block[13] = 1 + (b & 127);
+		blocks.set(b, block);
+	}
+	snap.disks = [{ name: "bench-disk", identity: "bench-disk-id", gen: 1, overlay: blocks }];
+}
+console.log(`${SIZE >> 20} MiB snapshot memory${withOverlay ? ` plus a ${SIZE / 4 >> 20} MiB fork-disk overlay` : ""}, every 64 KiB chunk non-zero, ${ROUNDS} round(s), ${new Date().toISOString().slice(0, 10)}`);
 
 const contiguousEncode: number[] = [];
 const contiguousAlloc: number[] = [];
