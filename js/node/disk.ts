@@ -177,7 +177,7 @@ export class FileDisk implements BlockDevice {
 			setTimeout(() => {
 				this.flushes.done(seq);
 			}, 0);
-		});
+		}, () => {});
 		this.#pendingFlushes.add(pending);
 		const clear = () => { this.#pendingFlushes.delete(pending); };
 		pending.then(clear, clear);
