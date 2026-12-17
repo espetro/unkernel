@@ -52,6 +52,7 @@ export function createMcpCheckpointFileStore(dir: string): McpCheckpointStore {
 					signal.throwIfAborted();
 				} catch (error) {
 					await rm(file, { force: true }).catch(() => {});
+					await syncDirectory(dir).catch(() => {});
 					throw error;
 				}
 			} catch (error) {
