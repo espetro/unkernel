@@ -119,7 +119,8 @@ export function hostNodeCommand(options: HostNodeCommandOptions): HostCommand {
 			...(options.env ?? {}),
 			PWD: cwd,
 		};
-		const child = spawn(node, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+		const detached = process.platform !== "win32";
+		const child = spawn(node, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached });
 		child.stdin.on("error", () => {}); // EPIPE is normal when the program does not read all of stdin.
 		const cancelInput = pipeGuestInput(ctx, child.stdin);
 		const exit = new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
@@ -134,10 +135,22 @@ export function hostNodeCommand(options: HostNodeCommandOptions): HostCommand {
 			child.kill("SIGTERM");
 		});
 		let killTimer: NodeJS.Timeout | undefined;
+		const terminate = (signal: NodeJS.Signals) => {
+			// POSIX: while the leader is known to be running, it is a
+			// process-group leader so an abort can stop helper processes it
+			// spawned as well. Do not signal the group after the leader exits:
+			// its pid may already have been reused by an unrelated process.
+			if (detached && child.exitCode === null && child.signalCode === null && child.pid !== undefined) {
+				try {
+					process.kill(-child.pid, signal);
+					return;
+				} catch { /* fall through to the direct child */ }
+			}
+			child.kill(signal);
+		};
 		const abort = () => {
-			if (child.exitCode !== null || child.signalCode !== null) return;
-			child.kill("SIGTERM");
-			killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+			terminate("SIGTERM");
+			killTimer = setTimeout(() => terminate("SIGKILL"), 2000);
 			killTimer.unref();
 		};
 		ctx.signal.addEventListener("abort", abort, { once: true });
@@ -149,7 +162,7 @@ export function hostNodeCommand(options: HostNodeCommandOptions): HostCommand {
 		} finally {
 			if (killTimer) clearTimeout(killTimer);
 			ctx.signal.removeEventListener("abort", abort);
-			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			if (child.exitCode === null && child.signalCode === null) terminate("SIGKILL");
 		}
 	};
 }
