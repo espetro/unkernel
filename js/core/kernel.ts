@@ -104,6 +104,18 @@ export interface ExitResult {
 	error?: unknown;
 }
 
+/** kwnet offload features a host network can carry (NetDevice.features). Every one defaults to true. */
+export interface NetDeviceFeatures {
+	/** Scatter-gather TX (NETIF_F_SG). */
+	sg?: boolean;
+	/** TX checksum offload (NETIF_F_HW_CSUM). */
+	txChecksum?: boolean;
+	/** TCP segmentation offload (NETIF_F_TSO). */
+	tso?: boolean;
+	/** RX checksum validation by the host (NETIF_F_RXCSUM). */
+	rxChecksum?: boolean;
+}
+
 /**
  * The host side of the kwnet device, e.g. a NetStack (net.ts). Frames for
  * the guest go through Kernel.receiveFrame().
@@ -111,6 +123,10 @@ export interface ExitResult {
 export interface NetDevice {
 	/** The guest's MAC address (6 bytes). */
 	mac?: Uint8Array;
+	/** The network device's initial MTU, default 1500 (clamped by the kernel). */
+	mtu?: number;
+	/** Offload features the host can carry; absent or each absent member means true. */
+	features?: NetDeviceFeatures;
 	/** Called once when the guest's driver initialises. */
 	attach?(kernel: Kernel): void;
 	/** An Ethernet frame from the guest. */
@@ -299,6 +315,27 @@ function moduleFeature(module: WebAssembly.Module, feature: string): boolean | u
 		if (name === feature) return prefix !== "-";
 	}
 	return false;
+}
+
+const KWNET_INIT_CAPS = 1 << 30;
+const KWNET_INIT_SG = 1 << 16;
+const KWNET_INIT_HW_CSUM = 1 << 17;
+const KWNET_INIT_TSO = 1 << 18;
+const KWNET_INIT_RXCSUM = 1 << 19;
+
+/** wasm_driver_net_init's feature/MTU word for a host network (drivers/net/kwnet.c). */
+export function encodeNetInit(net: NetDevice): bigint {
+	const f = net.features;
+	let bits = KWNET_INIT_CAPS;
+	if (f?.sg !== false) bits |= KWNET_INIT_SG;
+	if (f?.txChecksum !== false) bits |= KWNET_INIT_HW_CSUM;
+	if (f?.tso !== false) bits |= KWNET_INIT_TSO;
+	if (f?.rxChecksum !== false) bits |= KWNET_INIT_RXCSUM;
+	if (net.mtu !== undefined && Number.isFinite(net.mtu)) {
+		const mtu = Math.max(0, Math.min(65535, Math.floor(net.mtu)));
+		if (mtu) bits |= mtu;
+	}
+	return BigInt(bits);
 }
 
 /**
@@ -865,7 +902,7 @@ export class Kernel {
 				k.netMac = (net.mac ?? new Uint8Array(6)).slice(0, 6);
 				k.u8().set(k.netMac, Number(mac));
 				net.attach?.(k);
-				return 0n;
+				return encodeNetInit(net);
 			},
 			wasm_driver_net_send(buf: bigint, len: bigint): bigint {
 				const p = Number(buf);

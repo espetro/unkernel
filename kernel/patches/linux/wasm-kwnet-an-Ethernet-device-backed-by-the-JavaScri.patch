@@ -25,8 +25,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  drivers/net/Kconfig  |   8 ++
  drivers/net/Makefile |   1 +
- drivers/net/kwnet.c  | 248 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 257 insertions(+)
+ drivers/net/kwnet.c  | 282 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 291 insertions(+)
  create mode 100644 drivers/net/kwnet.c
 
 diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
@@ -62,7 +62,7 @@ diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/kwnet.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,282 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnet: Ethernet device backed by the JavaScript host (unkernel).
@@ -93,7 +93,12 @@ new file mode 100644
 +#include <asm/wasm.h>
 +
 +/* Host imports, module "unkernel" (js/core/kernel.ts). */
-+/* Returns < 0 when the host has no network; fills the MAC address. */
++/*
++ * Returns < 0 when the host has no network; fills the MAC address. Bit 31
++ * of the low u32 also means no network, bit 30 that bits 0..19 carry the
++ * initial MTU (0..15) and the offload bits below. Without bit 30 the
++ * device keeps its default MTU and every offload, as before.
++ */
 +long wasm_driver_net_init(u8 *mac)
 +	__unkernel_import(wasm_driver_net_init);
 +/* Hand one frame to the host (copied before returning). */
@@ -108,6 +113,14 @@ new file mode 100644
 +
 +#define KWNET_MAX_FRAME	(ETH_HLEN + 65535)
 +
++#define KWNET_INIT_MTU		0xffffu
++#define KWNET_INIT_SG		BIT(16)
++#define KWNET_INIT_HW_CSUM	BIT(17)
++#define KWNET_INIT_TSO		BIT(18)
++#define KWNET_INIT_RXCSUM	BIT(19)
++#define KWNET_INIT_CAPS		BIT(30)
++#define KWNET_INIT_NO_NIC	BIT(31)
++
 +static unsigned int mtu = ETH_DATA_LEN;
 +module_param(mtu, uint, 0444);
 +MODULE_PARM_DESC(mtu, "initial MTU (default 1500)");
@@ -115,6 +128,7 @@ new file mode 100644
 +struct kwnet {
 +	struct net_device *dev;
 +	struct napi_struct napi;
++	bool rx_csum;			/* RX frames are already validated */
 +	u8 *bounce;			/* TX linearisation buffer (CPU 0) */
 +#ifdef CONFIG_SMP
 +	struct sk_buff_head txq;	/* frames sent from other CPUs */
@@ -142,7 +156,7 @@ new file mode 100644
 +		}
 +		wasm_driver_net_recv(skb_put(skb, len), len);
 +		skb->protocol = eth_type_trans(skb, dev);
-+		skb->ip_summed = CHECKSUM_UNNECESSARY;
++		skb->ip_summed = priv->rx_csum ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
 +		dev->stats.rx_packets++;
 +		dev->stats.rx_bytes += len;
 +		napi_gro_receive(napi, skb);
@@ -257,11 +271,30 @@ new file mode 100644
 +	struct net_device *dev;
 +	struct kwnet *priv;
 +	u8 mac[ETH_ALEN];
++	netdev_features_t hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
++	unsigned int initial_mtu = mtu;
++	bool rx_csum = true;
++	long init;
++	u32 init32;
 +	int err;
 +
-+	if (wasm_driver_net_init(mac) < 0) {
++	init = wasm_driver_net_init(mac);
++	init32 = (u32)init;
++	if (init < 0 || (init32 & KWNET_INIT_NO_NIC)) {
 +		pr_info("kwnet: no host network\n");
 +		return 0;
++	}
++	if (init32 & KWNET_INIT_CAPS) {
++		hw_features = 0;
++		if (init32 & KWNET_INIT_SG)
++			hw_features |= NETIF_F_SG;
++		if (init32 & KWNET_INIT_HW_CSUM)
++			hw_features |= NETIF_F_HW_CSUM;
++		if (init32 & KWNET_INIT_TSO)
++			hw_features |= NETIF_F_TSO;
++		rx_csum = !!(init32 & KWNET_INIT_RXCSUM);
++		if (init32 & KWNET_INIT_MTU)
++			initial_mtu = init32 & KWNET_INIT_MTU;
 +	}
 +
 +	dev = alloc_etherdev(sizeof(*priv));
@@ -269,6 +302,7 @@ new file mode 100644
 +		return -ENOMEM;
 +	priv = netdev_priv(dev);
 +	priv->dev = dev;
++	priv->rx_csum = rx_csum;
 +	priv->bounce = kvmalloc(KWNET_MAX_FRAME, GFP_KERNEL);
 +	if (!priv->bounce) {
 +		err = -ENOMEM;
@@ -276,10 +310,10 @@ new file mode 100644
 +	}
 +
 +	dev->netdev_ops = &kwnet_ops;
-+	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO;
-+	dev->features = dev->hw_features | NETIF_F_RXCSUM;
++	dev->hw_features = hw_features;
++	dev->features = dev->hw_features | (rx_csum ? NETIF_F_RXCSUM : 0);
 +	dev->max_mtu = 65535 - ETH_HLEN - 4;
-+	dev->mtu = clamp_t(unsigned int, mtu, ETH_MIN_MTU, dev->max_mtu);
++	dev->mtu = clamp_t(unsigned int, initial_mtu, ETH_MIN_MTU, dev->max_mtu);
 +	if (is_valid_ether_addr(mac))
 +		eth_hw_addr_set(dev, mac);
 +	else
