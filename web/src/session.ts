@@ -152,20 +152,11 @@ export async function sessionInfo(): Promise<SessionMeta | null> {
 	return m && typeof m === "object" && typeof (m as SessionMeta).saved === "number" ? m as SessionMeta : null;
 }
 
-async function* blobParts(blob: Blob): AsyncGenerator<Uint8Array> {
-	const reader = blob.stream().getReader();
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) return;
-		if (value?.length) yield value;
-	}
-}
-
 /** The saved snapshot, decoded. */
 export async function loadSession(): Promise<KernelSnapshot> {
 	const b = await run("readonly", (s) => reqP(s.get("bytes")));
 	if (!(b instanceof Blob)) throw new Error("the suspended session has no snapshot data");
-	return decodeSnapshotParts(blobParts(b));
+	return decodeSnapshotParts(b.stream());
 }
 
 /**

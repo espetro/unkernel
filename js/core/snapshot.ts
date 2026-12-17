@@ -17,7 +17,7 @@
 // terminal sessions (tty.ts) do: the guest keeps them through that reset,
 // and the snapshot lists them (`ttys`) for attach().
 
-import { CowDisk, decodeOverlay, encodeOverlay, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { CowDisk, decodeOverlay, encodedOverlayBytes, encodeOverlayParts, isReadOnlyDisk, ZERO_BLOCK, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import type { CameraSnapshot } from "./camera.ts";
 import { MAX_CPUS } from "./cpu.ts";
 import type { DisplaySnapshot } from "./display.ts";
@@ -480,16 +480,17 @@ function snapshotMemoryChunks(mem: Uint8Array): number[] {
 	return chunks;
 }
 
-function snapshotEncoding(s: KernelSnapshot): { header: Uint8Array; chunks: number[]; overlays: Array<Uint8Array | undefined> } {
+function snapshotEncoding(s: KernelSnapshot): { header: Uint8Array; chunks: number[]; overlays: Array<ReadonlyMap<number, Uint8Array> | undefined> } {
 	const chunks = snapshotMemoryChunks(s.memory);
-	// The overlays' blocks are copied here, not when the snapshot was taken.
-	const overlays = s.disks.map(({ overlay }) => overlay && encodeOverlay(overlay));
+	// The overlays are serialized here, not when the snapshot was taken.
+	const overlays = s.disks.map(({ overlay }) => overlay);
 	let overlayBytes = 0;
 	const disks = s.disks.map(({ overlay: _, ...state }, i) => {
-		const o = overlays[i];
-		if (!o) return state;
-		overlayBytes += o.byteLength;
-		return { ...state, overlayBytes: o.byteLength };
+		const overlay = overlays[i];
+		if (!overlay) return state;
+		const bytes = encodedOverlayBytes(overlay);
+		overlayBytes += bytes;
+		return { ...state, overlayBytes: bytes };
 	});
 	const header = encoder.encode(JSON.stringify({
 		version: overlayBytes ? 2 : s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: s.memory.byteLength,
@@ -505,10 +506,10 @@ function snapshotEncoding(s: KernelSnapshot): { header: Uint8Array; chunks: numb
  * each non-zero 64 KiB chunk of the memory as a u32 chunk index and its
  * bytes, then any CowDisk overlays. Little-endian. Version 2 files append the
  * overlays (encodeOverlay) in disk order, with their lengths in the header.
- * Concatenating the parts is exactly encodeSnapshot()'s bytes, but nothing
- * larger than a small header, one memory chunk view or one encoded overlay is
- * made here. Memory parts are zero-copy subarrays of the snapshot; snapshot
- * memories are not written after they are made.
+ * Concatenating the parts is exactly encodeSnapshot()'s bytes. Memory and
+ * overlay data parts are zero-copy subarrays of the snapshot; snapshot
+ * memories and overlay blocks are not written after they are made. Console
+ * input is copied because callers may reuse that buffer.
  */
 export function* encodeSnapshotParts(s: KernelSnapshot): Generator<Uint8Array, void, undefined> {
 	const mem = s.memory;
@@ -526,7 +527,7 @@ export function* encodeSnapshotParts(s: KernelSnapshot): Generator<Uint8Array, v
 		yield index;
 		yield mem.subarray(c * CHUNK, (c + 1) * CHUNK);
 	}
-	for (const overlay of overlays) if (overlay) yield overlay;
+	for (const overlay of overlays) if (overlay) yield* encodeOverlayParts(overlay);
 }
 
 /**
@@ -549,6 +550,7 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 }
 
 const SNAPSHOT_HEADER_MAX = 4 * 1024 * 1024;
+const OVERLAY_BLOCK_BYTES = 4096;
 
 type SnapshotDiskHeader = DiskSnapshotState & { overlayBytes?: number };
 
@@ -788,6 +790,39 @@ function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
 	};
 }
 
+async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: string) => Promise<Uint8Array>): Promise<Map<number, Uint8Array>> {
+	let left = overlayBytes;
+	const takeOverlay = async (n: number, what: string): Promise<Uint8Array> => {
+		if (n > left) throw new Error("snapshot: invalid disk overlay length");
+		const out = await take(n, what);
+		left -= n;
+		return out;
+	};
+	if (overlayBytes < 4) throw new Error("snapshot: invalid disk overlay length");
+	const countBytes = await takeOverlay(4, "disk overlays");
+	const count = new DataView(countBytes.buffer, countBytes.byteOffset, countBytes.byteLength).getUint32(0, true);
+	if (count > Math.floor((overlayBytes - 4) / 8)) throw new Error("invalid snapshot disk overlay");
+	const out = new Map<number, Uint8Array>();
+	let previous = -1;
+	for (let i = 0; i < count; i++) {
+		const head = await takeOverlay(8, "disk overlays");
+		const record = new DataView(head.buffer, head.byteOffset, head.byteLength).getBigUint64(0, true);
+		const blockIndex = Number(record >> 1n);
+		if (!Number.isSafeInteger(blockIndex) || blockIndex <= previous) throw new Error("invalid block in snapshot disk overlay");
+		if ((record & 1n) === 1n) {
+			out.set(blockIndex, ZERO_BLOCK);
+		} else {
+			const raw = await takeOverlay(OVERLAY_BLOCK_BYTES, "disk overlays");
+			const block = new Uint8Array(OVERLAY_BLOCK_BYTES);
+			block.set(raw);
+			out.set(blockIndex, block);
+		}
+		previous = blockIndex;
+	}
+	if (left !== 0) throw new Error("invalid snapshot disk overlay length");
+	return out;
+}
+
 /**
  * Decode a snapshot from ordered byte parts without first concatenating them.
  * Part boundaries are arbitrary (one-byte parts included); malformed,
@@ -842,7 +877,7 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 					continue;
 				}
 				if (!Number.isSafeInteger(overlayBytes) || overlayBytes <= 0) throw new Error("snapshot: invalid disk overlay length");
-				const overlay = decodeOverlay(await take(overlayBytes, "disk overlays"));
+				const overlay = await decodeOverlayPart(overlayBytes, take);
 				overlays++;
 				decoded.push({ ...state, overlay });
 			}

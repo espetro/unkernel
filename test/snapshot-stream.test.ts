@@ -121,13 +121,23 @@ test("fork disk overlays stream after memory chunks and round trip through irreg
 	const header = JSON.parse(new TextDecoder().decode(contiguous.subarray(12, 12 + hlen))) as { version: number; disks: Array<{ overlayBytes?: number }> };
 	assert.equal(header.version, 2);
 	assert.ok(header.disks[0]?.overlayBytes);
-	const streamed = concat(encodeSnapshotParts(snap));
+	const encodedParts = [...encodeSnapshotParts(snap)];
+	const streamed = concat(encodedParts);
 	assert.deepEqual(streamed, contiguous);
+	assert.ok(encodedParts.some((part) => part.buffer === snap.memory.buffer), "memory chunks are zero-copy views");
+	assert.ok(encodedParts.some((part) => part === block), "overlay blocks are zero-copy views");
 	const got = await decodeSnapshotParts(split(contiguous, [1, 17, 4093, 8191]));
 	assertRoundTrip(snap, got);
 	assert.deepEqual(got.disks[0]?.overlay?.get(3), block);
 	assert.throws(() => decodeSnapshot(contiguous.subarray(0, contiguous.length - 1)), /invalid disk overlay|truncated/);
 	await assert.rejects(decodeSnapshotParts([contiguous.subarray(0, contiguous.length - 1)]), /invalid disk overlay|truncated/);
+	for (const delta of [-1, 1]) {
+		const bad = withHeader(contiguous, (h) => {
+			(h.disks as Array<{ overlayBytes: number }>)[0]!.overlayBytes += delta;
+		});
+		assert.throws(() => decodeSnapshot(bad), /invalid .*disk overlay/);
+		await assert.rejects(decodeSnapshotParts(split(bad, [5, 4093, 8191])), /invalid .*disk overlay/);
+	}
 });
 
 
