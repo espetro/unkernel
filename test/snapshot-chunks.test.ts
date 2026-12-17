@@ -85,6 +85,46 @@ test("repeated and nearby checkpoints deduplicate unchanged memory chunks", asyn
 });
 
 
+test("snapshot chunks round-trip forked disk overlays as content-addressed objects", async () => {
+	const snapshot = fixture();
+	const nonzero = new Uint8Array(4096);
+	nonzero[0] = 9;
+	nonzero[4095] = 8;
+	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[2, nonzero], [7, new Uint8Array(4096)]]) };
+	const backend = new MemoryChunkStoreBackend();
+	const store = new ChunkStore(backend);
+	const written = await writeSnapshotChunks(store, snapshot);
+	const manifestDisk = written.manifest.disks[0]!;
+	assert.match(manifestDisk.overlayKey ?? "", /^sha256:[0-9a-f]{64}$/);
+	assert.equal(manifestDisk.overlayBytes, 4116);
+	assert.equal("overlay" in manifestDisk, false);
+	assert.equal(written.stats.overlayObjects, 1);
+	assert.equal(written.stats.overlayBytes, 4116);
+	assert.equal(written.stats.writtenOverlayObjects, 1);
+	assert.equal(written.stats.writtenOverlayBytes, 4116);
+
+	const loaded = await readSnapshotChunks(store, written.key);
+	const overlay = loaded.disks[0]!.overlay;
+	assert.ok(overlay instanceof Map);
+	assert.deepEqual(overlay.get(2), nonzero);
+	assert.equal(overlay.get(7)?.byteLength, 0);
+
+	const again = await writeSnapshotChunks(store, snapshot);
+	assert.equal(again.key, written.key);
+	assert.equal(again.stats.reusedOverlayObjects, 1);
+	assert.equal(again.stats.writtenOverlayObjects, 0);
+	assert.equal(again.stats.writtenOverlayBytes, 0);
+});
+
+test("snapshot chunks fail when a forked disk overlay object is missing", async () => {
+	const snapshot = fixture();
+	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[0, new Uint8Array(4096)]]) };
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, snapshot);
+	await store.delete(written.manifest.disks[0]!.overlayKey!);
+	await assert.rejects(readSnapshotChunks(store, written.key), /is missing/);
+});
+
 test("snapshot chunks accept shared memory by copying digest input", async () => {
 	const shared = fixture();
 	const memory = new Uint8Array(new SharedArrayBuffer(shared.memory.byteLength));
@@ -133,5 +173,14 @@ test("snapshot manifest validation rejects malformed input strictly", () => {
 		{ ...base, chunks: [{ index: 2, key }] },
 		{ ...base, chunks: [{ index: 0, key }, { index: 0, key }] },
 		{ ...base, chunks: [{ index: 0, key, extra: 1 }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlay: {} }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayKey: "bad", overlayBytes: 4 }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayKey: key }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayBytes: 4 }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, extra: true }] },
 	]) assert.throws(() => validateSnapshotChunkManifest(bad), ChunkManifestError);
+	assert.deepEqual(validateSnapshotChunkManifest({
+		...base,
+		disks: [{ name: "root", identity: "id", gen: 0, overlayKey: key, overlayBytes: 4 }],
+	}).disks[0], { name: "root", identity: "id", gen: 0, overlayKey: key, overlayBytes: 4 });
 });

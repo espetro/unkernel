@@ -9,7 +9,7 @@
 import { ChunkManifestError, ChunkStore, assertChunkKey, validChunkKey } from "./chunk-store.ts";
 import { isZeroBytes } from "./zero-scan.ts";
 import { markSnapshotMemoryUsedChunks, newSnapshotMemory, snapshotMemoryUsedChunks, type DeviceSnapshots, type KernelSnapshot } from "./snapshot.ts";
-import type { DiskSnapshotState } from "./block.ts";
+import { decodeOverlay, encodeOverlay, type DiskSnapshotState } from "./block.ts";
 import type { TtySessionSnapshot } from "./tty.ts";
 
 export const SNAPSHOT_CHUNKS_SCHEMA_VERSION = 1 as const;
@@ -19,6 +19,12 @@ export interface SnapshotChunkManifestChunk {
 	index: number;
 	key: string;
 }
+
+/** JSON form of a disk snapshot state. A forked overlay is content-addressed rather than embedded. */
+export type SnapshotChunkManifestDisk = Omit<DiskSnapshotState, "overlay"> & {
+	overlayKey?: string;
+	overlayBytes?: number;
+};
 
 export interface SnapshotChunkManifest {
 	schemaVersion: typeof SNAPSHOT_CHUNKS_SCHEMA_VERSION;
@@ -33,7 +39,7 @@ export interface SnapshotChunkManifest {
 	inputBytes: number;
 	inputKey?: string;
 	chunks: SnapshotChunkManifestChunk[];
-	disks: DiskSnapshotState[];
+	disks: SnapshotChunkManifestDisk[];
 	devices: DeviceSnapshots;
 	ttys?: TtySessionSnapshot[];
 }
@@ -45,6 +51,11 @@ export interface SnapshotChunkWriteStats {
 	reusedMemoryChunks: number;
 	writtenMemoryChunks: number;
 	writtenMemoryBytes: number;
+	overlayObjects: number;
+	overlayBytes: number;
+	reusedOverlayObjects: number;
+	writtenOverlayObjects: number;
+	writtenOverlayBytes: number;
 	/** Time spent scanning memory chunks for zero content. */
 	scanMs: number;
 	/** Time spent in the store for memory chunks, console input and the manifest. */
@@ -84,6 +95,7 @@ function integer(value: unknown, min: number, field: string): number {
 
 const MANIFEST_FIELDS = new Set(["schemaVersion", "snapshotVersion", "fingerprint", "cpus", "memory64", "memoryBytes", "freeBytes", "monotonicMs", "consoleSize", "inputBytes", "inputKey", "chunks", "disks", "devices", "ttys"]);
 const CHUNK_FIELDS = new Set(["index", "key"]);
+const DISK_FIELDS = new Set(["name", "identity", "gen", "stamp", "overlayKey", "overlayBytes"]);
 
 /** Strictly validate untrusted snapshot-manifest data. Device/disk payload shapes remain the snapshot format's shallow JSON data. */
 export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkManifest {
@@ -124,6 +136,30 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 		previous = index;
 	}
 	if (!Array.isArray(value.disks)) bad("disks is not an array");
+	const disks: SnapshotChunkManifestDisk[] = [];
+	for (let i = 0; i < value.disks.length; i++) {
+		const raw = value.disks[i] as unknown;
+		if (!object(raw)) bad(`disk ${i} is not an object`);
+		for (const key of Object.keys(raw)) if (!DISK_FIELDS.has(key)) bad(`disk ${i} has unknown field ${JSON.stringify(key)}`);
+		if (typeof raw.name !== "string") bad(`disk ${i} name is not a string`);
+		if (typeof raw.identity !== "string" || !raw.identity) bad(`disk ${i} identity is not a non-empty string`);
+		const gen = integer(raw.gen, 0, `disk ${i} gen`);
+		if (raw.stamp !== undefined && typeof raw.stamp !== "string") bad(`disk ${i} stamp is not a string`);
+		let overlayKey: string | undefined;
+		let overlayBytes: number | undefined;
+		if (raw.overlayKey !== undefined) {
+			if (typeof raw.overlayKey !== "string" || !validChunkKey(raw.overlayKey)) bad(`disk ${i} has an invalid overlayKey`);
+			overlayKey = raw.overlayKey;
+			overlayBytes = integer(raw.overlayBytes, 4, `disk ${i} overlayBytes`);
+		} else if (raw.overlayBytes !== undefined) bad(`disk ${i} overlayBytes is present without overlayKey`);
+		disks.push({
+			name: raw.name,
+			identity: raw.identity,
+			gen,
+			...(raw.stamp === undefined ? {} : { stamp: raw.stamp }),
+			...(overlayKey === undefined ? {} : { overlayKey, overlayBytes: overlayBytes! }),
+		});
+	}
 	if (!object(value.devices)) bad("devices is not an object");
 	let ttys: TtySessionSnapshot[] | undefined;
 	if (value.ttys !== undefined) {
@@ -144,7 +180,7 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 		inputBytes,
 		...(inputKey === undefined ? {} : { inputKey }),
 		chunks,
-		disks: value.disks as DiskSnapshotState[],
+		disks,
 		devices: value.devices as DeviceSnapshots,
 		...(ttys?.length ? { ttys } : {}),
 	};
@@ -152,8 +188,9 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 
 /**
  * Store a machine snapshot semantically: one object per nonzero 64 KiB
- * memory chunk, one for console input when present, and one JSON manifest.
- * Unchanged chunks of repeated checkpoints deduplicate by content address.
+ * memory chunk, one encoded object per forked disk overlay, one for console
+ * input when present, and one JSON manifest. Unchanged chunks/objects of
+ * repeated checkpoints deduplicate by content address.
  */
 export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSnapshot): Promise<SnapshotChunkWriteResult> {
 	if (snapshot.version !== 1) throw new Error(`unsupported snapshot version ${String(snapshot.version)}`);
@@ -183,6 +220,25 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	}
 	let inputKey: string | undefined;
 	if (snapshot.input.byteLength) inputKey = (await store.put(unsharedBytes(snapshot.input))).key;
+	let overlayObjects = 0, overlayBytes = 0, reusedOverlayObjects = 0, writtenOverlayObjects = 0, writtenOverlayBytes = 0;
+	const disks: SnapshotChunkManifestDisk[] = [];
+	for (const disk of snapshot.disks) {
+		const { overlay, ...state } = disk;
+		if (overlay === undefined) {
+			disks.push(state);
+			continue;
+		}
+		const encodedOverlay = encodeOverlay(overlay);
+		const put = await store.put(encodedOverlay);
+		overlayObjects++;
+		overlayBytes += encodedOverlay.byteLength;
+		if (put.reused) reusedOverlayObjects++;
+		else {
+			writtenOverlayObjects++;
+			writtenOverlayBytes += encodedOverlay.byteLength;
+		}
+		disks.push({ ...state, overlayKey: put.key, overlayBytes: encodedOverlay.byteLength });
+	}
 	const manifest: SnapshotChunkManifest = {
 		schemaVersion: SNAPSHOT_CHUNKS_SCHEMA_VERSION,
 		snapshotVersion: 1,
@@ -196,7 +252,7 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 		inputBytes: snapshot.input.byteLength,
 		...(inputKey === undefined ? {} : { inputKey }),
 		chunks,
-		disks: snapshot.disks,
+		disks,
 		devices: snapshot.devices,
 		...(snapshot.ttys?.length ? { ttys: snapshot.ttys } : {}),
 	};
@@ -213,6 +269,11 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 			reusedMemoryChunks,
 			writtenMemoryChunks,
 			writtenMemoryBytes,
+			overlayObjects,
+			overlayBytes,
+			reusedOverlayObjects,
+			writtenOverlayObjects,
+			writtenOverlayBytes,
 			scanMs,
 			writeMs,
 			totalMs: performance.now() - totalStarted,
@@ -245,6 +306,23 @@ export async function readSnapshotChunks(store: ChunkStore, key: string): Promis
 		used[chunk.index] = 1;
 	}
 	markSnapshotMemoryUsedChunks(memory, used);
+	const disks: DiskSnapshotState[] = [];
+	for (const disk of manifest.disks) {
+		const { overlayKey, overlayBytes, ...state } = disk;
+		if (overlayKey === undefined) {
+			disks.push(state);
+			continue;
+		}
+		const encodedOverlay = await store.get(overlayKey);
+		if (encodedOverlay.byteLength !== overlayBytes) bad(`disk ${state.name} overlay is ${encodedOverlay.byteLength} bytes, expected ${overlayBytes}`);
+		let overlay: Map<number, Uint8Array>;
+		try {
+			overlay = decodeOverlay(encodedOverlay);
+		} catch (error) {
+			bad(`disk ${state.name} overlay is invalid: ${(error as Error).message}`);
+		}
+		disks.push({ ...state, overlay });
+	}
 	return {
 		version: 1,
 		fingerprint: manifest.fingerprint,
@@ -255,7 +333,7 @@ export async function readSnapshotChunks(store: ChunkStore, key: string): Promis
 		monotonicMs: manifest.monotonicMs,
 		consoleSize: manifest.consoleSize,
 		input,
-		disks: manifest.disks,
+		disks,
 		devices: manifest.devices,
 		...(manifest.ttys?.length ? { ttys: manifest.ttys } : {}),
 	};
