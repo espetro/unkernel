@@ -295,6 +295,20 @@ test("pyproject project metadata is not mistaken for a dependency", async () => 
 	}
 });
 
+test("a direct Dockerfile input counts its bytes once", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "Dockerfile");
+		const text = "FROM --platform=linux/arm64 alpine:3.21\nRUN echo ok\n";
+		writeFileSync(file, text);
+		const report = await scanWorkload(file);
+		assert.equal(report.target.architecture, "aarch64");
+		assert.equal(report.stats.bytesScanned, Buffer.byteLength(text));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("an explicit linux/arm64 Dockerfile routes toward unkernel with architecture evidence", async () => {
 	const dir = tempdir();
 	try {
