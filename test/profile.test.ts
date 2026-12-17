@@ -233,8 +233,13 @@ test("symbolizeProfile: a separate debug file (code segment with a truncated p_f
 	dv.setBigUint64(88, 0x10000n, true);
 	dv.setBigUint64(96, 0x100n, true); // p_filesz
 	dv.setBigUint64(104, 0x20000n, true); // p_memsz
-	b.set(new TextEncoder().encode("\0fn\0"), 128);
-	dv.setUint32(160, 1, true); // symbol 1: "fn", STT_FUNC, section 1
+	b.set(new TextEncoder().encode("\0fn\0z\0"), 128);
+	dv.setUint32(136, 4, true); // symbol 1: "z", STT_FUNC, section 1, zero-sized
+	b[140] = 0x12;
+	dv.setUint16(142, 1, true);
+	dv.setBigUint64(144, 0x19000n, true);
+	dv.setBigUint64(152, 0n, true);
+	dv.setUint32(160, 1, true); // symbol 2: "fn", STT_FUNC, section 1
 	b[164] = 0x12;
 	dv.setUint16(166, 1, true);
 	dv.setBigUint64(168, 0x18000n, true);
@@ -250,10 +255,18 @@ test("symbolizeProfile: a separate debug file (code segment with a truncated p_f
 	sh(1, 2, 136, 48, 2, 24); // .symtab
 	sh(2, 3, 128, 4, 0, 0); // .strtab
 	const site = { path: "/lib/x.so", off: "0x8010", processes: 1, comm: "x", timeSamples: 0, insnSamples: 3 };
+	const zeroExact = { path: "/lib/x.so", off: "0x9000", processes: 1, comm: "x", timeSamples: 0, insnSamples: 5 };
+	const zeroNear = { path: "/lib/x.so", off: "0x9010", processes: 1, comm: "x", timeSamples: 0, insnSamples: 6 };
+	const zeroEdge = { path: "/lib/x.so", off: "0x19000", processes: 1, comm: "x", timeSamples: 0, insnSamples: 7 };
+	const zeroFar = { path: "/lib/x.so", off: "0x19001", processes: 1, comm: "x", timeSamples: 0, insnSamples: 8 };
 	const page = { path: "/lib/x.so", page: "0x8000", processes: 1, comm: "x", timeSamples: 0, insnSamples: 3 };
-	const r = { sites: [site], pages: [page] } as unknown as ProfileReport;
+	const r = { sites: [site, zeroExact, zeroNear, zeroEdge, zeroFar], pages: [page] } as unknown as ProfileReport;
 	await symbolizeProfile(r, (p) => (p === "/lib/x.so" ? b : undefined));
 	assert.equal(r.sites[0]!.symbol, "fn+0x10");
+	assert.equal(r.sites[1]!.symbol, "z+0x0");
+	assert.equal(r.sites[2]!.symbol, "z+0x10?");
+	assert.equal(r.sites[3]!.symbol, "z+0x10000?");
+	assert.equal(r.sites[4]!.symbol, undefined);
 	assert.equal(r.pages[0]!.symbol, "fn");
-	assert.deepEqual(r.symbols!.map((y) => [y.symbol, y.insnSamples]), [["fn", 3]]);
+	assert.deepEqual(r.symbols!.map((y) => [y.symbol, y.insnSamples]), [["z?", 13], ["z", 5], ["fn", 3]]);
 });
