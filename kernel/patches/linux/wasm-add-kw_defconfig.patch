@@ -25,6 +25,11 @@ default stay off, and the conntrack hash table has a fixed 1024 buckets
 instead of a size from RAM), and what DRM would bring along for hardware
 displays, which stays off.
 
+kw_smp.config also carries what k3s's network-policy controller and
+Alpine's bundled legacy-iptables path ask of a Kubernetes node: ipset
+hash:ip/hash:net, the set, physdev and multiport matches, NFLOG, and the
+legacy filter, nat and mangle tables with the xt limit match.
+
 FRAME_WARN=3072: snmp_seq_show() (net/ipv4/proc.c) has a 2304-byte
 frame. On wasm, clang passes variadic arguments in a buffer on the
 shadow stack and gives each call site its own 16-byte slot, which stack
@@ -34,8 +39,8 @@ calls.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/configs/kw_defconfig  | 289 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  47 ++++++
- 2 files changed, 336 insertions(+)
+ arch/wasm/configs/kw_smp.config |  70 ++++++++
+ 2 files changed, 359 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -337,7 +342,7 @@ diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_smp.config
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,70 @@
 +# unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
 +# One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
 +CONFIG_SMP=y
@@ -370,6 +375,29 @@ new file mode 100644
 +CONFIG_NFT_MASQ=y
 +CONFIG_NF_CONNTRACK_PROCFS=y
 +CONFIG_VXLAN=y
++
++# k3s's network-policy controller (kube-router's iptables backend): ipset
++# hash:ip and hash:net, the set, physdev and multiport matches and NFLOG.
++# multiport is also what the portmap CNI plugin uses for hostPort pods.
++CONFIG_IP_SET=y
++CONFIG_IP_SET_HASH_IP=y
++CONFIG_IP_SET_HASH_NET=y
++CONFIG_NETFILTER_XT_SET=y
++CONFIG_NETFILTER_XT_MATCH_PHYSDEV=y
++CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
++CONFIG_NETFILTER_XT_TARGET_NFLOG=y
++CONFIG_NETFILTER_NETLINK_LOG=y
++CONFIG_NFT_LOG=y
++
++# k3s's bundled iptables-detect.sh chooses legacy mode on Alpine. kube-proxy
++# needs the legacy nat table, its canary chains use mangle, and kube-router's
++# NFLOG rule uses the xt limit match rather than nft's limit expression.
++CONFIG_NETFILTER_XTABLES_LEGACY=y
++CONFIG_IP_NF_IPTABLES_LEGACY=y
++CONFIG_IP_NF_FILTER=y
++CONFIG_IP_NF_NAT=y
++CONFIG_IP_NF_MANGLE=y
++CONFIG_NETFILTER_XT_MATCH_LIMIT=y
 +
 +# A host firewall: what ufw's stock rules ask of iptables-nft beyond the
 +# above. It turns -m limit into nft's limit (without it the rule set does
