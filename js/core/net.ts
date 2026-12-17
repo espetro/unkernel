@@ -174,6 +174,12 @@ export interface NetTunnelResolver {
 	port: number;
 }
 
+/** Serializable relay-UDP admission control (NetSpec backend `udp`). `false` refuses every relayed UDP flow; otherwise denyPorts wins, and allowPorts, when present, is the complete set of relayed destination ports. The stack's own DHCP/DNS answers are not relayed flows. */
+export interface NetUdpSpec {
+	denyPorts?: readonly number[];
+	allowPorts?: readonly number[];
+}
+
 export interface NetStackOptions {
 	backend: NetBackend;
 	/** A layer-3 tunnel beside the backend (NetTunnel). */
@@ -185,6 +191,8 @@ export interface NetStackOptions {
 	mtu?: number;
 	/** The guest's MAC address, default 52:54:00:12:34:56. */
 	mac?: string;
+	/** Relayed UDP destination ports to refuse before the backend is asked. */
+	udp?: false | NetUdpSpec;
 }
 
 export interface NetStats {
@@ -569,6 +577,34 @@ interface UdpFlow {
 	closed: boolean;
 }
 
+interface NetUdpPolicy {
+	disabled: boolean;
+	deny: ReadonlySet<number>;
+	allow?: ReadonlySet<number>;
+}
+
+function udpPorts(value: readonly number[] | undefined, name: string): Set<number> | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || value.length > 1024) throw new RangeError(`net udp ${name}: expected at most 1024 ports`);
+	const out = new Set<number>();
+	for (const port of value) {
+		if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError(`net udp ${name}: bad port ${port}`);
+		out.add(port);
+	}
+	return out;
+}
+
+function udpPolicy(spec: false | NetUdpSpec | undefined): NetUdpPolicy | undefined {
+	if (spec === undefined) return undefined;
+	if (spec === false) return { disabled: true, deny: new Set() };
+	if (typeof spec !== "object" || spec === null || Array.isArray(spec)) throw new RangeError("net udp: expected false or an object");
+	for (const key of Object.keys(spec)) if (key !== "denyPorts" && key !== "allowPorts") throw new RangeError(`net udp.${key}: unknown field`);
+	const out: NetUdpPolicy = { disabled: false, deny: udpPorts(spec.denyPorts, "denyPorts") ?? new Set() };
+	const allow = udpPorts(spec.allowPorts, "allowPorts");
+	if (allow) out.allow = allow;
+	return out;
+}
+
 /**
  * The host end of the guest's network: pass it as the kernel's `net`
  * (kwnet) device. Terminates the guest's frames and bridges TCP, UDP and
@@ -598,6 +634,8 @@ export class NetStack implements NetDevice {
 	udpSweep: ReturnType<typeof setInterval> | null;
 	/** The last UDP error logged; the same one again is not (each datagram may open a flow that fails). */
 	udpError: string | null;
+	/** Relayed UDP admission control, if the owner gave one. */
+	udpPolicy: NetUdpPolicy | undefined;
 	/** Echo requests waiting for backend.ping. */
 	pings: number;
 	/** DNS queries forwarded through the tunnel (NetTunnel.exitDNS), by their tunnel-side port. */
@@ -625,6 +663,7 @@ export class NetStack implements NetDevice {
 		this.udp = new Map();
 		this.udpSweep = null;
 		this.udpError = null;
+		this.udpPolicy = udpPolicy(opts.udp);
 		this.pings = 0;
 		this.ipId = 1;
 		this.output = () => {};
@@ -971,6 +1010,13 @@ export class NetStack implements NetDevice {
 
 	// --- UDP: DHCP, DNS and flows to the backend -------------------------------
 
+	udpAllowed(port: number): boolean {
+		const policy = this.udpPolicy;
+		if (!policy) return true;
+		if (policy.disabled || policy.deny.has(port)) return false;
+		return !policy.allow || policy.allow.has(port);
+	}
+
 	udpInput(f: Uint8Array, dv: DataView, src: number, dst: number, l4: number, end: number): void {
 		if (end - l4 < 8) return;
 		const sport = dv.getUint16(l4), dport = dv.getUint16(l4 + 2);
@@ -982,7 +1028,7 @@ export class NetStack implements NetDevice {
 		}
 		if (dst === 0xffffffff || dst >>> 28 === 14) return;
 		const quote = f.subarray(14, l4 + 8);
-		const host = this.backend.udp ? this.backendHost(dst) : null;
+		const host = this.backend.udp && this.udpAllowed(dport) ? this.backendHost(dst) : null;
 		if (host === null) return this.icmpUnreachable(quote, src, dst, 3);
 		this.udpForward(quote, sport, dst, dport, host, payload);
 	}

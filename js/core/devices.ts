@@ -34,7 +34,7 @@
 import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
-import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { NetStack, type NetBackend, type NetTunnel, type NetUdpSpec } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
@@ -106,11 +106,17 @@ export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
 export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
-		| { kind: "direct" }
+		| {
+			kind: "direct";
+			/** Relay UDP admission control, applied in the network stack before the backend is asked. `false` refuses all relay UDP; `denyPorts` wins over `allowPorts`. The stack's own DHCP/DNS answers are unaffected. */
+			udp?: false | NetUdpSpec;
+		}
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/** Relay UDP admission control, applied in the network stack before a Wisp stream opens. `false` refuses all relay UDP; `denyPorts` wins over `allowPorts`. The stack's own DHCP/DNS answers are unaffected. */
+			udp?: false | NetUdpSpec;
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
@@ -281,7 +287,7 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
 		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
-		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
+		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, udp: spec.backend.udp, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);
