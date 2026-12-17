@@ -724,9 +724,11 @@ await vm.exec("node", ["server.js"], { cwd: "/workspace" });
 The working directory must be under `guestRoot`. Absolute arguments under it
 are rewritten to `hostRoot`; absolute arguments outside it are rejected.
 The host process gets the guest environment, not this process's environment,
-unless `inheritEnv: true` is explicit. The guest's emulated Node.js remains
-the compatible fallback for arbitrary filesystem, network and process
-behavior.
+unless `inheritEnv: true` is explicit. On POSIX hosts the child starts as a
+process-group leader, so ending the guest command also signals helpers it
+spawned while the leader is running; this is lifecycle cleanup, not isolation.
+The guest's emulated Node.js remains the compatible fallback for arbitrary
+filesystem, network and process behavior.
 
 ### Mount host files
 
