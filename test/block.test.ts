@@ -14,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, OP_FLUSH, REQ_STATUS, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
@@ -25,6 +25,7 @@ import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../
 import { openDisks } from "../js/core/distro.ts";
 
 const B = 4096;
+const TEST_OP_FLUSH = 2, TEST_REQ_STATUS = 28;
 
 function deferred<T = void>() {
 	let resolve!: (v: T) => void, reject!: (e: unknown) => void;
@@ -571,12 +572,27 @@ test("FileDisk: requestSync's flush waiter trails host completion", async () => 
 		};
 		const waiter = d.whenFlushed(d.flushSeq);
 		void waiter.then(() => events.push("flush-waiter"));
-		k.dv().setUint32(req + 4, OP_FLUSH, true);
+		k.dv().setUint32(req + 4, TEST_OP_FLUSH, true);
 		assert.equal(k.block.submit(BigInt(req)), 1, "the flush stays in flight after submit");
 		await waiter;
 		assert.deepEqual(events, ["host-completion", "flush-waiter"], "requestSync cannot win the race with the kernel's flush completion");
-		assert.equal(k.dv().getInt32(req + REQ_STATUS, true), 0);
+		assert.equal(k.dv().getInt32(req + TEST_REQ_STATUS, true), 0);
 		d.close();
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("FileDisk: a failed flush rejects and leaves no save in flight", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kwblk-flush-error-"));
+	try {
+		const file = path.join(dir, "data.img");
+		fs.writeFileSync(file, new Uint8Array(B));
+		const d = new FileDisk(file);
+		d.close();
+		await assert.rejects(d.flush(), /EBADF|bad file descriptor/i);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(d.saving, null);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
