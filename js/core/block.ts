@@ -447,21 +447,42 @@ const ZERO = ZERO_BLOCK;
  */
 const SHARED: WeakSet<Uint8Array> = new WeakSet();
 
+function overlayBlocks(overlay: ReadonlyMap<number, Uint8Array>): Array<[number, Uint8Array]> {
+	return [...overlay].sort(([a], [b]) => a - b).map(([b, v]): [number, Uint8Array] => [b, !v.length || isZeroBlock(v) ? ZERO : v]);
+}
+
+/** The byte length of encodeOverlayParts() concatenated. */
+export function encodedOverlayBytes(overlay: ReadonlyMap<number, Uint8Array>): number {
+	return overlayBlocks(overlay).reduce((n, [, v]) => n + 8 + v.length, 4);
+}
+
 /**
- * A snapshot overlay as bytes (encodeSnapshot): the block count, then each
- * block index shifted left by one, with bit 0 set for a block that reads as
- * zeros (no data bytes), followed by its 4096 bytes otherwise. Little-endian.
+ * A snapshot overlay as ordered byte parts: the block count, then each block
+ * index shifted left by one, with bit 0 set for a block that reads as zeros
+ * (no data bytes), followed by its 4096 bytes otherwise. Little-endian. Block
+ * data parts are zero-copy views of the overlay.
  */
-export function encodeOverlay(overlay: ReadonlyMap<number, Uint8Array>): Uint8Array {
-	const blocks = [...overlay].sort(([a], [b]) => a - b).map(([b, v]): [number, Uint8Array] => [b, !v.length || isZeroBlock(v) ? ZERO : v]);
-	const out = new Uint8Array(blocks.reduce((n, [, v]) => n + 8 + v.length, 4));
-	const view = new DataView(out.buffer);
-	view.setUint32(0, blocks.length, true);
-	let off = 4;
+export function* encodeOverlayParts(overlay: ReadonlyMap<number, Uint8Array>): Generator<Uint8Array, void, undefined> {
+	const blocks = overlayBlocks(overlay);
+	const count = new Uint8Array(4);
+	new DataView(count.buffer).setUint32(0, blocks.length, true);
+	yield count;
 	for (const [b, v] of blocks) {
-		view.setBigUint64(off, (BigInt(b) << 1n) | (v === ZERO ? 1n : 0n), true);
-		out.set(v, off + 8);
-		off += 8 + v.length;
+		const head = new Uint8Array(8);
+		new DataView(head.buffer).setBigUint64(0, (BigInt(b) << 1n) | (v === ZERO ? 1n : 0n), true);
+		yield head;
+		if (v !== ZERO) yield v;
+	}
+}
+
+/** encodeOverlayParts() concatenated into one array. */
+export function encodeOverlay(overlay: ReadonlyMap<number, Uint8Array>): Uint8Array {
+	const parts = [...encodeOverlayParts(overlay)];
+	const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+	let off = 0;
+	for (const part of parts) {
+		out.set(part, off);
+		off += part.length;
 	}
 	return out;
 }
