@@ -172,7 +172,7 @@ Status probe on 2026-12-17: [pithings#52](https://github.com/pithings/unkernel/p
 
 2026-12-16 performance synthesis: current upstream `main` includes both the earlier ASLR-off default and merged #323's combined JIT/block-cache series. The merged #323 description claims a 17.8% geomean main-thread-cycle reduction across 20 Debian rows (wall time 18.2% lower), with workload-specific variation and some small regressions. Treat that as an upstream-reported measurement claim, not locally verified evidence. Even if it transferred exactly to prior TypeScript/Prettier fixtures it would narrow rather than eliminate a double-digit browser-native/compatibility-lane gap, but workload and host differences make that projection unsafe. That is a material baseline change, so every earlier CPU, curl, Node, TLS, disk-write and snapshot performance number in this inventory is release-artifact evidence rather than current-main evidence.
 
-The target is still moving: open upstream JIT/performance PRs now include #354 scalar FP values in vector registers, #355 vector-load TLB fill-through, #358 once-per-member FPCR/FPSR checks, #360 strided-access page windows, #363 timer-expiry user-slice termination, and #364 x86 loop carry/precision elision. Do not duplicate any of that work in the fork. The routing thesis still needs re-measurement rather than either celebration or dismissal: browser-native/direct-wasm lanes may retain a large advantage for JavaScript/TypeScript work, but the exact gap on `d972500` or later is currently unmeasured here because there is no npm artifact or kernel rebuild toolchain on this VM.
+The target is still moving: open upstream JIT/performance PRs now include #293 scalar FP zero-extending loads/FMA operand shuffles, #296 scalar FP lane stores/FMA writeback, #354 scalar FP values in vector registers, #355 vector-load TLB fill-through, #358 once-per-member FPCR/FPSR checks, #360 strided-access page windows, #361 kwvsock SCHED_FIFO threads, #363 timer-expiry user-slice termination, and #364 x86 loop carry/precision elision; #294 direct forward JIT region hops is closed. Do not duplicate any of that work in the fork. Local post-#323 measurement is no longer blocked by the kernel toolchain: PRs #50, #54, #49, #67, #68 and #70 now carry refreshed `d972500` evidence. The exact browser-native/compatibility-lane gap still needs workload-specific remeasurement whenever these upstream performance PRs land.
 
 ## 3. Existing upstream issue disposition
 
@@ -565,9 +565,9 @@ Hold/backup rather than publish: PR #3 behind upstream #331, PR #13 behind exact
 ## 7. Explicitly blocked or pending rather than silently done
 
 - PR-specific real kernel boot/API validation: now possible for base-shell paths with the exact npm release bundle, but still has to be run and interpreted per PR; the Alpine distro image is available here for distro-specific validation.
-- Modified-kernel validation: still blocked because this VM has the release binary but not the kernel/toolchain source build needed for changed kernels.
+- Modified-kernel validation: no longer blocked for host-side UP/SMP kernel builds here; the local patched-LLVM/flex/bison/m4 setup built upstream `d972500` successfully. It remains expensive, host-only evidence rather than browser validation.
 - Browser validation: intentionally not run without being asked.
-- Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): missing modified-kernel toolchain/validation.
+- Kernel config/toolchain work (swap profile, kernel-level fsync semantics, #130/#131, #196, #234): local host kernel builds are possible, but each candidate still needs workload-specific validation and any browser-facing claim remains blocked by the browser-validation rule.
 - workerd wakeup reproduction: PR #52 supplies the opt-in guard, but still needs a credible workerd harness/environment.
 - iPadOS and Android/GPU reproductions: need the affected browsers/devices.
 - x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
