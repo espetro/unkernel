@@ -1295,16 +1295,20 @@ console.log(stdout.trim());
 		}
 	});
 
-	test("worker mode: Wisp from a net spec reaches a local Wisp server", async (t) => {
+	test("worker mode: Wisp from a net spec reaches a local Wisp server and relay UDP filtering stays worker-side", async (t) => {
 		const { withWisp } = await import("./net-helpers.ts");
 		await withWisp(async (_b, seen, url) => {
-			const vm = await boot(t, { worker: true, log: () => {}, net: { kind: "net", backend: { kind: "wisp", servers: [url] } } });
+			const vm = await boot(t, { worker: true, log: () => {}, net: { kind: "net", backend: { kind: "wisp", servers: [url], udp: { denyPorts: [53] } } } });
 			const { s, waitFor } = screen(vm);
 			await waitFor(PROMPT);
 			const at = s.text.length;
-			vm.write("/usr/lib/kw/net wait; wget -q -T 3 -O /dev/null http://echo.test/; echo wisp-tried\n"); // the prompt can come before the lease
-			await waitFor(/^wisp-tried/m, at);
+			vm.write("/usr/lib/kw/net wait; wget -q -T 3 -O /dev/null http://echo.test/; echo wisp-tried; nslookup example.com 1.1.1.1 >/dev/null 2>&1; echo ns:$?; echo x | nc -u -w 1 1.1.1.1 123 >/dev/null 2>&1; echo nc:$?\n"); // the prompt can come before the lease
+			await waitFor(/^nc:/m, at);
 			assert.ok(seen.hosts.includes("echo.test:80"), JSON.stringify(seen));
+			assert.ok(seen.hosts.includes("udp:1.1.1.1:123"), JSON.stringify(seen));
+			assert.ok(!seen.hosts.includes("udp:1.1.1.1:53"), JSON.stringify(seen));
+			assert.match(s.text.slice(at), /ns:1/);
+			assert.match(s.text.slice(at), /nc:0/);
 			vm.write("poweroff\n");
 			assert.equal((await vm.exited).code, 0);
 		});

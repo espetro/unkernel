@@ -38,7 +38,7 @@
 import { BaseDisk, CowDisk, F_RO, HttpBase, HttpPartsBase, type BlockDevice, type CowDiskStats, type DiskBase, type HttpBaseOptions } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
-import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { NetStack, type NetBackend, type NetTunnel, type NetUdpSpec } from "./net.ts";
 import { offlineBackend } from "./net-offline.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
@@ -184,12 +184,18 @@ export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec | FileGenerati
 export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
-		| { kind: "direct" }
+		| {
+			kind: "direct";
+			/** Relay UDP admission control, applied in the network stack before the backend is asked. `false` refuses all relay UDP; `denyPorts` wins over `allowPorts`. The stack's own DHCP/DNS answers are unaffected. */
+			udp?: false | NetUdpSpec;
+		}
 		| { kind: "offline" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
 			routes?: Record<string, string>;
+			/** Relay UDP admission control, applied in the network stack before a Wisp stream opens. `false` refuses all relay UDP; `denyPorts` wins over `allowPorts`. The stack's own DHCP/DNS answers are unaffected. */
+			udp?: false | NetUdpSpec;
 		}
 		/** @internal Worker mode with a NetBackend object on the owner: which optional methods it has. */
 		| { kind: "owner"; udp?: boolean; ping?: boolean };
@@ -384,7 +390,8 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
 		let backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
 		if (spec.policy) backend = declarativePolicyBackend(backend, spec.policy, { log: ctx.log, audit: ctx.onNetPolicyAudit });
-		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
+		const udp = spec.backend.kind === "direct" || spec.backend.kind === "wisp" ? spec.backend.udp : undefined;
+		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, udp, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);

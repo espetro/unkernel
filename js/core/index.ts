@@ -29,7 +29,7 @@ export type { SandboxAuditEvent, SandboxExecRequest, SandboxExecResult, SandboxI
 export { sandboxPlacementFromScan } from "./sandbox-scan.ts";
 export type { SandboxScanEvidenceReport, SandboxScanFit, SandboxScanPlacementDecision, SandboxScanRoute } from "./sandbox-scan.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
-export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
+export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver, NetUdpSpec } from "./net.ts";
 export { offlineBackend } from "./net-offline.ts";
 export { RemoteTunnel, TUNNEL_MTU } from "./net-tunnel.ts";
 export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";

@@ -15,7 +15,7 @@ import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { parseWispServerList, wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
 import { offlineBackend } from "../js/core/net-offline.ts";
-import { buildNet, coreDevices } from "../js/core/devices.ts";
+import { buildNet, coreDevices, type DeviceRegistry } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
@@ -158,6 +158,66 @@ test("UDP flows: one per guest port and remote, replies from the remote, local a
 	assert.ok(flows.every((f) => f.closed || f === flows[1]));
 	assert.equal(stack.udp.size, 0);
 	assert.equal(stack.udpSweep, null);
+});
+
+test("UDP relay policy: false refuses relayed flows before the backend, while stack DNS still works", async () => {
+	const { flows, backend } = fakeUdp();
+	backend.lookup = async () => ["93.184.215.14"];
+	const out: ReturnType<typeof parse>[] = [];
+	const stack = new NetStack({ backend: backend as NetBackend, udp: false });
+	stack.output = (f) => out.push(parse(f));
+	stack.send(udp(5000, ip4("1.1.1.1"), 53, new Uint8Array(1)));
+	stack.send(udp(5001, ip4("1.1.1.1"), 123, new Uint8Array(1)));
+	const labels = [7, ...new TextEncoder().encode("example"), 3, ...new TextEncoder().encode("com")];
+	const query = Uint8Array.from([0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...labels, 0, 0, 1, 0, 1]);
+	stack.send(udp(5353, ip4("10.0.2.3"), 53, query));
+	await until(() => out.length === 3);
+	assert.equal(flows.length, 0, "no relay UDP flow reached the backend");
+	assert.equal(out.filter((r) => r.icmpType === 3).length, 2, "both relayed flows were refused");
+	assert.equal(out.filter((r) => r.proto === 17 && r.dport === 5353).length, 1, "the stack's own DNS answer still works");
+});
+
+test("UDP relay policy: denyPorts wins and allowPorts is exhaustive", () => {
+	for (const [spec, allowed] of [
+		[{ denyPorts: [53] }, [123]],
+		[{ allowPorts: [123] }, [123]],
+		[{ denyPorts: [123], allowPorts: [53, 123] }, [53]],
+	] as const) {
+		const { flows, backend } = fakeUdp();
+		const out: ReturnType<typeof parse>[] = [];
+		const stack = new NetStack({ backend: backend as NetBackend, udp: spec });
+		stack.output = (f) => out.push(parse(f));
+		stack.send(udp(5000, ip4("1.1.1.1"), 53, new Uint8Array(1)));
+		stack.send(udp(5001, ip4("1.1.1.1"), 123, new Uint8Array(1)));
+		assert.deepEqual(flows.map((f) => f.port), allowed);
+		assert.equal(out.filter((r) => r.icmpType === 3).length, 2 - allowed.length);
+	}
+});
+
+test("UDP relay policy passes through a worker-side network spec", () => {
+	const { flows, backend } = fakeUdp();
+	const registry = { disks: {}, backends: { wisp: () => backend as NetBackend } } as unknown as DeviceRegistry;
+	const stack = buildNet({
+		kind: "net",
+		backend: { kind: "wisp", servers: "ws://wisp.invalid/", udp: { denyPorts: [53] } },
+	}, registry, { module: undefined as unknown as WebAssembly.Module, log: () => {}, onDiskError: () => {} });
+	assert.ok(stack);
+	stack.output = () => {};
+	stack.send(udp(5000, ip4("1.1.1.1"), 53, new Uint8Array(1)));
+	stack.send(udp(5001, ip4("1.1.1.1"), 123, new Uint8Array(1)));
+	assert.deepEqual(flows.map((f) => f.port), [123]);
+});
+
+test("UDP relay policy validation rejects malformed owner specs", () => {
+	for (const udpSpec of [
+		{ denyPorts: [-1] },
+		{ denyPorts: [65536] },
+		{ allowPorts: [1.5] },
+		{ denyPorts: [53], extra: true },
+	] as const) {
+		assert.throws(() => new NetStack({ backend: {} as NetBackend, udp: udpSpec as never }), RangeError);
+	}
+	assert.throws(() => new NetStack({ backend: {} as NetBackend, udp: { denyPorts: Array.from({ length: 1025 }, () => 53) } }), /at most 1024/);
 });
 
 test("UDP flows: idle ones expire, the least recently used goes past the limit", () => {
