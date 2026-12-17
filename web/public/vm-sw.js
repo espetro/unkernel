@@ -236,13 +236,23 @@ function shimTag(vmId, port, headers) {
 function shimOffset(b, end) {
 	const s = String.fromCharCode(...b.subarray(0, Math.min(b.length, SNIFF_BYTES)));
 	const bom = s.startsWith("\xEF\xBB\xBF") ? 3 : 0;
-	const m = /^(?:\s|<!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(s.slice(bom));
-	if (m) return bom + m[0].length;
-	if (end || b.length >= SNIFF_BYTES) return bom;
-	// Still on whitespace, a comment or a doctype not yet complete: wait.
-	const rest = s.slice(bom).replace(/^(?:\s|<!--[\s\S]*?-->)*/, "");
-	const open = rest.startsWith("<!--") || (rest.length < 9 ? "<!doctype".startsWith(rest.toLowerCase()) : /^<!doctype/i.test(rest));
-	return open ? -1 : bom;
+	const incomplete = () => end || b.length >= SNIFF_BYTES ? bom : -1;
+	let at = bom;
+	for (;;) {
+		while (at < s.length && /\s/.test(s[at])) at++;
+		if (!s.startsWith("<!--", at)) break;
+		const close = s.indexOf("-->", at + 4);
+		if (close < 0) return incomplete();
+		at = close + 3;
+	}
+	const rest = s.slice(at);
+	const lower = rest.toLowerCase();
+	if (lower.startsWith("<!doctype")) {
+		const close = s.indexOf(">", at + 9);
+		return close >= 0 ? close + 1 : incomplete();
+	}
+	if (rest.length < 9 && "<!doctype".startsWith(lower)) return incomplete();
+	return bom;
 }
 
 /** A body transform that inserts `tag` once, at shimOffset(). */
