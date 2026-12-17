@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -121,6 +121,45 @@ test("hostNodeCommand kills the host child when the guest process is gone", asyn
 		await new Promise((resolve) => setTimeout(resolve, 60));
 		call.abort();
 		assert.deepEqual(await running, { signal: "SIGTERM" });
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+if (process.platform !== "win32") test("hostNodeCommand stops the host child's process tree on abort", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "unkernel-host-node-"));
+	try {
+		const command = hostNodeCommand({ guestRoot: "/workspace", hostRoot: root });
+		const script = `
+			const { spawn } = require("node:child_process");
+			const { writeFileSync } = require("node:fs");
+			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+			writeFileSync("grandchild.pid", String(child.pid));
+			setInterval(() => {}, 1000);
+		`;
+		const call = context(["-e", script], "/workspace");
+		const running = Promise.resolve(command(call.ctx));
+		const pidFile = path.join(root, "grandchild.pid");
+		let grandchildPid = 0;
+		for (let i = 0; i < 100 && !grandchildPid; i++) {
+			try {
+				grandchildPid = Number(await readFile(pidFile, "utf8"));
+			} catch {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+		}
+		assert.ok(grandchildPid > 0, "grandchild pid file was written");
+		call.abort();
+		assert.deepEqual(await running, { signal: "SIGTERM" });
+		for (let i = 0; i < 100; i++) {
+			try {
+				process.kill(grandchildPid, 0);
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			} catch {
+				return;
+			}
+		}
+		throw new Error(`grandchild process ${grandchildPid} survived the abort`);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
