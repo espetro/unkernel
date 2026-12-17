@@ -5,6 +5,7 @@
 //   js/node.ts -> dist/node.mjs   Node entry ("unkernel" under the node condition, "unkernel/node")
 //   js/web.ts  -> dist/web.mjs    web entry ("unkernel" elsewhere, "unkernel/web")
 //   js/cli.ts  -> dist/cli.mjs    `npx unkernel`
+//   js/mcp-cli.ts -> dist/mcp-cli.mjs  `npx unkernel-mcp`
 //   vendor/build/bundle/unkernel.wasm -> dist/unkernel.wasm
 //                                 (kernel/build.sh base; UNKERNEL_BUNDLE=path takes
 //                                 another, e.g. a KW_BASE_OUT build; every entry finds it
@@ -94,9 +95,9 @@ const DATA_URL = "data:text/javascript,";
 const nodeWorkerUrl = (s: string) =>
 	`new URL(${JSON.stringify(DATA_URL + (JSON.parse(s) as string).replace(/[%#?\t\n\r]/g, (c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`))})`;
 const WORKERS: WorkerSpec[] = [
-	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
-	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
-	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "cpu", starter: "js/node/cpu.ts", entry: "js/node/cpu-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs", "mcp-cli.mjs"] },
+	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs", "mcp-cli.mjs"], nested: ["cpu"] },
+	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs", "mcp-cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
@@ -202,7 +203,7 @@ export default defineBuildConfig({
 	entries: [
 		{
 			type: "bundle",
-			input: ["./js/node.ts", "./js/web.ts", "./js/cli.ts"],
+			input: ["./js/node.ts", "./js/web.ts", "./js/cli.ts", "./js/mcp-cli.ts"],
 			license: false, // no bundled dependencies
 		},
 	],
@@ -268,7 +269,7 @@ export default defineBuildConfig({
 				throw new Error(`dist/web.mjs imports "${spec}" (via ${file}); the web entry must stay free of Node built-ins and dependencies`);
 			// Each entry carries its own platform's kernel worker inlined as a string and not the
 			// other's, and nothing refers to a worker's source file.
-			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"]) {
+			for (const entry of ["node.mjs", "web.mjs", "cli.mjs", "mcp-cli.mjs"]) {
 				const { files } = await reach(entry);
 				for (const w of WORKERS) {
 					const has = [...files.values()].some((code) => code.includes(workerMark(w.name)));
@@ -283,7 +284,7 @@ export default defineBuildConfig({
 			}
 			// The bundled-kernel URL and the package root (fetchDistro) must be resolved relative to
 			// the entry itself, not a shared chunk.
-			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"]) {
+			for (const entry of ["node.mjs", "web.mjs", "cli.mjs", "mcp-cli.mjs"]) {
 				const code = await readFile(path.join(dist, entry), "utf8");
 				if (!code.includes(`new URL("./unkernel.wasm", import.meta.url)`))
 					throw new Error(`dist/${entry} does not locate unkernel.wasm next to itself`);
@@ -318,7 +319,7 @@ export default defineBuildConfig({
 				if (TAILSCALE_MARKS.some((m) => code(f).includes(m))) tsChunks.push(f);
 			function code(f: string): string { return codes.get(f)!; }
 			if (!tsChunks.length) throw new Error("no dist file holds the Tailscale client (TAILSCALE_MARKS)");
-			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
+			for (const entry of ["node.mjs", "web.mjs", "cli.mjs", "mcp-cli.mjs"])
 				for (const f of await staticReach(entry))
 					if (tsChunks.includes(f)) throw new Error(`dist/${entry} reaches the Tailscale client (dist/${f}) statically, or one of its kernel workers holds it; it must load only for net.tailscale (a dynamic import)`);
 			if (!tsChunks.every((f) => f.startsWith("_chunks/")) || ![...codes.values()].some((c) => tsChunks.some((f) => c.includes(`import("./${path.basename(f)}")`))))
@@ -331,7 +332,7 @@ export default defineBuildConfig({
 				throw new Error("dist/web.mjs does not locate virgl.mjs next to itself");
 			if (!web.files.get("web.mjs")!.includes(`new URL("./virgl.wasm", import.meta.url)`))
 				throw new Error("dist/web.mjs does not locate virgl.wasm next to itself (bundlers would not emit it)");
-			for (const entry of ["node.mjs", "web.mjs", "cli.mjs"])
+			for (const entry of ["node.mjs", "web.mjs", "cli.mjs", "mcp-cli.mjs"])
 				for (const [file] of (await reach(entry)).files)
 					if (GL_FILES.includes(path.basename(file))) throw new Error(`dist/${entry} imports ${file} statically; the GL renderer must load only for createKernel({ gl })`);
 			if (!(await readFile(path.join(dist, "virgl.mjs"), "utf8")).includes(`new URL("virgl.wasm",import.meta.url)`))
