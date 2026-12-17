@@ -549,6 +549,206 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	return out;
 }
 
+export const SNAPSHOT_DIGEST_ALGORITHM = "sha256-structural-v1" as const;
+
+const SNAPSHOT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const DIGEST_PREFIX = encoder.encode("unkernel.snapshot.sha256-structural.v1\0");
+
+export class SnapshotIntegrityError extends Error {
+	readonly code = "SNAPSHOT_INTEGRITY";
+	readonly expected: string;
+	readonly actual: string;
+	constructor(expected: string, actual: string) {
+		super(`unkernel snapshot digest mismatch: expected ${expected}, got ${actual}`);
+		this.name = "SnapshotIntegrityError";
+		this.expected = expected;
+		this.actual = actual;
+	}
+}
+
+export interface SnapshotDecodeOptions {
+	/** Trusted SHA-256 structural digest required before the decoded snapshot is returned. */
+	digest?: string;
+}
+
+export function validSnapshotDigest(digest: string): boolean {
+	return SNAPSHOT_DIGEST_RE.test(digest);
+}
+
+function assertSnapshotDigest(digest: string): string {
+	if (!validSnapshotDigest(digest)) throw new Error(`invalid unkernel snapshot digest ${JSON.stringify(digest)}`);
+	return digest;
+}
+
+async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+	if (!globalThis.crypto?.subtle) throw new Error("SHA-256 snapshot digests need WebCrypto crypto.subtle");
+	return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", data as Uint8Array<ArrayBuffer>));
+}
+
+const OVERLAY_PARTS_DIGEST_PREFIX = encoder.encode("unkernel.snapshot.overlay-parts.v1\0");
+
+/**
+ * Hash one overlay's deterministic logical encoding parts without making a
+ * contiguous overlay copy: part count, then each part length and part hash.
+ * The logical parts are fixed by encodeOverlayParts() (4-byte count, 8-byte
+ * record header, optional 4096-byte block), independent of transport chunking.
+ */
+async function overlayPartsHash(parts: Uint8Array[]): Promise<Uint8Array> {
+	const hashes = await Promise.all(parts.map((part) => sha256Bytes(part)));
+	const root = new Uint8Array(OVERLAY_PARTS_DIGEST_PREFIX.length + 4 + parts.length * (4 + 32));
+	root.set(OVERLAY_PARTS_DIGEST_PREFIX, 0);
+	const dv = new DataView(root.buffer);
+	let at = OVERLAY_PARTS_DIGEST_PREFIX.length;
+	dv.setUint32(at, parts.length, true);
+	at += 4;
+	for (let i = 0; i < parts.length; i++) {
+		dv.setUint32(at, parts[i]!.byteLength, true);
+		at += 4;
+		root.set(hashes[i]!, at);
+		at += 32;
+	}
+	return sha256Bytes(root);
+}
+
+/** Split a contiguous encoded overlay into the same logical parts encodeOverlayParts() yields, validating structure without copying block data. */
+function encodedOverlayDigestParts(bytes: Uint8Array): Uint8Array[] {
+	if (bytes.byteLength < 4) throw new Error("invalid snapshot disk overlay");
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const count = view.getUint32(0, true);
+	if (count > Math.floor((bytes.byteLength - 4) / 8)) throw new Error("invalid snapshot disk overlay");
+	const parts = [bytes.subarray(0, 4)];
+	let off = 4, previous = -1;
+	for (let i = 0; i < count; i++) {
+		if (off + 8 > bytes.byteLength) throw new Error("truncated snapshot disk overlay");
+		const head = bytes.subarray(off, off + 8);
+		parts.push(head);
+		const record = view.getBigUint64(off, true);
+		const blockIndex = Number(record >> 1n);
+		const zero = (record & 1n) === 1n;
+		const end = off + 8 + (zero ? 0 : 4096);
+		if (!Number.isSafeInteger(blockIndex) || blockIndex <= previous || end > bytes.byteLength) throw new Error("invalid block in snapshot disk overlay");
+		if (!zero) parts.push(bytes.subarray(off + 8, end));
+		previous = blockIndex;
+		off = end;
+	}
+	if (off !== bytes.byteLength) throw new Error("invalid snapshot disk overlay length");
+	return parts;
+}
+
+function hex(bytes: Uint8Array): string {
+	let out = "";
+	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+	return out;
+}
+
+type StructuralDigestPart = { index: number; data?: Uint8Array; hash?: Promise<Uint8Array> };
+
+/**
+ * Digest the exact structural content of one encoding without needing an
+ * incremental host hash primitive: SHA-256 over a domain-separated root made
+ * from the header hash, input hash, chunk count, each chunk index plus
+ * chunk-content hash, and any ordered disk-overlay hashes. Chunk indexes are
+ * bound, so reordering or renumbering chunks changes the digest even when
+ * their bytes do not. Overlay entries use their ordinal in the encoding;
+ * the header binds that ordinal to its disk.
+ */
+async function structuralDigest(header: Uint8Array, input: Uint8Array, chunks: StructuralDigestPart[], overlays: StructuralDigestPart[] = []): Promise<string> {
+	const [headerHash, inputHash, chunkHashes, overlayHashes] = await Promise.all([
+		sha256Bytes(header),
+		sha256Bytes(input),
+		Promise.all(chunks.map((chunk) => chunk.hash ?? sha256Bytes(chunk.data!))),
+		Promise.all(overlays.map((overlay) => overlay.hash ?? sha256Bytes(overlay.data!))),
+	]);
+	const overlayBytes = overlays.length ? 4 + overlays.length * (4 + 32) : 0;
+	const root = new Uint8Array(DIGEST_PREFIX.length + 32 + 32 + 4 + chunks.length * (4 + 32) + overlayBytes);
+	root.set(DIGEST_PREFIX, 0);
+	let at = DIGEST_PREFIX.length;
+	root.set(headerHash, at);
+	at += 32;
+	root.set(inputHash, at);
+	at += 32;
+	const dv = new DataView(root.buffer);
+	dv.setUint32(at, chunks.length, true);
+	at += 4;
+	for (let i = 0; i < chunks.length; i++) {
+		dv.setUint32(at, chunks[i]!.index, true);
+		at += 4;
+		root.set(chunkHashes[i]!, at);
+		at += 32;
+	}
+	if (overlays.length) {
+		dv.setUint32(at, overlays.length, true);
+		at += 4;
+		for (let i = 0; i < overlays.length; i++) {
+			dv.setUint32(at, overlays[i]!.index, true);
+			at += 4;
+			root.set(overlayHashes[i]!, at);
+			at += 32;
+		}
+	}
+	return `sha256:${hex(await sha256Bytes(root))}`;
+}
+
+/** Trusted-input digest of the exact byte stream encodeSnapshotParts(s) would produce. */
+export async function snapshotDigest(s: KernelSnapshot): Promise<string> {
+	const { header, chunks, overlays } = snapshotEncoding(s);
+	const overlayParts: StructuralDigestPart[] = [];
+	for (const overlay of overlays) {
+		if (!overlay) continue;
+		const logicalParts = [...encodeOverlayParts(overlay)];
+		overlayParts.push({ index: overlayParts.length, hash: overlayPartsHash(logicalParts) });
+	}
+	return structuralDigest(header, s.input, chunks.map((index) => ({ index, data: s.memory.subarray(index * CHUNK, (index + 1) * CHUNK) })), overlayParts);
+}
+
+async function digestEncodedSnapshot(bytes: Uint8Array): Promise<string> {
+	if (bytes.byteLength < MAGIC.length + 4) throw badSnapshot("truncated header");
+	if (decoder.decode(bytes.subarray(0, MAGIC.length)) !== MAGIC) throw new Error("not an unkernel snapshot");
+	const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let p = MAGIC.length;
+	const hlen = dv.getUint32(p, true);
+	p += 4;
+	if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
+	if (p + hlen > bytes.byteLength) throw badSnapshot("truncated JSON header");
+	const header = bytes.subarray(p, p + hlen);
+	const h = parseSnapshotHeader(header);
+	p += hlen;
+	if (p + h.inputBytes > bytes.byteLength) throw badSnapshot("truncated console input");
+	const input = bytes.subarray(p, p + h.inputBytes);
+	p += h.inputBytes;
+	const chunks: Array<{ index: number; data: Uint8Array }> = [];
+	for (let i = 0; i < h.chunks; i++) {
+		if (p + 4 + CHUNK > bytes.byteLength) throw badSnapshot("truncated memory chunk");
+		chunks.push({ index: dv.getUint32(p, true), data: bytes.subarray(p + 4, p + 4 + CHUNK) });
+		p += 4 + CHUNK;
+	}
+	const overlays: StructuralDigestPart[] = [];
+	if (h.version === 1) {
+		if (p !== bytes.byteLength) throw badSnapshot("trailing bytes");
+	} else {
+		for (const disk of h.disks) {
+			const n = disk.overlayBytes;
+			if (n === undefined) continue;
+			if (!Number.isSafeInteger(n) || n <= 0 || n > bytes.byteLength - p) throw new Error("snapshot: invalid disk overlay length");
+			const overlayBytes = bytes.subarray(p, p + n);
+			overlays.push({ index: overlays.length, hash: overlayPartsHash(encodedOverlayDigestParts(overlayBytes)) });
+			p += n;
+		}
+		if (p !== bytes.length || !overlays.length) throw new Error("snapshot: invalid disk overlay data");
+	}
+	return structuralDigest(header, input, chunks, overlays);
+}
+
+/** Decode a contiguous encoding after verifying its trusted digest. Prefer streaming verification for large snapshots. */
+export async function decodeSnapshotVerified(bytes: Uint8Array, opts: SnapshotDecodeOptions = {}): Promise<KernelSnapshot> {
+	if (opts.digest !== undefined) {
+		const expected = assertSnapshotDigest(opts.digest);
+		const actual = await digestEncodedSnapshot(bytes);
+		if (actual !== expected) throw new SnapshotIntegrityError(expected, actual);
+	}
+	return decodeSnapshot(bytes);
+}
+
 const SNAPSHOT_HEADER_MAX = 4 * 1024 * 1024;
 const OVERLAY_BLOCK_BYTES = 4096;
 
@@ -790,8 +990,9 @@ function partIterator(parts: SnapshotPartSource): AsyncIterator<Uint8Array> {
 	};
 }
 
-async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: string) => Promise<Uint8Array>): Promise<Map<number, Uint8Array>> {
+async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: string) => Promise<Uint8Array>): Promise<{ overlay: Map<number, Uint8Array>; digestParts: Uint8Array[] }> {
 	let left = overlayBytes;
+	const digestParts: Uint8Array[] = [];
 	const takeOverlay = async (n: number, what: string): Promise<Uint8Array> => {
 		if (n > left) throw new Error("snapshot: invalid disk overlay length");
 		const out = await take(n, what);
@@ -800,12 +1001,14 @@ async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: s
 	};
 	if (overlayBytes < 4) throw new Error("snapshot: invalid disk overlay length");
 	const countBytes = await takeOverlay(4, "disk overlays");
+	digestParts.push(countBytes);
 	const count = new DataView(countBytes.buffer, countBytes.byteOffset, countBytes.byteLength).getUint32(0, true);
 	if (count > Math.floor((overlayBytes - 4) / 8)) throw new Error("invalid snapshot disk overlay");
 	const out = new Map<number, Uint8Array>();
 	let previous = -1;
 	for (let i = 0; i < count; i++) {
 		const head = await takeOverlay(8, "disk overlays");
+		digestParts.push(head);
 		const record = new DataView(head.buffer, head.byteOffset, head.byteLength).getBigUint64(0, true);
 		const blockIndex = Number(record >> 1n);
 		if (!Number.isSafeInteger(blockIndex) || blockIndex <= previous) throw new Error("invalid block in snapshot disk overlay");
@@ -813,6 +1016,7 @@ async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: s
 			out.set(blockIndex, ZERO_BLOCK);
 		} else {
 			const raw = await takeOverlay(OVERLAY_BLOCK_BYTES, "disk overlays");
+			digestParts.push(raw);
 			const block = new Uint8Array(OVERLAY_BLOCK_BYTES);
 			block.set(raw);
 			out.set(blockIndex, block);
@@ -820,7 +1024,7 @@ async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: s
 		previous = blockIndex;
 	}
 	if (left !== 0) throw new Error("invalid snapshot disk overlay length");
-	return out;
+	return { overlay: out, digestParts };
 }
 
 /**
@@ -828,7 +1032,7 @@ async function decodeOverlayPart(overlayBytes: number, take: (n: number, what: s
  * Part boundaries are arbitrary (one-byte parts included); malformed,
  * truncated, out-of-order, duplicate or trailing input is rejected strictly.
  */
-export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<KernelSnapshot> {
+export async function decodeSnapshotParts(parts: SnapshotPartSource, opts: SnapshotDecodeOptions = {}): Promise<KernelSnapshot> {
 	const it = partIterator(parts);
 	let finished = false;
 	try {
@@ -850,23 +1054,27 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 		const hlenBytes = await take(4, "header length");
 		const hlen = new DataView(hlenBytes.buffer, hlenBytes.byteOffset, hlenBytes.byteLength).getUint32(0, true);
 		if (!hlen || hlen > SNAPSHOT_HEADER_MAX) throw badSnapshot("header length is not valid");
-		const h = parseSnapshotHeader(await take(hlen, "JSON header"));
+		const headerBytes = await take(hlen, "JSON header");
+		const h = parseSnapshotHeader(headerBytes);
 		const inputPart = await take(h.inputBytes, "console input");
 		const input = new Uint8Array(inputPart.byteLength);
 		input.set(inputPart);
 		const memory = newSnapshotMemory(h.memoryBytes);
 		const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
 		let previous = -1;
+		const digestChunks: Array<{ index: number; hash: Promise<Uint8Array> }> = [];
 		for (let i = 0; i < h.chunks; i++) {
 			const raw = await take(4 + CHUNK, "memory chunks");
 			const c = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true);
 			if (c >= h.memoryBytes / CHUNK) throw badSnapshot(`memory chunk index ${c} is outside the memory`);
 			if (c <= previous) throw badSnapshot("memory chunks are not strictly ascending");
 			memory.set(raw.subarray(4), c * CHUNK);
+			if (opts.digest !== undefined) digestChunks.push({ index: c, hash: sha256Bytes(raw.subarray(4)) });
 			used[c] = 1;
 			previous = c;
 		}
 		let disks = h.disks as DiskSnapshotState[];
+		const digestOverlays: Array<{ index: number; hash: Promise<Uint8Array> }> = [];
 		if (h.version === 2) {
 			let overlays = 0;
 			const decoded: DiskSnapshotState[] = [];
@@ -877,7 +1085,9 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 					continue;
 				}
 				if (!Number.isSafeInteger(overlayBytes) || overlayBytes <= 0) throw new Error("snapshot: invalid disk overlay length");
-				const overlay = await decodeOverlayPart(overlayBytes, take);
+				const decodedOverlay = await decodeOverlayPart(overlayBytes, take);
+				if (opts.digest !== undefined) digestOverlays.push({ index: digestOverlays.length, hash: overlayPartsHash(decodedOverlay.digestParts) });
+				const overlay = decodedOverlay.overlay;
 				overlays++;
 				decoded.push({ ...state, overlay });
 			}
@@ -893,6 +1103,11 @@ export async function decodeSnapshotParts(parts: SnapshotPartSource): Promise<Ke
 			}
 			if (end.value instanceof Uint8Array && !end.value.length) continue;
 			throw badSnapshot(h.version === 2 ? "invalid disk overlay data" : "trailing byte parts");
+		}
+		if (opts.digest !== undefined) {
+			const expected = assertSnapshotDigest(opts.digest);
+			const actual = await structuralDigest(headerBytes, input, digestChunks, digestOverlays);
+			if (actual !== expected) throw new SnapshotIntegrityError(expected, actual);
 		}
 		return snapshotFromParts(h, memory, used, input, disks);
 	} finally {
