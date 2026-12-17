@@ -2358,7 +2358,12 @@ parts that are easy to get wrong.
   scaling, flow control, go-back-N retransmit, FIN, RST) and UDP flows.
   Each TCP connection goes to a backend (any object with `connect` and
   `lookup`), each UDP flow to its optional `udp`. `net` may also be a spec
-  (Worker mode).
+  (Worker mode), or a raw `NetDevice` that exchanges Ethernet frames with
+  the guest itself. A `NetDevice` may set `mtu` and `features`
+  (`sg`, `txChecksum`, `tso`, `rxChecksum`; each true unless false), which
+  `wasm_driver_net_init` encodes for kwnet. NetStack's own `mtu` is both
+  the device MTU and the DHCP option; its feature defaults stay on because
+  it terminates TCP/UDP itself.
 - The stack answers pings to the gateway and DNS addresses itself; an echo
   request to another host (not one a tunnel routes: that goes to the
   tunnel, net-tunnel.ts) goes to the backend's optional `ping` (3 s, at
