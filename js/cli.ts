@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout,
+	decodeSnapshotParts, directBackend, distroFetcher, domCodeToLinux, encodeSnapshotParts, formatProfile, frameToPpm, isCheckout, readSnapshotProvenance, snapshotProvenanceMismatch, validSnapshotDigest, writeSnapshotProvenance,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -56,7 +56,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
-       [--restore FILE]
+       [--restore FILE [--restore-digest DIGEST | --restore-provenance FILE]] [--save-provenance]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -302,7 +302,13 @@ file also by its size and mtime). A restore
 refuses a disk that was written after the snapshot (by the guest running on after {save}, a
 later boot, or another program), and the first write after a restore makes the
 snapshot unrestorable. A writable image FILE gets a FILE.kwsnap with its write
-generation when a snapshot first includes it.
+generation when a snapshot first includes it. --save-provenance also writes a
+FILE.kwprov JSON manifest for each snapshot. A restore verifies nothing by
+default; --restore-digest DIGEST requires the snapshot's sha256 structural
+digest, and --restore-provenance FILE takes it and the visible metadata from a
+manifest you select. Neither manifest nor digest is read implicitly: transport
+one through a trusted path, since a sibling hash alone detects accidents but
+does not authenticate an attacker who can rewrite both files.
 
 The guest console (hvc0) gets the window size of stdout when it is a TTY, and
 follows its resizes; --size COLSxROWS sets a fixed size instead.
@@ -329,10 +335,31 @@ const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []))
 const initrdArg = opt("initrd");
 const appendArg = opt("append");
 const restorePath = opt("restore");
+const restoreDigestArg = opt("restore-digest");
+const restoreProvenancePath = opt("restore-provenance");
+const saveProvenance = flag("save-provenance");
+if ((restoreDigestArg || restoreProvenancePath) && !restorePath) {
+	process.stderr.write("[host] --restore-digest and --restore-provenance require --restore\n");
+	process.exit(1);
+}
+if (restoreDigestArg && restoreProvenancePath) {
+	process.stderr.write("[host] use only one of --restore-digest and --restore-provenance\n");
+	process.exit(1);
+}
+if (restoreDigestArg && !validSnapshotDigest(restoreDigestArg)) {
+	process.stderr.write("[host] --restore-digest must be sha256: followed by 64 lowercase hex digits\n");
+	process.exit(1);
+}
 let restore: KernelSnapshot | undefined;
 if (restorePath) {
 	try {
-		restore = await decodeSnapshotParts(createReadStream(restorePath, { highWaterMark: 4 * 1024 * 1024 }));
+		const provenance = restoreProvenancePath ? readSnapshotProvenance(restoreProvenancePath) : undefined;
+		const digest = restoreDigestArg ?? provenance?.digest;
+		restore = await decodeSnapshotParts(createReadStream(restorePath, { highWaterMark: 4 * 1024 * 1024 }), digest ? { digest } : {});
+		if (provenance) {
+			const mismatch = snapshotProvenanceMismatch(restore, provenance);
+			if (mismatch) throw new Error(`snapshot provenance does not match: ${mismatch}`);
+		}
 	} catch (e) {
 		process.stderr.write(`[host] cannot load the snapshot ${path.relative(process.cwd(), restorePath) || restorePath}: ${(e as Error).message}\n`);
 		process.exit(1);
@@ -817,6 +844,15 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+		if (saveProvenance) {
+			const tProvenance = performance.now();
+			try {
+				const written = await writeSnapshotProvenance(file, snap);
+				process.stderr.write(`[host] snapshot provenance: ${written.path}, ${written.digest} (written in ${(performance.now() - tProvenance).toFixed(0)} ms)\n`);
+			} catch (e) {
+				process.stderr.write(`[host] snapshot provenance failed: ${(e as Error).message}\n`);
+			}
+		}
 	};
 	try {
 		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
