@@ -14,7 +14,7 @@ The cost is no longer dominated by the sandbox but by the work the sandbox faile
 
 ## The product loop
 
-**Scan, route, migrate, fork, audit**, across five lanes: unkernel (a real Linux kernel compiled to WebAssembly, running unmodified aarch64 user space), Docker on your own hardware, your customer's infrastructure, and external sandboxes such as E2B, Modal and Fly.
+**Scan, route, migrate, fork, audit**, across every lane we can route to: unkernel (a real Linux kernel compiled to WebAssembly, running unmodified aarch64 user space), Docker on your own hardware, your customer's infrastructure, and external sandboxes such as E2B, Modal and Fly.
 
 - **Scan** the workload: language, the syscalls it actually issues, filesystem and network patterns, statefulness, concurrency, latency budget, data volume.
 - **Route** each job to a lane by explicit policy: latency, cost, isolation tier, data gravity, capability tags.

@@ -10,7 +10,7 @@ Frame map against the Doop reference canvas (`pyscriptc`, typed Python to native
 | --- | --- | --- |
 | 1 to 6 | 1 | Thesis, stated plainly, then shown |
 | 7 to 13 | 2 | Why now, the category, the fragmentation |
-| 14 to 21 | 3 | The product loop and the five lanes |
+| 14 to 21 | 3 | The product loop and the lanes |
 | 22 to 27 | 4 | Technical proof, measured |
 | 28 to 32 | 5 | Business, the ask, the close |
 
@@ -28,7 +28,7 @@ We are the layer that decides where each job runs, and that lets you change your
 
 ```
 the backlog        ->  scan  ->  route  ->  migrate  ->  fork  ->  audit
-five lanes         ->  unkernel | docker | your infra | e2b | modal | fly
+lanes              ->  unkernel | docker | your infra | e2b | modal | fly | custom
 one protocol       ->  ACP + MCP, transparent to the agent
 one number         ->  migration cost, 0 to 100, with the checklist
 ```
@@ -80,7 +80,7 @@ audit    what ran, where, what it cost, what it touched,
          what would have happened elsewhere
 ```
 
-Five lanes, one registry, one protocol. The router is not opinionated about unkernel. It is opinionated about the policy, and it is the same router for a laptop and a data centre.
+One registry, one protocol, every lane. The router is not opinionated about unkernel. It is opinionated about the policy, and it is the same router for a laptop and a data centre.
 
 The centre of the loop is the estimator. "Can we run this on a unikernel sandbox?" is answered with a number from 0 to 100 and an ordered checklist: implement this, configure that, validate the other thing.
 
