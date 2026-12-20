@@ -106,6 +106,10 @@ export class LayeredOverlayStore implements OverlayStore {
 		return this.head.sealed;
 	}
 
+	get ephemeral(): boolean {
+		return this.layers.some((layer) => layer.store.ephemeral);
+	}
+
 	async open(identity: string, opts: { onMismatch?: "clear" | "refuse"; write?: boolean } = {}): Promise<StoreIndex> {
 		if (this.#index) return { ...this.#index, keys: new Set(this.#index.keys) };
 		// CowDisk's compatibility default is onMismatch:"clear". That is safe
@@ -223,6 +227,7 @@ export class LayeredOverlayStore implements OverlayStore {
 /** A small copying in-memory OverlayStore, useful for ephemeral generations and conformance tests. */
 export class MemoryOverlayStore implements OverlayStore {
 	readonly name: string;
+	readonly ephemeral = true;
 	readonly blocks = new Map<number, Uint8Array>();
 	gen = 0;
 	uid: string;

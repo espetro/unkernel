@@ -128,7 +128,8 @@ export async function forkFileOverlayGeneration(rootDir: string, parent: Layered
 	return parent.fork((childId) => catalogStore(rootDir, childId, catalogChunks(rootDir)), id);
 }
 
-async function catalogGenerations(rootDir: string): Promise<FileOverlayGenerationMeta[]> {
+/** List every generation metadata record in a catalog, strict about unknown/corrupt entries. */
+export async function listFileOverlayGenerations(rootDir: string): Promise<FileOverlayGenerationMeta[]> {
 	let entries;
 	try {
 		entries = await readdir(rootDir, { withFileTypes: true });
@@ -168,7 +169,7 @@ export async function compactFileOverlayGenerationHead(chain: LayeredOverlayStor
  */
 export async function deleteFileOverlayGeneration(rootDir: string, id: string): Promise<void> {
 	assertId(id);
-	const generations = await catalogGenerations(rootDir);
+	const generations = await listFileOverlayGenerations(rootDir);
 	if (!generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} is missing`);
 	const children = generations.filter((meta) => meta.parent === id).map((meta) => meta.id).sort();
 	if (children.length) throw new OverlayGenerationError(`cannot delete overlay generation ${id}: child generation ${children[0]} depends on it`);
@@ -206,7 +207,7 @@ export async function collectFileOverlayGenerationGarbage(rootDir: string, { dry
 	const chunkDir = join(rootDir, ".chunks");
 	const chunks = catalogChunks(rootDir);
 	const scan = await scanFileChunkStoreEntries(chunkDir);
-	const generations = await catalogGenerations(rootDir);
+	const generations = await listFileOverlayGenerations(rootDir);
 	const referenced = new Set<string>();
 	for (const meta of generations) {
 		for (const key of await scanFileOverlayChunkReferences(generationDir(rootDir, meta.id))) referenced.add(key);
@@ -280,7 +281,7 @@ async function pathExists(path: string): Promise<boolean> {
  */
 export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string): Promise<FileOverlayGenerationFlattenResult> {
 	assertId(id);
-	const generations = await catalogGenerations(rootDir);
+	const generations = await listFileOverlayGenerations(rootDir);
 	if (generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} already exists`);
 	const catalogById = new Map(generations.map((meta) => [meta.id, meta]));
 	const finalRecords = new Map<number, FileOverlayRecordEntry>();

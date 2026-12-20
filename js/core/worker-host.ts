@@ -76,7 +76,7 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], ArrayBuffer[]] {
 	const transfer: ArrayBuffer[] = [];
 	const out = specs.map((s): DiskSpec => {
-		if (s.kind === "data" && s.template instanceof Uint8Array) {
+		if ((s.kind === "data" || s.kind === "file-generations") && s.template instanceof Uint8Array) {
 			const copy = s.template.slice();
 			transfer.push(copy.buffer);
 			return { ...s, template: copy };
