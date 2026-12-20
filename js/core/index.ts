@@ -13,6 +13,8 @@ export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeade
 export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, isZeroBlock, kwsparseHeader, readKwsparse } from "./kwsparse.ts";
 export { CHUNK_STORE_SCHEMA_VERSION, ChunkManifestError, ChunkStore, ChunkStoreIntegrityError, ChunkStoreKeyError, ChunkStoreMissingError, DEFAULT_CHUNK_SIZE, MemoryChunkStoreBackend, assertChunkKey, readChunked, readChunkedParts, validChunkKey, validateChunkManifest, writeChunkedParts } from "./chunk-store.ts";
 export type { ChunkManifest, ChunkManifestChunk, ChunkStoreBackend, ChunkStoreUsage, ChunkWriteStats, ChunkedWriteResult } from "./chunk-store.ts";
+export { LayeredOverlayStore, MemoryOverlayStore, OverlayGenerationError, OverlayGenerationSealedError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId } from "./overlay-generations.ts";
+export type { OverlayGenerationInfo, OverlayGenerationLayer, OverlayGenerationUsage } from "./overlay-generations.ts";
 export type { KwsparseImage } from "./kwsparse.ts";
 export { NetStack, ip4, ip4str } from "./net.ts";
 export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
