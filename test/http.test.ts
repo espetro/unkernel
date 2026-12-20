@@ -279,6 +279,54 @@ test("POST with a string body sends Content-Length", async () => {
 	assert.doesNotMatch(t, /transfer-encoding/i);
 });
 
+test("request bodies do not depend on the Request.body getter", async (t) => {
+	// Firefox exposes the body through arrayBuffer()/text() but not through Request.prototype.body.
+	const desc = Object.getOwnPropertyDescriptor(Request.prototype, "body");
+	assert.ok(desc);
+	Object.defineProperty(Request.prototype, "body", { ...desc, get() { return undefined; } });
+	t.after(() => Object.defineProperty(Request.prototype, "body", desc));
+
+	const f = fake(async (c) => {
+		await c.until((text) => text.endsWith("direct"));
+		c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+		c.end();
+	});
+	const res = await fetchOver(f.connect, "http://localhost:8000/echo", { method: "POST", body: "direct" });
+	assert.equal(await res.text(), "ok");
+	const wire = f.conns[0]!.text;
+	assert.match(wire, /\r\nContent-Length: 6\r\n/i);
+	assert.equal(wire.slice(wire.indexOf("\r\n\r\n") + 4), "direct");
+
+	const inputRequest = fake(respond("HTTP/1.1 204 No Content\r\n\r\n"));
+	await fetchOver(inputRequest.connect, new Request("http://localhost:8000/input-request", { method: "POST", body: "inner" }));
+	const inputWire = inputRequest.conns[0]!.text;
+	assert.match(inputWire, /\r\nContent-Length: 5\r\n/i);
+	assert.equal(inputWire.slice(inputWire.indexOf("\r\n\r\n") + 4), "inner");
+
+	const parts = ["abc", "def"];
+	const stream = new ReadableStream<Uint8Array>({
+		pull(ctl) {
+			const part = parts.shift();
+			if (part === undefined) ctl.close();
+			else ctl.enqueue(enc.encode(part));
+		},
+	});
+	const sf = fake(async (c) => {
+		await c.until((text) => text.endsWith("0\r\n\r\n"));
+		c.send("HTTP/1.1 204 No Content\r\n\r\n");
+	});
+	await fetchOver(sf.connect, "http://localhost:8000/up", { method: "POST", body: stream });
+	const streamed = sf.conns[0]!.text;
+	assert.match(streamed, /\r\nTransfer-Encoding: chunked\r\n/i);
+	assert.equal(streamed.slice(streamed.indexOf("\r\n\r\n") + 4), "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
+});
+
+test("DELETE without a body sends no Content-Length", async () => {
+	const f = fake(respond("HTTP/1.1 204 No Content\r\n\r\n"));
+	await fetchOver(f.connect, "http://localhost:8000/item", { method: "DELETE" });
+	assert.doesNotMatch(f.conns[0]!.text, /content-length|transfer-encoding/i);
+});
+
 test("a Request's body, and bodies of other types, go with Content-Length", async () => {
 	for (const body of [new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3]).buffer, new Blob(["abc"]), new URLSearchParams("a=1&b=2")]) {
 		const f = fake(respond("HTTP/1.1 204 No Content\r\n\r\n"));
