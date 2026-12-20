@@ -51,6 +51,16 @@
   Wasm page to the minimum of `env.memory` (170 to 171), and 120-180 KiB
   of RAM after boot at 512 MiB to 2 GiB (2026-11-28, LLVM 22.1.8 and
   Binaryen 133).
+- Kernel function symbols, in `kw_smp.config` only: `/proc/kallsyms` has
+  text symbols for troubleshooting while the UP kernel stays lean;
+  KALLSYMS_ALL's data symbols stay off. The SMP `vmlinux32.wasm` grows
+  501,087 bytes (10,778,694 to 11,279,781), +289,334 bytes with `gzip -n
+  -9` (3,412,977 to 3,702,311); 464 KiB less memory is available after a
+  2 GiB boot, while the median guest time to `/init` is unchanged within
+  noise across three alternating 2-CPU boots (64.2 to 63.8 ms). This does
+  not by itself make `/proc/PID/wchan` useful: a task's suspended wasm
+  stack is opaque to the kernel, so arch/wasm still needs a separate
+  wait-site design (2026-12-20, LLVM 22.1.8 and Binaryen 133).
 - OVERLAY_FS without optional features (data-disk.md; +116 KiB, 43 KiB
   gzip), the devices (devices.md), 9p (devices.md).
 - kwvirtio with DRM, DRM_VIRTIO_GPU and DRM_VIRTIO_GPU_KMS (devices.md),
