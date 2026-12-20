@@ -36,6 +36,41 @@ function elf(machine: number, dynamic = false): Buffer {
 	return b;
 }
 
+function leb(value: number): Buffer {
+	const out: number[] = [];
+	do {
+		let byte = value % 128;
+		value = Math.floor(value / 128);
+		if (value) byte |= 0x80;
+		out.push(byte);
+	} while (value);
+	return Buffer.from(out);
+}
+
+function wasmString(value: string): Buffer {
+	const data = Buffer.from(value);
+	return Buffer.concat([leb(data.byteLength), data]);
+}
+
+function wasmSection(id: number, payload: Buffer): Buffer {
+	return Buffer.concat([Buffer.from([id]), leb(payload.byteLength), payload]);
+}
+
+function wasmModule(imports: Array<[string, string, number?, number?]>, exports: string[] = []): Buffer {
+	const importPayloads = imports.map(([module, name, kind = 0, memoryFlags = 3]) => {
+		const descriptor = kind === 2 ? Buffer.concat([Buffer.from([memoryFlags]), leb(1), ...(memoryFlags & 1 ? [leb(1)] : [])]) : Buffer.from([0]);
+		return Buffer.concat([wasmString(module), wasmString(name), Buffer.from([kind]), descriptor]);
+	});
+	const importSection = wasmSection(2, Buffer.concat([leb(importPayloads.length), ...importPayloads]));
+	const exportPayloads = exports.map((name) => Buffer.concat([wasmString(name), Buffer.from([0, 0])]));
+	const exportSection = exports.length ? wasmSection(7, Buffer.concat([leb(exportPayloads.length), ...exportPayloads])) : Buffer.alloc(0);
+	return Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), importSection, exportSection]);
+}
+
+function wasmComponent(): Buffer {
+	return Buffer.from([0, 0x61, 0x73, 0x6d, 0x0d, 0, 1, 0]);
+}
+
 function route(report: ScanReport, name: ScanRoute) {
 	const r = report.routes.find((x) => x.route === name);
 	assert.ok(r, `missing ${name} route`);
@@ -80,11 +115,160 @@ test("a WASI module routes to host-side WASI acceleration", async () => {
 	const dir = tempdir();
 	try {
 		const file = path.join(dir, "tool.wasm");
-		writeFileSync(file, Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), Buffer.from("wasi_snapshot_preview1")]));
+		writeFileSync(file, wasmModule([["wasi_snapshot_preview1", "fd_write"]], ["_start"]));
 		const report = await scanWorkload(file);
 		assert.equal(report.target.format, "wasm");
 		assert.equal(report.target.runtime, "wasi-preview1");
 		assert.equal(route(report, "host-wasi").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a preview0-only WASI module is not mislabeled as preview1", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "tool.wasm");
+		writeFileSync(file, wasmModule([["wasi_unstable", "fd_write"]], ["_start"]));
+		const report = await scanWorkload(file);
+		assert.equal(report.target.runtime, "wasi-preview0");
+		assert.equal(route(report, "host-wasi").fit, "recommended");
+		assert.ok(codes(report).includes("UKSCAN005"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a wasi-threads module records the shared-memory channel boundary", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "threads.wasm");
+		writeFileSync(file, wasmModule([
+			["wasi_snapshot_preview1", "fd_write"],
+			["wasi", "thread-spawn"],
+			["env", "memory", 2],
+		], ["_start", "wasi_thread_start"]));
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "recommended");
+		assert.ok(codes(report).includes("UKSCAN008"));
+		assert.ok(!codes(report).includes("UKSCAN009"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("wasi-threads without shared memory or its thread export is blocked before startup", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "threads.wasm");
+		const memoryUnshared = wasmModule([
+			["wasi_snapshot_preview1", "fd_write"],
+			["wasi", "thread-spawn"],
+		], ["_start", "wasi_thread_start"]);
+		writeFileSync(file, memoryUnshared);
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "blocked");
+		assert.match(route(report, "host-wasi").reasons.join(" "), /shared env\.memory/);
+		assert.ok(codes(report).includes("UKSCAN011"));
+
+		writeFileSync(file, wasmModule([
+			["wasi_snapshot_preview1", "fd_write"],
+			["wasi", "thread-spawn"],
+			["env", "memory", 2],
+		], ["_start"]));
+		const missingExport = await scanWorkload(file);
+		assert.equal(route(missingExport, "host-wasi").fit, "blocked");
+		assert.match(route(missingExport, "host-wasi").reasons.join(" "), /wasi_thread_start/);
+		assert.ok(codes(missingExport).includes("UKSCAN012"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("unsupported wasm imports block the strict host-WASI fast path", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "tool.wasm");
+		writeFileSync(file, wasmModule([
+			["wasi_snapshot_preview1", "fd_write"],
+			["env", "host_syscall"],
+		], ["_start"]));
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "blocked");
+		assert.match(route(report, "host-wasi").reasons.join(" "), /env\.host_syscall/);
+		assert.ok(codes(report).includes("UKSCAN009"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a WASI import without a _start function export is not a runnable command", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "library.wasm");
+		writeFileSync(file, wasmModule([["wasi_snapshot_preview1", "fd_write"]]));
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "blocked");
+		assert.match(route(report, "host-wasi").reasons.join(" "), /_start/);
+		assert.ok(codes(report).includes("UKSCAN014"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an imported wasm64 memory is outside the preview1 host-WASI seam", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "memory64.wasm");
+		writeFileSync(file, wasmModule([
+			["wasi_snapshot_preview1", "fd_write"],
+			["env", "memory", 2, 7],
+		], ["_start"]));
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "blocked");
+		assert.match(route(report, "host-wasi").reasons.join(" "), /wasm64 memory/);
+		assert.ok(codes(report).includes("UKSCAN013"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a wasm component does not masquerade as a preview1 core module", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "component.wasm");
+		writeFileSync(file, wasmComponent());
+		const report = await scanWorkload(file);
+		assert.equal(report.target.runtime, "component");
+		assert.equal(route(report, "host-wasi").fit, "blocked");
+		assert.ok(codes(report).includes("UKSCAN007"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a raw WASI import string outside the import section is not evidence", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "fake.wasm");
+		writeFileSync(file, Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), Buffer.from("wasi_snapshot_preview1")]));
+		const report = await scanWorkload(file);
+		assert.notEqual(report.target.runtime, "wasi-preview1");
+		assert.notEqual(route(report, "host-wasi").fit, "recommended");
+		assert.ok(codes(report).includes("UKSCAN010"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a pure _start core module is feasible but not claimed as proven WASI", async () => {
+	const dir = tempdir();
+	try {
+		const file = path.join(dir, "pure.wasm");
+		writeFileSync(file, wasmModule([], ["_start"]));
+		const report = await scanWorkload(file);
+		assert.equal(route(report, "host-wasi").fit, "feasible");
+		assert.ok(codes(report).includes("UKSCAN006"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
