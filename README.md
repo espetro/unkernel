@@ -746,6 +746,35 @@ spawned while the leader is running; this is lifecycle cleanup, not isolation.
 The guest's emulated Node.js remains the compatible fallback for arbitrary
 filesystem, network and process behavior.
 
+`hostFetchCommand()` builds a GET-only command whose request runs on the host.
+This is explicit acceleration for trusted download/bootstrap paths, not a
+transparent curl replacement: the request uses the host user's resolver,
+network reachability and TLS implementation, so it can reach services the
+guest's own network policy cannot. An allow rule is required; use `true`
+only when every guest process may use the host network as an HTTP(S) client:
+
+```js
+const vm = await createKernel({
+  commands: {
+    kwfetch: hostFetchCommand({ allow: ["example.com", "*.cdn.example"] }),
+  },
+});
+await vm.exec("sh", ["-c", "kwfetch https://example.com/file > /tmp/file"]);
+```
+
+The guest command is `kwfetch URL`: it streams a successful (2xx) response
+body to stdout and rejects other methods, request bodies and curl options.
+When the host exposes redirect responses for inspection, redirects are
+followed and every target is checked against the same rule. Exact hosts and
+`"*.suffix"` patterns match by host name; a callback can
+inspect the whole URL and process context. `timeoutMs`, `maxBodyBytes` and
+`maxRedirects` bound the host request. A browser host that exposes only
+opaque redirect responses rejects those redirects rather than letting them
+escape the allow rule. Browser fetch constraints still apply in a browser
+host: CORS, mixed-content rules and the page's origin. The guest's curl/wget
+remain the compatibility path; use this only where the host trust and network
+boundary is explicit.
+
 ### Mount host files
 
 ```js
