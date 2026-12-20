@@ -61,10 +61,17 @@ function wasmModule(imports: Array<[string, string, number?, number?]>, exports:
 		const descriptor = kind === 2 ? Buffer.concat([Buffer.from([memoryFlags]), leb(1), ...(memoryFlags & 1 ? [leb(1)] : [])]) : Buffer.from([0]);
 		return Buffer.concat([wasmString(module), wasmString(name), Buffer.from([kind]), descriptor]);
 	});
+	const typeSection = wasmSection(1, Buffer.concat([leb(1), Buffer.from([0x60, 0, 0])]));
 	const importSection = wasmSection(2, Buffer.concat([leb(importPayloads.length), ...importPayloads]));
-	const exportPayloads = exports.map((name) => Buffer.concat([wasmString(name), Buffer.from([0, 0])]));
+	const functionSection = wasmSection(3, Buffer.concat([leb(1), leb(0)]));
+	const functionIndex = imports.filter(([, , kind = 0]) => kind === 0).length;
+	const exportPayloads = exports.map((name) => Buffer.concat([wasmString(name), Buffer.from([0]), leb(functionIndex)]));
 	const exportSection = exports.length ? wasmSection(7, Buffer.concat([leb(exportPayloads.length), ...exportPayloads])) : Buffer.alloc(0);
-	return Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), importSection, exportSection]);
+	const body = Buffer.concat([leb(2), leb(0), Buffer.from([0x0b])]);
+	const codeSection = wasmSection(10, Buffer.concat([leb(1), body]));
+	const module = Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]), typeSection, importSection, functionSection, exportSection, codeSection]);
+	new WebAssembly.Module(module); // keep every synthetic positive fixture a valid core module
+	return module;
 }
 
 function wasmComponent(): Buffer {
