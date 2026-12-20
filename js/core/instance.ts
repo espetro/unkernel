@@ -160,13 +160,15 @@ export interface CreateKernelOptions {
 	distro?: DistroSource;
 	/**
 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
-	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
-	 * eth0). The instance closes it (and its backend) when the kernel exits.
-	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
-	 * (Tailscale's code loads only then; its events go to onTailscale).
+	 * NetDevice, the shorthand "offline" (the device exists and reaches
+	 * nowhere), or a spec ({ kind: "net", backend: { kind: "direct" } } on
+	 * Node, { kind: "wisp", servers }, or { kind: "offline" }). Default:
+	 * none (the guest has no eth0). The instance closes it (and its backend)
+	 * when the kernel exits. Worker mode takes a spec or "offline". A spec's
+	 * `tailscale` joins a tailnet (Tailscale's code loads only then; its
+	 * events go to onTailscale).
 	 */
-	net?: NetDevice | NetBackend | NetSpec;
+	net?: NetDevice | NetBackend | NetSpec | "offline";
 	/**
 	 * Events of the `net.tailscale` node, on this thread in both modes:
 	 * "state" (save it and pass it as `tailscale.state` next time: the
@@ -1233,6 +1235,7 @@ interface BootContext {
 
 /** Normalize boot options and check the snapshot before preparing any devices. */
 export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootContext & { options: T } {
+	if (opts.net === "offline") opts = { ...opts, net: { kind: "net", backend: { kind: "offline" } } } as T;
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
@@ -1319,8 +1322,9 @@ export async function bootLocalKernel(
 	let net: NetDevice | undefined;
 	try {
 		if (isNetSpec(opts.net) && opts.net.tailscale && !opts.netTunnel) tailscale = await startTailscale(platform.tailscale, opts.net.tailscale, opts.onTailscale, log);
-		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale)
-			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
+		const optNet = opts.net as NetDevice | NetBackend | NetSpec | undefined;
+		net = !optNet ? undefined : isNetSpec(optNet) ? buildNet(optNet, platform.devices, devCtx, opts.netTunnel ?? tailscale)
+			: isBackend(optNet) ? new NetStack({ backend: optNet, log: opts.log }) : optNet;
 	} catch (e) {
 		void tailscale?.close();
 		throw e;

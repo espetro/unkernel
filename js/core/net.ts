@@ -174,6 +174,34 @@ export interface NetTunnelResolver {
 	port: number;
 }
 
+const offlineError = () => Object.assign(new Error("network offline"), { code: "ENETUNREACH" });
+
+/**
+ * A backend that attaches the network device but reaches nowhere: TCP is
+ * reset, UDP is unreachable, DNS fails, and no host socket or lookup is
+ * ever attempted. Useful when a snapshot that had a network device is
+ * restored in a context where the guest must not reach the network.
+ */
+export function offlineBackend(): NetBackend {
+	return {
+		connect(_addr, ev) {
+			const conn: NetConnection = {
+				write() {},
+				end() {},
+				destroy() {},
+				pause() {},
+				resume() {},
+				buffered: 0,
+			};
+			queueMicrotask(() => ev.onClose(offlineError()));
+			return conn;
+		},
+		lookup() {
+			return Promise.reject(offlineError());
+		},
+	};
+}
+
 export interface NetStackOptions {
 	backend: NetBackend;
 	/** A layer-3 tunnel beside the backend (NetTunnel). */

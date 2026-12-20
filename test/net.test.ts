@@ -9,11 +9,12 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import dgram from "node:dgram";
-import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
+import { NetStack, UDP_IDLE_MS, ip4, ip4str, offlineBackend, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
 import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
+import { buildNet, coreDevices } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
@@ -156,6 +157,50 @@ test("UDP flows: one per guest port and remote, replies from the remote, local a
 	assert.ok(flows.every((f) => f.closed || f === flows[1]));
 	assert.equal(stack.udp.size, 0);
 	assert.equal(stack.udpSweep, null);
+});
+
+test("offline backend refuses TCP, UDP and DNS without host I/O", async () => {
+	const backend = offlineBackend();
+	assert.equal(backend.udp, undefined);
+	let closed: Error | null | undefined;
+	const conn = backend.connect({ host: "93.184.215.14", port: 443 }, {
+		onConnect() { assert.fail("offline connect connected"); },
+		onData() { assert.fail("offline connect sent data"); },
+		onEnd() { assert.fail("offline connect ended cleanly"); },
+		onDrain() {},
+		onClose(e) { closed = e; },
+	});
+	conn.write(new Uint8Array([1]));
+	conn.end();
+	conn.pause();
+	conn.resume();
+	conn.destroy();
+	await until(() => closed !== undefined);
+	assert.equal((closed as { code?: string } | null)?.code, "ENETUNREACH");
+	await assert.rejects(backend.lookup("example.com"), (e: unknown) => (e as { code?: string }).code === "ENETUNREACH");
+
+	const { stack, out } = mkStack(backend);
+	stack.send(tcp(40000, ip4("93.184.215.14"), 443, 1000, 0, 2));
+	stack.send(udp(40001, ip4("8.8.8.8"), 53, new Uint8Array([0])));
+	await until(() => out.length === 2);
+	const rst = out.find((r) => r.proto === 6);
+	const icmp = out.find((r) => r.proto === 1);
+	assert.equal(rst?.flags, 4 | 16, "TCP is reset");
+	assert.equal(icmp?.icmpType, 3);
+	assert.equal(icmp?.f[35], 3, "UDP is port-unreachable");
+	stack.close();
+});
+
+test("the offline network spec builds the universal offline backend", async () => {
+	const stack = buildNet({ kind: "net", backend: { kind: "offline" } }, coreDevices, {
+		module: await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+		log: () => {},
+		onDiskError: () => {},
+	});
+	assert.ok(stack instanceof NetStack);
+	assert.equal(stack.backend.udp, undefined);
+	await assert.rejects(stack.backend.lookup("example.com"), /network offline/);
+	stack.close();
 });
 
 test("UDP flows: idle ones expire, the least recently used goes past the limit", () => {

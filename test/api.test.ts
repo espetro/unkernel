@@ -1295,6 +1295,21 @@ console.log(stdout.trim());
 		});
 	});
 
+	for (const { worker, name } of MODES) test(`net "offline" restores a network snapshot with the device present but no traffic (${name})`, async (t) => {
+		const vm = await boot(t, { worker, log: () => {}, net: { kind: "net", backend: { kind: "direct" }, hostLoopback: true } });
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		const at = a.s.text.length;
+		vm.write("/usr/lib/kw/net wait; echo net-ready\n");
+		await a.waitFor(/^net-ready/m, at);
+		const snap = await vm.snapshot({ stop: true });
+
+		const restored = await boot(t, { worker, log: () => {}, restore: snap, net: "offline" });
+		const proof = await restored.exec("sh", ["-c", "ip link show eth0 >/dev/null 2>&1; echo link:$?; wget -q -T 2 -O /dev/null http://example.com/ 2>/dev/null; echo wget:$?"]);
+		assert.match(proof.stdout, /link:0/);
+		assert.match(proof.stdout, /wget:[1-9]/);
+	});
+
 	for (const { worker, name } of MODES) test(`Wisp networking through UNKERNEL_TEST_WISP (${name})`, { skip: !process.env.UNKERNEL_TEST_WISP && "set UNKERNEL_TEST_WISP=wss://... (needs internet)" }, async (t) => {
 		const logs: string[] = [], servers = process.env.UNKERNEL_TEST_WISP!.split(",");
 		const headers = { Origin: "http://localhost" };   // Node's WebSocket sends none, and some servers want one
