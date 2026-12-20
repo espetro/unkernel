@@ -638,7 +638,10 @@ opaque redirect responses rejects those redirects rather than letting them
 escape the allow rule. Browser fetch constraints still apply in a browser
 host: CORS, mixed-content rules and the page's origin. The guest's curl/wget
 remain the compatibility path; use this only where the host trust and network
-boundary is explicit.
+boundary is explicit. `decompress: "gzip"` optionally decodes artifact gzip
+payloads (for example `.tar.gz`/`.tgz`, not HTTP content encoding) on the host
+before streaming stdout; use a distinct command name for gzip artifacts because
+uncompressed responses then fail, and `maxBodyBytes` caps decoded bytes.
 
 ### Mount host files
 

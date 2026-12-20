@@ -17,8 +17,10 @@ export interface HostFetchCommandOptions {
 	fetch?: typeof fetch;
 	/** Optional total request timeout in milliseconds. Default no timeout. */
 	timeoutMs?: number;
-	/** Optional response body byte cap. Default no cap. */
+	/** Optional response body byte cap. Default no cap. When decompress is set, this caps decoded output bytes. */
 	maxBodyBytes?: number;
+	/** Decode an artifact-compressed response payload before stdout. Currently "gzip", for .tar.gz/.tgz-style payloads; HTTP Content-Encoding is already handled by fetch. Default no artifact decoding. */
+	decompress?: "gzip";
 	/** Redirects followed. Default 10. */
 	maxRedirects?: number;
 }
@@ -57,7 +59,7 @@ const parseUrl = (value: string): URL => {
 	return url;
 };
 
-const pipeBody = async (response: Response, ctx: HostCommandContext, maxBodyBytes: number | undefined): Promise<void> => {
+const pipeBody = async (response: Response, ctx: HostCommandContext, maxBodyBytes: number | undefined, decompress: "gzip" | undefined): Promise<void> => {
 	const writer = ctx.stdout.getWriter();
 	let total = 0;
 	const write = async (chunk: Uint8Array): Promise<void> => {
@@ -66,11 +68,20 @@ const pipeBody = async (response: Response, ctx: HostCommandContext, maxBodyByte
 		await writer.write(chunk);
 	};
 	try {
-		if (!response.body) {
-			await write(new Uint8Array(await response.arrayBuffer()));
-			return;
+		let body = response.body;
+		if (!body) {
+			const bytes = new Uint8Array(await response.arrayBuffer());
+			body = new Response(bytes).body;
+			if (!body) {
+				await write(bytes);
+				return;
+			}
 		}
-		const reader = response.body.getReader();
+		if (decompress === "gzip") {
+			if (typeof DecompressionStream === "undefined") throw new Error("gzip decompression is not available in this host");
+			body = body.pipeThrough(new DecompressionStream("gzip"));
+		}
+		const reader = body.getReader();
 		try {
 			for (;;) {
 				const next = await reader.read();
@@ -106,6 +117,7 @@ export function hostFetchCommand(options: HostFetchCommandOptions): HostCommand 
 	if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("hostFetchCommand: timeoutMs must be positive");
 	if (options.maxBodyBytes !== undefined && (!Number.isSafeInteger(options.maxBodyBytes) || options.maxBodyBytes < 0)) throw new Error("hostFetchCommand: maxBodyBytes must be a non-negative integer");
 	if (options.maxRedirects !== undefined && (!Number.isSafeInteger(options.maxRedirects) || options.maxRedirects < 0)) throw new Error("hostFetchCommand: maxRedirects must be a non-negative integer");
+	if (options.decompress !== undefined && options.decompress !== "gzip") throw new Error("hostFetchCommand: decompress must be \"gzip\"");
 	const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
 	if (!fetchImpl) throw new Error("hostFetchCommand: this host has no fetch implementation");
 	const maxRedirects = options.maxRedirects ?? 10;
@@ -149,7 +161,7 @@ export function hostFetchCommand(options: HostFetchCommandOptions): HostCommand 
 					await response.body?.cancel().catch(() => {});
 					throw new Error(`${url}: HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`);
 				}
-				await pipeBody(response, ctx, options.maxBodyBytes);
+				await pipeBody(response, ctx, options.maxBodyBytes, options.decompress);
 				return 0;
 			}
 		} catch (e) {
