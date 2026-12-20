@@ -54,9 +54,13 @@
 # must be an ELF program.
 # The shell is the base's busybox (pipefail on any distro); the other
 # commands are the distro's: wget, else curl, for the downloads (Alpine has
-# busybox wget, Debian curl). The download streams straight into its final
-# directory (no copy in /tmp); free space is checked first. One install at a
-# time per tool (flock); an interrupted one leaves nothing behind. Exit 127
+# busybox wget, Debian curl). A host can explicitly register kwshimfetchgz
+# to fetch and gzip-decompress the large gzip artifacts instead; if that
+# accelerated fetch fails, the staged output is discarded and the normal
+# guest download is tried instead. The download
+# streams straight into its final directory (no copy in /tmp); free space is
+# checked first. One install at a time per tool (flock); an interrupted one
+# leaves nothing behind. Exit 127
 # when it cannot install. The packages a download needs first (zstd, pigz,
 # a library) are installed as root: directly, or with `sudo -n` (the
 # distro images' user has it without a password).
@@ -172,7 +176,8 @@ installed && run "$@"  # another call installed it while this one waited
 # its programs are in $part/$top/$tbin; with $dir = ~/.local/bin, each of
 # links is moved there instead; links: its programs for ~/.local/bin, or the
 # names in ~/.local/bin for $dir/$file, $tool when empty)
-top= links= tbin=bin/ alt=
+top= links= tbin=bin/ alt= compression=gz
+unpack_compressed() { die "internal error: no compressed unpacker"; }
 case $name in
 fx)
 	ver=${KW_FX_VERSION:-latest}
@@ -180,7 +185,8 @@ fx)
 	case $ver in v[0-9]*.[0-9]*.[0-9]*) ;; *) die "unexpected version '$ver'" ;; esac
 	url=https://releases.fx.sh/$ver/fx-linux-$fxarch.tar.gz
 	dir=$bin file=fx size=16000000
-	unpack() { tar -xzOf - fx && cat >/dev/null; } ;;
+	unpack() { tar -xOf - fx && cat >/dev/null; }
+	unpack_compressed() { tar -xzOf - fx && cat >/dev/null; } ;;
 claude)
 	B=https://downloads.claude.ai/claude-code-releases
 	ver=${KW_CLAUDE_VERSION:-latest}
@@ -196,8 +202,9 @@ claude)
 	pkg zstd || die "not installed yet, and installing it needs zstd (sudo apk add zstd)"
 	url=$B/$ver/linux-$plat$libc/claude.zst
 	[ -z "$M" ] || { alt=$url; url=$M/claude/claude-code-releases/$ver/linux-arm64/claude.zst; }
-	dir=$HOME/.local/share/claude/versions file=$ver size=400000000
-	unpack() { zstd -dcq; } ;;
+	dir=$HOME/.local/share/claude/versions file=$ver size=400000000 compression=zst
+	unpack() { cat; }
+	unpack_compressed() { zstd -dcq; } ;;
 opencode)
 	scope=@opencode
 	ver=${KW_OPENCODE_VERSION:-}
@@ -214,7 +221,8 @@ opencode)
 	t=linux-$plat$libc
 	url=https://registry.npmjs.org/$scope/cli-$t/-/cli-$t-$ver.tgz
 	dir=$HOME/.opencode/bin file=opencode size=280000000
-	unpack() { tar -xzOf - package/bin/opencode && cat >/dev/null; }
+	unpack() { tar -xOf - package/bin/opencode && cat >/dev/null; }
+	unpack_compressed() { tar -xzOf - package/bin/opencode && cat >/dev/null; }
 	# The musl build links libstdc++ (not in Alpine's image), as bun's does.
 	[ -z "$libc" ] || needlib libstdc++.so.6 libstdc++ libstdc++6 ;;
 node)
@@ -244,7 +252,8 @@ node)
 	url=$N/v$ver/$top.tar.gz
 	[ -z "$M" ] || { alt=$url; url=$M/nodejs/dist/v$ver/$top.tar.gz; }
 	dir=$HOME/.local/share/node file=v$ver size=240000000 links="node npm npx"
-	unpack() { tar -xzof - -C "$part"; }  # -o: not the tarball's owners
+	unpack() { tar -xof - -C "$part"; }  # -o: not the tarball's owners
+	unpack_compressed() { tar -xzof - -C "$part"; }
 	# The musl build links libgcc_s (not in Alpine's image), the glibc one
 	# libatomic (in Debian's: DEBIAN_PACKAGES).
 	if [ -n "$libc" ]; then needlib libgcc_s.so.1 libgcc libgcc-s1; else needlib libatomic.so.1 libatomic libatomic1; fi ;;
@@ -261,7 +270,8 @@ bun)
 	size=$(printf %s "$m" | sed -n 's/.*"unpackedSize":\([0-9][0-9]*\).*/\1/p')
 	[ -n "$ver" ] && [ -n "$url" ] && [ -n "$size" ] || die "unexpected npm metadata for bun $ver"
 	dir=$HOME/.bun/bin file=bun links="bun bunx"
-	unpack() { tar -xzOf - package/bin/bun && cat >/dev/null; }
+	unpack() { tar -xOf - package/bin/bun && cat >/dev/null; }
+	unpack_compressed() { tar -xzOf - package/bin/bun && cat >/dev/null; }
 	# The musl build links libstdc++ (not in Alpine's image), the glibc one
 	# only glibc.
 	[ -z "$libc" ] || needlib libstdc++.so.6 libstdc++ libstdc++6 ;;
@@ -276,7 +286,8 @@ uv)
 	[ -z "$M" ] || { alt=$url; url=$M/github/astral-sh/uv/releases/download/$ver/$top.tar.gz; }
 	# 33 MB unpacked for the glibc build of 0.13.9, 36 MB for the musl one.
 	dir=$bin file=uv size=48000000 links="uvx uv" tbin=
-	unpack() { tar -xzof - -C "$part"; } ;;
+	unpack() { tar -xof - -C "$part"; }
+	unpack_compressed() { tar -xzof - -C "$part"; } ;;
 esac
 
 # --- space ---------------------------------------------------------------------
@@ -299,12 +310,16 @@ case $name in
 opencode|bun)
 	# pigz (zlib's inflate) unpacks opencode's 120 MB tarball in 8 s,
 	# busybox's gunzip in 21 s. pigz is a 0.1 MB package.
-	if pkg pigz; then
-		unpack() { pigz -dc | { tar -xOf - "package/bin/$name" && cat >/dev/null; }; }
+	if command -v kwshimfetchgz >/dev/null 2>&1; then
+		:  # the host gzip-decompresses instead
+	elif pkg pigz; then
+		unpack_compressed() { pigz -dc | { tar -xOf - "package/bin/$name" && cat >/dev/null; }; }
 	fi ;;
 node|uv)
-	if pkg pigz; then
-		unpack() { pigz -dc | tar -xof - -C "$part"; }
+	if command -v kwshimfetchgz >/dev/null 2>&1; then
+		:  # the host gzip-decompresses instead
+	elif pkg pigz; then
+		unpack_compressed() { pigz -dc | tar -xof - -C "$part"; }
 	fi ;;
 esac
 
@@ -323,10 +338,42 @@ trap 'exit 130' INT HUP
 trap 'exit 143' TERM
 # fetch URL: download and unpack it; the pipeline's status in rc.
 fetch() {
+	if [ "$compression" = gz ] && command -v kwshimfetchgz >/dev/null 2>&1; then
+		# Explicit host acceleration: the host fetches and gzip-decompresses;
+		# unpack() reads the uncompressed tar stream.
+		if [ -n "$top" ]; then
+			(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null) &
+		else
+			(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null > "$part") &
+		fi
+		pp=$!
+		wait $pp
+		rc=$?
+		pp=
+		if [ $rc != 0 ]; then
+			# A host can be offline, CORS-limited or unable to reach a mirror
+			# that the guest network reaches. The output is staged, so start
+			# the ordinary guest download from nothing rather than resuming
+			# partial output.
+			say "host artifact fetch failed; trying the guest download"
+			rm -rf "$part"
+			[ -z "$top" ] || mkdir "$part" || die "cannot create $part"
+			if [ -n "$top" ]; then
+				(get "$1" | unpack_compressed) &
+			else
+				(get "$1" | unpack_compressed > "$part") &
+			fi
+			pp=$!
+			wait $pp
+			rc=$?
+			pp=
+		fi
+		return
+	fi
 	if [ -n "$top" ]; then
-		(get "$1" | unpack) &
+		(get "$1" | unpack_compressed) &
 	else
-		(get "$1" | unpack > "$part") &
+		(get "$1" | unpack_compressed > "$part") &
 	fi
 	pp=$!
 	wait $pp
