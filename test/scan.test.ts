@@ -717,6 +717,7 @@ test("root dependency metadata survives directory scan truncation", async () => 
 		assert.ok(report.stats.filesScanned <= 3);
 		assert.ok(report.input.forms.includes("node-package"), JSON.stringify(report.input));
 		assert.ok(codes(report).includes("UKSCAN102"), JSON.stringify(report.diagnostics));
+		assert.ok(codes(report).includes("UKSCAN402"), JSON.stringify(report.diagnostics));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

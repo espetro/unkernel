@@ -1898,6 +1898,7 @@ export async function scanWorkload(inputPath: string, opts: ScanOptions = {}): P
 		facts.forms.add("unknown");
 		diag(facts, "UKSCAN401", "warning", "input", "input was not recognized as an ELF, WASI module, container artifact, Node package or Python project", "scan the workload's binary, image archive, Dockerfile, package root or project root");
 	}
+	if (facts.truncated) diag(facts, "UKSCAN402", "warning", "input", "scan reached configured file, byte, depth or archive bounds; evidence is partial", "scan a narrower package root or explicitly raise scan bounds; do not treat missing evidence as absence");
 	const diagnostics = facts.diagnostics.sort((a, b) => a.code.localeCompare(b.code) || a.message.localeCompare(b.message));
 	const routes = buildRoutes(facts);
 	return {
