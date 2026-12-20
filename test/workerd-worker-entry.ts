@@ -131,6 +131,21 @@ export default {
 				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
 			}
+			if (path === "/cpu") {
+				const memory = memoryMiB(url);
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
+				watch(vm);
+				const started = Date.now();
+				vm.write("echo cpu-ready-$((40+2))\n");
+				const readyMs = await waitFor("cpu-ready-42", 15000);
+				vm.write("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo shellbench-$((40+2))\n");
+				const shellLoopMs = await waitFor("shellbench-42", 20000);
+				vm.write("dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum; echo hashbench-$((40+2))\n");
+				const sha25620MiBMs = await waitFor("hashbench-42", 20000);
+				const result = { ok: true, mode: "cpu", ms: Date.now() - started, readyMs, shellLoopMs, sha25620MiBMs, exactHash: output.includes("cd52d81e25f372e6fa4db2c0dfceb59862c1969cab17096da352b34950c973cc"), stats: stats(vm), tail: output.slice(-200) };
+				await vm.stop().catch(() => {});
+				return Response.json(result);
+			}
 			if (path === "/compile-probe") {
 				let syncOk = false;
 				let syncError = "";

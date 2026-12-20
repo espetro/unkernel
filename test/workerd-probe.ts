@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workerdVersion = "1.20261207.1";
@@ -119,6 +119,42 @@ const config :Workerd.Config = (
 const median = (values: number[]) => {
 	const sorted = [...values].sort((a, b) => a - b);
 	return sorted[Math.floor(sorted.length / 2)] ?? 0;
+};
+
+const nodeCpuBaseline = async (): Promise<any> => {
+	const [{ createKernelOn }, { nodePlatform }] = await Promise.all([
+		import("../js/core/create-kernel.ts"),
+		import("../js/node/platform.ts"),
+	]);
+	const decoder = new TextDecoder();
+	let output = "";
+	const vm = await createKernelOn(nodePlatform(pathToFileURL(opts.kernel)), { memoryMiB, log: () => {} });
+	vm.onOutput((bytes) => {
+		const text = decoder.decode(bytes);
+		output += text;
+		if (text.includes("\x1b[6n")) vm.write("\x1b[1;1R");
+		if (output.length > 30000) output = output.slice(-30000);
+	});
+	const waitFor = async (needle: string, timeoutMs: number): Promise<number> => {
+		const started = Date.now();
+		while (!output.includes(needle)) {
+			if (Date.now() - started > timeoutMs) throw new Error(`node baseline timeout waiting for ${needle}: ${output.slice(-300)}`);
+			await waitMs(20);
+		}
+		return Date.now() - started;
+	};
+	try {
+		vm.write("echo cpu-ready-$((40+2))\n");
+		const readyMs = await waitFor("cpu-ready-42", 15000);
+		vm.write("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo shellbench-$((40+2))\n");
+		const shellLoopMs = await waitFor("shellbench-42", 20000);
+		vm.write("dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum; echo hashbench-$((40+2))\n");
+		const sha25620MiBMs = await waitFor("hashbench-42", 20000);
+		const s = vm.stats();
+		return { readyMs, shellLoopMs, sha25620MiBMs, exactHash: output.includes("cd52d81e25f372e6fa4db2c0dfceb59862c1969cab17096da352b34950c973cc"), jitEnabled: s.jit?.enabled, jitCompiled: s.jit?.compiled, jitFailed: s.jit?.failed };
+	} finally {
+		await vm.stop().catch(() => {});
+	}
 };
 
 const temp = await mkdtemp(path.join(os.tmpdir(), "unkernel-workerd-"));
@@ -257,6 +293,28 @@ try {
 		}
 	} finally {
 		await compileServer.close();
+	}
+
+	console.error("cpu-probe: measuring Node/JIT baseline");
+	const cpuNodeBaseline = await nodeCpuBaseline();
+	console.error(`cpu-probe: Node/JIT shell-20k ${cpuNodeBaseline.shellLoopMs} ms, sha256-20MiB ${cpuNodeBaseline.sha25620MiBMs} ms, jit=${cpuNodeBaseline.jitEnabled}/${cpuNodeBaseline.jitCompiled}`);
+	if (!(cpuNodeBaseline.shellLoopMs > 0) || !(cpuNodeBaseline.sha25620MiBMs > 0) || cpuNodeBaseline.exactHash !== true) throw new Error(`Node cpu baseline missed positive measurements or exact hash: ${JSON.stringify(cpuNodeBaseline)}`);
+	if (cpuNodeBaseline.jitEnabled !== true || !(cpuNodeBaseline.jitCompiled > 0) || cpuNodeBaseline.jitFailed !== 0) {
+		throw new Error(`Node cpu baseline did not exercise the JIT cleanly: ${JSON.stringify(cpuNodeBaseline)}`);
+	}
+
+	const cpuServer = await serve();
+	let cpuProbe: any;
+	try {
+		console.error(`cpu-probe: requesting on ${cpuServer.port}`);
+		cpuProbe = await getJson(cpuServer.port, "/cpu", 30_000);
+		if (!(cpuProbe.shellLoopMs > 0) || !(cpuProbe.sha25620MiBMs > 0) || cpuProbe.exactHash !== true) throw new Error(`cpu probe missed positive measurements or exact hash: ${JSON.stringify(cpuProbe)}`);
+		if (cpuProbe.stats?.jit?.enabled !== false || cpuProbe.stats?.jit?.compiled !== 0 || cpuProbe.stats?.jit?.failed !== 0) {
+			throw new Error(`cpu probe did not keep the JIT disabled cleanly: ${JSON.stringify(cpuProbe.stats?.jit)}`);
+		}
+		console.error(`cpu-probe: shell-20k ${cpuProbe.shellLoopMs} ms, sha256-20MiB ${cpuProbe.sha25620MiBMs} ms`);
+	} finally {
+		await cpuServer.close();
 	}
 
 	const memoryProbe: Record<string, any> = {};
@@ -413,6 +471,18 @@ try {
 				exactState: snapshotRestore.exactState,
 				jitEnabled: snapshotRestore.stats?.jit?.enabled,
 			},
+			cpuProbe: {
+				readyMs: cpuProbe.readyMs,
+				shellLoopMs: cpuProbe.shellLoopMs,
+				sha25620MiBMs: cpuProbe.sha25620MiBMs,
+				exactHash: cpuProbe.exactHash,
+				jitEnabled: cpuProbe.stats?.jit?.enabled,
+				jitCompiled: cpuProbe.stats?.jit?.compiled,
+				jitFailed: cpuProbe.stats?.jit?.failed,
+				nodeJitBaseline: cpuNodeBaseline,
+				shellLoopVsNodeJitRatio: cpuProbe.shellLoopMs / cpuNodeBaseline.shellLoopMs,
+				sha25620MiBVsNodeJitRatio: cpuProbe.sha25620MiBMs / cpuNodeBaseline.sha25620MiBMs,
+			},
 			memoryProbe,
 			crossInvocationSnapshotRestore: {
 				snapshotMs: crossSnapshotSave.snapshotMs,
@@ -444,7 +514,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. memoryProbe checks the exact 32 MiB refusal and snapshot/restore at 48 and 64 MiB, while the main scenarios use 128 MiB. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. cpuProbe measures post-boot wall-clock cost for a 20,000-iteration BusyBox shell arithmetic loop and a 20 MiB sha256sum pipeline under the blocked-codegen fallback, then compares them with the same kernel and commands in Node with the JIT enabled; those microbenchmarks compare CPU fallback cost, not boot time. memoryProbe checks the exact 32 MiB refusal and snapshot/restore at 48 and 64 MiB, while the main scenarios use 128 MiB. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
