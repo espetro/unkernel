@@ -446,13 +446,18 @@ async function walk(root: string, maxFiles: number): Promise<WalkResult> {
 	const files: string[] = [];
 	const rootMetadata = new Set<string>();
 	let truncated = false;
+	let rootHasUnscannedEntries = false;
 	for (const entry of await readdir(root, { withFileTypes: true })) {
-		if (!entry.isFile() || !ROOT_SCAN_METADATA_FILE.test(entry.name)) continue;
+		if (!entry.isFile() || !ROOT_SCAN_METADATA_FILE.test(entry.name)) {
+			if (entry.name !== "node_modules" && entry.name !== ".git" && entry.name !== "dist" && entry.name !== "__pycache__") rootHasUnscannedEntries = true;
+			continue;
+		}
 		const full = path.join(root, entry.name);
 		rootMetadata.add(full);
 		if (files.length < maxFiles) files.push(full);
 		else truncated = true;
 	}
+	if (files.length >= maxFiles && rootHasUnscannedEntries) truncated = true;
 	async function visit(dir: string, depth: number): Promise<void> {
 		if (files.length >= maxFiles || depth > 8) {
 			truncated = truncated || depth > 8;
