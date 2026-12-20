@@ -197,12 +197,18 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
 	const signal = req.signal;
 	if (signal.aborted) throw signalReason(signal);
 
-	// Body: bytes of known length, or a stream to send chunked.
+	// Body: bytes of known length, or a stream to send chunked. Firefox
+	// does not implement Request.prototype.body, so decide from init/method
+	// rather than from that getter; for streams, read init.body itself.
 	let bodyBytes: Uint8Array | null = null;
 	let bodyStream: ReadableStream<Uint8Array> | null = null;
-	if (req.body) {
-		if (streaming) bodyStream = req.body;
-		else bodyBytes = new Uint8Array(await req.arrayBuffer());
+	if (streaming) {
+		if (init?.body instanceof ReadableStream) bodyStream = init.body;
+		else if (req.body) bodyStream = req.body;
+		else throw new TypeError("fetchOver: this engine cannot read a streaming Request body");
+	} else if (method !== "GET" && method !== "HEAD") {
+		const bytes = new Uint8Array(await req.arrayBuffer());
+		if (bytes.length || init?.body != null || req.body) bodyBytes = bytes;
 	}
 
 	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${req.headers.get("host") ?? url.host}\r\n`;
