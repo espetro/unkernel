@@ -7,11 +7,14 @@
 //
 //   node test/chunk-store-bench.ts
 
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { ChunkStore, MemoryChunkStoreBackend, readChunkedParts, writeChunkedParts } from "../js/core/chunk-store.ts";
+import { HttpChunkStoreBackend } from "../js/core/chunk-store-http.ts";
 import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
 
 const bytes = 64 * 1024 * 1024;
@@ -48,4 +51,48 @@ try {
 	await measure("file backend sync", new ChunkStore(new FileChunkStoreBackend(syncDir, "file-chunks", { sync: true })));
 } finally {
 	await rm(syncDir, { recursive: true, force: true });
+}
+
+// Loopback object HTTP is an adapter-cost baseline, not cloud object-store
+// performance: the server keeps committed objects in memory.
+const objects = new Map<string, Buffer>();
+const server = createServer((req, res) => {
+	const key = new URL(req.url ?? "/", "http://bench.invalid").pathname;
+	if (req.method === "PUT") {
+		const parts: Buffer[] = [];
+		req.on("data", (part: Buffer) => parts.push(part));
+		req.on("end", () => {
+			objects.set(key, Buffer.concat(parts));
+			res.statusCode = 200;
+			res.end();
+		});
+		return;
+	}
+	if (req.method === "DELETE") {
+		objects.delete(key);
+		res.statusCode = 204;
+		res.end();
+		return;
+	}
+	if (req.method === "HEAD") {
+		res.statusCode = objects.has(key) ? 200 : 404;
+		res.end();
+		return;
+	}
+	if (req.method === "GET") {
+		const data = objects.get(key);
+		res.statusCode = data ? 200 : 404;
+		res.end(data);
+		return;
+	}
+	res.statusCode = 405;
+	res.end();
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+try {
+	const port = (server.address() as AddressInfo).port;
+	await measure("http object backend loopback", new ChunkStore(new HttpChunkStoreBackend({ baseUrl: `http://127.0.0.1:${port}/` })));
+} finally {
+	server.closeAllConnections();
+	await new Promise<void>((resolve) => server.close(() => resolve()));
 }
