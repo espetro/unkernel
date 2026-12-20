@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Deterministic random differential coverage for file-backed overlay
-// generations: every save/fork/reopen/compaction is compared with a small
+// generations: every save/fork/reopen/compaction/flattening is compared with a small
 // in-memory model of the records a CowDisk should see. Zero-length entries
 // are intentional: they are the shadow records that hide parent blocks.
 //
@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LayeredOverlayStore } from "../js/core/overlay-generations.ts";
-import { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain } from "../js/node/file-overlay-generations.ts";
+import { collectFileOverlayGenerationGarbage, compactFileOverlayGenerationHead, createFileOverlayGeneration, flattenFileOverlayGenerationChain, forkFileOverlayGeneration, openFileOverlayGenerationChain } from "../js/node/file-overlay-generations.ts";
 
 const B = 4096;
 
@@ -41,11 +41,11 @@ async function verify(chain: LayeredOverlayStore, model: ReadonlyMap<number, Uin
 	}
 }
 
-async function randomFileGeneration(seed: number, ops: number): Promise<{ ms: number; forks: number; compactions: number; records: number }> {
+async function randomFileGeneration(seed: number, ops: number): Promise<{ ms: number; forks: number; compactions: number; flattens: number; records: number }> {
 	const dir = await mkdtemp(join(tmpdir(), "unkernel-overlay-random-"));
 	const rnd = prng(seed);
 	const started = performance.now();
-	let forks = 0, compactions = 0, saveSerial = 0;
+	let forks = 0, compactions = 0, flattens = 0, saveSerial = 0;
 	try {
 		await createFileOverlayGeneration(dir, "gen-0");
 		let current = "gen-0";
@@ -90,6 +90,14 @@ async function randomFileGeneration(seed: number, ops: number): Promise<{ ms: nu
 				await chain.open("base");
 				await verify(chain, model);
 			}
+			if ((op + 1) % 41 === 0) {
+				const flat = `flat-${++flattens}`;
+				const flattened = await flattenFileOverlayGenerationChain(dir, chain, flat);
+				chain = flattened.chain;
+				await chain.open("base");
+				current = flat;
+				await verify(chain, model);
+			}
 		}
 		await compactFileOverlayGenerationHead(chain);
 		compactions++;
@@ -97,7 +105,7 @@ async function randomFileGeneration(seed: number, ops: number): Promise<{ ms: nu
 		chain = await openFileOverlayGenerationChain(dir, current);
 		await chain.open("base");
 		await verify(chain, model);
-		return { ms: performance.now() - started, forks, compactions, records: model.size };
+		return { ms: performance.now() - started, forks, compactions, flattens, records: model.size };
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -107,6 +115,7 @@ for (const seed of [1, 2, 3]) {
 	test(`random file-backed generation chain converges to the reference model (seed ${seed})`, async () => {
 		const result = await randomFileGeneration(seed, 120);
 		assert.equal(result.forks, 9);
+		assert.equal(result.flattens, 2);
 		assert.ok(result.records > 0);
 	});
 }
