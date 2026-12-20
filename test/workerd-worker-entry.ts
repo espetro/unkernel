@@ -168,7 +168,8 @@ export default {
 				return Response.json({ ok: true, mode: "compile-probe", syncOk, syncError, asyncOk, asyncError });
 			}
 			if (path === "/snapshot-save") {
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, log: () => {} });
+				const memory = memoryMiB(url);
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
 				watch(vm);
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
@@ -189,7 +190,7 @@ export default {
 				const encoded = await inflateBytes(invocationSnapshot);
 				const decompressionMs = Date.now() - decompressionStarted;
 				const restoreStarted = Date.now();
-				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
+				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
 				watch(restoredVm);
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
@@ -209,7 +210,7 @@ export default {
 				return Response.json(result);
 			}
 			if (!vmPromise) {
-				vmPromise = createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, log: () => {} }).then((vm) => {
+				vmPromise = createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), log: () => {} }).then((vm) => {
 					watch(vm);
 					return vm;
 				});
