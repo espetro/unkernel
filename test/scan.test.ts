@@ -543,6 +543,86 @@ test("berry workspace lock entries keep dependency reachability", async () => {
 	}
 });
 
+test("pnpm workspace importer links reach dependency edges", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "workspace:*" } }));
+		const lock = (edge: string) => `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      localpkg:
+        specifier: workspace:*
+        version: link:packages/localpkg
+
+  packages/localpkg:
+    dependencies:
+      leftpad:
+        specifier: latest
+        version: 1.0.0
+
+snapshots:
+
+  leftpad@1.0.0:${edge}
+
+  sharp@0.33.0: {}
+`;
+
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock(" {}"));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN109"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN112"), JSON.stringify(unreached.diagnostics));
+
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("\n    dependencies:\n      sharp: 0.33.0"));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("pnpm nested workspace links resolve relative importers", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", dependencies: { app: "workspace:*" } }));
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      app:
+        specifier: workspace:*
+        version: link:packages/app
+
+  packages/app:
+    dependencies:
+      lib:
+        specifier: workspace:*
+        version: link:../lib
+
+  packages/lib:
+    dependencies:
+      sharp:
+        specifier: latest
+        version: 0.33.0
+
+snapshots:
+
+  sharp@0.33.0: {}
+`);
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("imprecise pnpm workspace links keep conservative native lockfile evidence", async () => {
 	const dir = tempdir();
 	try {
