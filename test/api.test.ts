@@ -430,6 +430,29 @@ console.log(stdout.trim());
 		assert.match(unsaved.stderr, /reboot: Power down|kernel exited: (halt|power off)/, unsaved.stderr);
 	});
 
+	test("CLI --fork-disks refuses persistent writable disks before boot", async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-cli-fork-refusal-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const cli = fileURLToPath(new URL(process.env.UNKERNEL_DIST ? "../dist/cli.mjs" : "../js/cli.ts", import.meta.url));
+		const run = (args: string[]) => promisify(execFile)(process.execPath, args, { timeout: 10_000 }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+			(e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
+		const disk = path.join(dir, "disk.img");
+		writeFileSync(disk, new Uint8Array(4096));
+		const data = path.join(dir, "data.img");
+		const generations = path.join(dir, "generations");
+		for (const args of [
+			["--disk", disk],
+			["--data", data],
+			["--data-generations", generations],
+		]) {
+			const result = await run([cli, "--distro", "none", "--fork-disks", ...args]);
+			assert.equal(result.code, 1, result.stderr);
+			assert.match(result.stderr, /--fork-disks cannot capture persistent writable --disk\/--data images; use --snapshot/, result.stderr);
+		}
+		assert.equal(existsSync(data), false, "the refusal happens before --data creates an image");
+		assert.equal(existsSync(generations), false, "the refusal happens before --data-generations creates a catalog");
+	});
+
 	test("CLI --fork-disks saves reusable data-disk overlays", async (t) => {
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-cli-fork-"));
 		t.after(() => rmSync(dir, { recursive: true, force: true }));

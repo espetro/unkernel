@@ -892,16 +892,26 @@ function resolveDataTemplate(what: string): { bytes: Uint8Array; from: string } 
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
+const memoryDiskWrites = flag("snapshot");
+const dataPath = opt("data");
+const persistentWritableDisk = (arg: string): boolean => {
+	const ro = arg.endsWith(":ro") && !existsSync(arg);
+	const spec = ro ? arg.slice(0, -3) : arg;
+	return !ro && !/^https?:\/\//.test(spec);
+};
+if (forkDisks && !memoryDiskWrites && (dataPath || opt("data-generations") || diskSpecs.some(persistentWritableDisk))) {
+	process.stderr.write("[host] --fork-disks cannot capture persistent writable --disk/--data images; use --snapshot for in-memory overlays or remove --fork-disks\n");
+	process.exit(1);
+}
 // IMG:ro is IMG read-only (unless a file of that whole name exists).
 const addDisk = async (arg: string) => {
 	const ro = arg.endsWith(":ro") && !existsSync(arg);
 	const spec = ro ? arg.slice(0, -3) : arg;
-	if (!worker) disks.push(await openDisk(spec, { snapshot: flag("snapshot"), readOnly: ro }));
-	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: flag("snapshot"), readOnly: ro });
+	if (!worker) disks.push(await openDisk(spec, { snapshot: memoryDiskWrites, readOnly: ro }));
+	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: memoryDiskWrites, readOnly: ro });
 };
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
-const dataPath = opt("data");
 const diskSizeArg = opt("disk-size");
 if (diskSizeArg && !dataPath) {
 	process.stderr.write("[host] --disk-size requires --data\n");
@@ -1025,6 +1035,7 @@ if (dataGenerationsDir) {
 	process.stderr.write(`[host] data disk: generation ${dataGeneration} in ${dataGenerationsDir} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
 	if (dataChunkStore) process.stderr.write("[host] data disk: chunk bytes use the configured external HTTP object store\n");
 }
+
 if (dataPath) {
 	if (!existsSync(dataPath)) {
 		const template = resolveDataTemplate("--data");
