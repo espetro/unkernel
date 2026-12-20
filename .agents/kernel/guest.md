@@ -289,9 +289,13 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   else of those names (a user's own install) wins. A shell that ran the
   shim keeps it hashed until `hash -r`, which costs one busybox `sh`
   start per call (the shim execs the installed program).
-- The script runs the base's busybox `sh` (pipefail on any distro); its
-  other commands are the distro's. Downloads use wget, else curl: Alpine's
-  busybox wget, Debian's curl (the image has curl and ca-certificates).
+- The script runs the base's busybox `sh` (pipefail on any distro). Metadata
+  downloads use the distro's wget, else curl: Alpine's busybox wget, Debian's
+  curl (the image has curl and ca-certificates). A gzip artifact uses the host's
+  explicit `kwshimfetchgz` command where one is registered (hostFetchCommand
+  with gzip decoding; authoritative once used because streaming downloads cannot
+  safely restart), else the same guest download plus gzip/pigz decoding. Its
+  other commands are the distro's.
   It fails with exit 127 and a message when there is neither, no network
   (no default route) or too little space.
 - The first call installs the newest release, straight from the URLs the
@@ -377,13 +381,17 @@ upstream when the mirror fails; elsewhere from the upstreams only.
 - claude's own auto-updater is left on: it may download a newer version
   into `~/.local/share/claude/versions` in the background and keep the old
   one until it cleans up, so up to twice its size on the data disk.
-- The guest downloads everything itself (TLS in the guest; on the page
-  through Wisp). The page could not fetch for it: downloads.claude.ai
-  sends no CORS headers and is https only; registry.npmjs.org and
-  releases.fx.sh send `Access-Control-Allow-Origin: *`, but the guest's TLS
-  is not the bottleneck any more (claude's `.zst` in 11 s and opencode's
-  tarball in 4 s through the default Wisp server from a server host,
-  2026-11-18).
+- By default the guest downloads everything itself (TLS in the guest; on the
+  page through Wisp). A host can explicitly register `kwshimfetchgz` for
+  trusted gzip artifact downloads, but browser hosts still face
+  CORS/mixed-content and opaque-redirect constraints. The page cannot generally
+  fetch every upstream for it: registry.npmjs.org and releases.fx.sh send
+  `Access-Control-Allow-Origin: *`; browser support for the other artifact
+  hosts needs explicit validation. Large-download guest TLS cost is no longer
+  the dominant cost in the recorded server-host measurement (claude's `.zst`
+  in 11 s and opencode's tarball in 4 s through the default Wisp server,
+  2026-11-18); emulated gzip decompression is the larger artifact cost the
+  optional host hook moves off kwemu.
 
 ## Distro images (`kernel/build.sh distro`, `guest/distro/`)
 

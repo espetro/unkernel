@@ -776,7 +776,10 @@ remain the compatibility path; use this only where the host trust and network
 boundary is explicit. `decompress: "gzip"` optionally decodes artifact gzip
 payloads (for example `.tar.gz`/`.tgz`, not HTTP content encoding) on the host
 before streaming stdout; use a distinct command name for gzip artifacts because
-uncompressed responses then fail, and `maxBodyBytes` caps decoded bytes.
+uncompressed responses then fail, and `maxBodyBytes` caps decoded bytes. Under
+the exact name `kwshimfetchgz` it also accelerates gzip artifact downloads in
+the first-use `fx`/`opencode`/`node`/`bun`/`uv` shims; that opt-in is
+authoritative rather than falling back after a failed download.
 
 ### Mount host files
 
