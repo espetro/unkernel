@@ -123,11 +123,17 @@ test("compressed snapshot chunks preserve forked disk overlays exactly", async (
 	nonzero.fill(7);
 	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[5, nonzero]]) };
 	const store = new ChunkStore(new MemoryChunkStoreBackend());
-	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate" });
+	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate", concurrency: 2 });
+	const disk = written.manifest.disks[0]!;
 	assert.equal(written.manifest.schemaVersion, 2);
 	assert.ok(written.stats.compressedMemoryChunks > 0);
 	assert.equal(written.stats.overlayObjects, 1);
-	const loaded = await readSnapshotChunks(store, written.key);
+	assert.equal(disk.overlayBytes, 4108);
+	assert.equal(disk.overlayEncoding, "deflate");
+	assert.equal(written.stats.compressedOverlayObjects, 1);
+	assert.ok(written.stats.overlayPayloadBytes < written.stats.overlayBytes, `${written.stats.overlayPayloadBytes} should compress below ${written.stats.overlayBytes}`);
+	assert.equal(written.stats.writtenOverlayBytes, written.stats.overlayPayloadBytes);
+	const loaded = await readSnapshotChunks(store, written.key, { concurrency: 2 });
 	assert.deepEqual(loaded.disks[0]!.overlay?.get(5), nonzero);
 	assert.deepEqual(loaded.memory, snapshot.memory);
 });
@@ -228,6 +234,14 @@ test("compressed payload validation rejects overflow and corrupt deflate data", 
 	const truncated = await store.put((await deflateForTest(new Uint8Array(C))).slice(0, 5));
 	const corruptKey = (await store.put(new TextEncoder().encode(JSON.stringify({ ...manifest, chunks: [{ index: 0, key: truncated.key, encoding: "deflate" }] })))).key;
 	await assert.rejects(readSnapshotChunks(store, corruptKey), /deflate|decompresses/);
+
+	const disk = { name: "root", identity: "id", gen: 0, overlayBytes: 4, overlayEncoding: "deflate" };
+	const oversizedOverlay = await store.put(await deflateForTest(new Uint8Array(5)));
+	const oversizedOverlayKey = (await store.put(new TextEncoder().encode(JSON.stringify({ ...manifest, chunks: [], disks: [{ ...disk, overlayKey: oversizedOverlay.key }] })))).key;
+	await assert.rejects(readSnapshotChunks(store, oversizedOverlayKey), /decompresses beyond/);
+	const truncatedOverlay = await store.put((await deflateForTest(new Uint8Array(4))).slice(0, 5));
+	const corruptOverlayKey = (await store.put(new TextEncoder().encode(JSON.stringify({ ...manifest, chunks: [], disks: [{ ...disk, overlayKey: truncatedOverlay.key }] })))).key;
+	await assert.rejects(readSnapshotChunks(store, corruptOverlayKey), /deflate|decompresses|invalid/);
 });
 
 test("CLI checkpoint helpers commit latest only after a complete manifest", async () => {
@@ -289,6 +303,8 @@ test("snapshot manifest validation rejects malformed input strictly", () => {
 	assert.equal(valid.chunks[0]!.index, 1);
 	const compressed = validateSnapshotChunkManifest({ ...valid, schemaVersion: 2, chunks: [{ index: 1, key: `sha256:${"a".repeat(64)}`, encoding: "deflate" }] });
 	assert.equal(compressed.chunks[0]?.encoding, "deflate");
+	const compressedOverlay = validateSnapshotChunkManifest({ ...valid, schemaVersion: 2, disks: [{ name: "root", identity: "id", gen: 0, overlayKey: `sha256:${"a".repeat(64)}`, overlayBytes: 4, overlayEncoding: "deflate" }] });
+	assert.equal(compressedOverlay.disks[0]?.overlayEncoding, "deflate");
 	const key = `sha256:${"b".repeat(64)}`;
 	const base = { ...valid, chunks: [{ index: 0, key }] } as Record<string, unknown>;
 	for (const bad of [
@@ -308,6 +324,9 @@ test("snapshot manifest validation rejects malformed input strictly", () => {
 		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayKey: key }] },
 		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayBytes: 4 }] },
 		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, extra: true }] },
+		{ ...base, disks: [{ name: "root", identity: "id", gen: 0, overlayEncoding: "deflate" }] },
+		{ ...base, schemaVersion: 2, disks: [{ name: "root", identity: "id", gen: 0, overlayEncoding: "deflate" }] },
+		{ ...base, schemaVersion: 2, disks: [{ name: "root", identity: "id", gen: 0, overlayKey: key, overlayBytes: 4, overlayEncoding: "gzip" }] },
 
 	]) assert.throws(() => validateSnapshotChunkManifest(bad), ChunkManifestError);
 	assert.deepEqual(validateSnapshotChunkManifest({

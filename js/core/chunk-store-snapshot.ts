@@ -29,7 +29,10 @@ export interface SnapshotChunkManifestChunk {
 /** JSON form of a disk snapshot state. A forked overlay is content-addressed rather than embedded. */
 export type SnapshotChunkManifestDisk = Omit<DiskSnapshotState, "overlay"> & {
 	overlayKey?: string;
+	/** Logical encoded overlay bytes after inflation, or stored bytes when raw. */
 	overlayBytes?: number;
+	/** Present only when the stored overlay object is deflate-compressed; absent means raw bytes. */
+	overlayEncoding?: "deflate";
 };
 
 export interface SnapshotChunkManifest {
@@ -68,6 +71,8 @@ export interface SnapshotChunkWriteStats {
 	compressionMs: number;
 	overlayObjects: number;
 	overlayBytes: number;
+	compressedOverlayObjects: number;
+	overlayPayloadBytes: number;
 	reusedOverlayObjects: number;
 	writtenOverlayObjects: number;
 	writtenOverlayBytes: number;
@@ -190,7 +195,7 @@ function integer(value: unknown, min: number, field: string): number {
 
 const MANIFEST_FIELDS = new Set(["schemaVersion", "snapshotVersion", "fingerprint", "cpus", "memory64", "memoryBytes", "freeBytes", "monotonicMs", "consoleSize", "inputBytes", "inputKey", "inputEncoding", "chunks", "disks", "devices", "ttys"]);
 const CHUNK_FIELDS = new Set(["index", "key", "encoding"]);
-const DISK_FIELDS = new Set(["name", "identity", "gen", "stamp", "overlayKey", "overlayBytes"]);
+const DISK_FIELDS = new Set(["name", "identity", "gen", "stamp", "overlayKey", "overlayBytes", "overlayEncoding"]);
 
 
 /** Strictly validate untrusted snapshot-manifest data. Device/disk payload shapes remain the snapshot format's shallow JSON data. */
@@ -257,17 +262,24 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 		if (raw.stamp !== undefined && typeof raw.stamp !== "string") bad(`disk ${i} stamp is not a string`);
 		let overlayKey: string | undefined;
 		let overlayBytes: number | undefined;
+		let overlayEncoding: "deflate" | undefined;
+		if (raw.overlayEncoding !== undefined) {
+			if (!compressedSchema) bad(`disk ${i} overlayEncoding requires schemaVersion 2`);
+			if (raw.overlayEncoding !== "deflate") bad(`disk ${i} has unsupported overlayEncoding ${String(raw.overlayEncoding)}`);
+			overlayEncoding = raw.overlayEncoding;
+		}
 		if (raw.overlayKey !== undefined) {
 			if (typeof raw.overlayKey !== "string" || !validChunkKey(raw.overlayKey)) bad(`disk ${i} has an invalid overlayKey`);
 			overlayKey = raw.overlayKey;
 			overlayBytes = integer(raw.overlayBytes, 4, `disk ${i} overlayBytes`);
 		} else if (raw.overlayBytes !== undefined) bad(`disk ${i} overlayBytes is present without overlayKey`);
+		if (overlayKey === undefined && overlayEncoding !== undefined) bad(`disk ${i} overlayEncoding is present without overlayKey`);
 		disks.push({
 			name: raw.name,
 			identity: raw.identity,
 			gen,
 			...(raw.stamp === undefined ? {} : { stamp: raw.stamp }),
-			...(overlayKey === undefined ? {} : { overlayKey, overlayBytes: overlayBytes! }),
+			...(overlayKey === undefined ? {} : { overlayKey, overlayBytes: overlayBytes!, ...(overlayEncoding === undefined ? {} : { overlayEncoding }) }),
 		});
 	}
 	if (!object(value.devices)) bad("devices is not an object");
@@ -354,27 +366,35 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 		inputKey = (await store.put(unsharedBytes(payload.bytes))).key;
 		inputEncoding = payload.encoding;
 	}
-	const compressedSchema = inputEncoding !== undefined || chunks.some((chunk) => chunk.encoding !== undefined);
-
-	let overlayObjects = 0, overlayBytes = 0, reusedOverlayObjects = 0, writtenOverlayObjects = 0, writtenOverlayBytes = 0;
-	const disks: SnapshotChunkManifestDisk[] = [];
-	for (const disk of snapshot.disks) {
+	let overlayObjects = 0, overlayBytes = 0, reusedOverlayObjects = 0, writtenOverlayObjects = 0, writtenOverlayBytes = 0, compressedOverlayObjects = 0, overlayPayloadBytes = 0;
+	const overlayWrites = await mapLimited(snapshot.disks, concurrency, async (disk) => {
 		const { overlay, ...state } = disk;
-		if (overlay === undefined) {
-			disks.push(state);
+		if (overlay === undefined) return { state };
+		const logical = encodeOverlay(overlay);
+		const payload = await encodePayload(logical);
+		const put = await store.put(unsharedBytes(payload.bytes));
+		return { state, logicalBytes: logical.byteLength, payloadBytes: payload.bytes.byteLength, key: put.key, reused: put.reused, encoding: payload.encoding };
+	});
+	const disks: SnapshotChunkManifestDisk[] = [];
+	for (const write of overlayWrites) {
+		const logicalBytes = write.logicalBytes;
+		if (write.key === undefined || logicalBytes === undefined) {
+			disks.push(write.state);
 			continue;
 		}
-		const encodedOverlay = encodeOverlay(overlay);
-		const put = await store.put(encodedOverlay);
 		overlayObjects++;
-		overlayBytes += encodedOverlay.byteLength;
-		if (put.reused) reusedOverlayObjects++;
+		overlayBytes += logicalBytes;
+		overlayPayloadBytes += write.payloadBytes!;
+		if (write.encoding === "deflate") compressedOverlayObjects++;
+		if (write.reused) reusedOverlayObjects++;
 		else {
 			writtenOverlayObjects++;
-			writtenOverlayBytes += encodedOverlay.byteLength;
+			writtenOverlayBytes += write.payloadBytes!;
 		}
-		disks.push({ ...state, overlayKey: put.key, overlayBytes: encodedOverlay.byteLength });
+		disks.push({ ...write.state, overlayKey: write.key, overlayBytes: logicalBytes, ...(write.encoding === undefined ? {} : { overlayEncoding: write.encoding }) });
 	}
+	const compressedSchema = inputEncoding !== undefined || chunks.some((chunk) => chunk.encoding !== undefined) || disks.some((disk) => disk.overlayEncoding !== undefined);
+
 
 	const manifest: SnapshotChunkManifest = {
 		schemaVersion: compressedSchema ? SNAPSHOT_CHUNKS_COMPRESSED_SCHEMA_VERSION : SNAPSHOT_CHUNKS_SCHEMA_VERSION,
@@ -412,6 +432,8 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 			compressionMs,
 			overlayObjects,
 			overlayBytes,
+			compressedOverlayObjects,
+			overlayPayloadBytes,
 			reusedOverlayObjects,
 			writtenOverlayObjects,
 			writtenOverlayBytes,
@@ -453,12 +475,13 @@ export async function readSnapshotChunks(store: ChunkStore, key: string, options
 	markSnapshotMemoryUsedChunks(memory, used);
 	const disks: DiskSnapshotState[] = [];
 	for (const disk of manifest.disks) {
-		const { overlayKey, overlayBytes, ...state } = disk;
+		const { overlayKey, overlayBytes, overlayEncoding, ...state } = disk;
 		if (overlayKey === undefined) {
 			disks.push(state);
 			continue;
 		}
-		const encodedOverlay = await store.get(overlayKey);
+		const storedOverlay = await store.get(overlayKey);
+		const encodedOverlay = overlayEncoding === "deflate" ? await inflateDeflate(storedOverlay, overlayBytes!, `disk ${state.name} overlay`) : storedOverlay;
 		if (encodedOverlay.byteLength !== overlayBytes) bad(`disk ${state.name} overlay is ${encodedOverlay.byteLength} bytes, expected ${overlayBytes}`);
 		let overlay: Map<number, Uint8Array>;
 		try {
