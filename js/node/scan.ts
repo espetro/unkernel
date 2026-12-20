@@ -513,12 +513,19 @@ function packageNameFromLockKey(key: string): string | undefined {
 	return name && !name.includes("/node_modules/") ? name : undefined;
 }
 
+function canonicalNpmLockPackage(packages: Record<string, unknown>, key: string): string {
+	const entry = recordValue(packages[key]);
+	if (entry.link !== true || typeof entry.resolved !== "string") return key;
+	const target = entry.resolved.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+	return packages[target] ? target : key;
+}
+
 /** Approximate Node's upward node_modules resolution inside an npm v2/v3 package-lock packages map. */
 function resolveNpmLockPackage(packages: Record<string, unknown>, fromKey: string, name: string): string | undefined {
 	let dir = fromKey;
 	for (;;) {
 		const candidate = `${dir ? `${dir}/` : ""}node_modules/${name}`;
-		if (packages[candidate]) return candidate;
+		if (packages[candidate]) return canonicalNpmLockPackage(packages, candidate);
 		if (!dir) return undefined;
 		const nested = dir.lastIndexOf("/node_modules/");
 		if (nested >= 0) dir = dir.slice(0, nested);
@@ -546,14 +553,24 @@ function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): 
 	}
 	const packages = recordValue(lock.packages);
 	if (!packages[""] || !Object.keys(packages).some((key) => key.includes("node_modules/"))) return undefined;
-	const present = new Set<string>();
 	const keyNames = new Map<string, string>();
+	const linkTargets = new Map<string, string>();
 	for (const key of Object.keys(packages)) {
 		const name = packageNameFromLockKey(key);
 		if (!name) continue;
 		keyNames.set(key, name);
-		if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+		const entry = recordValue(packages[key]);
+		if (entry.link === true && typeof entry.resolved === "string") {
+			const target = entry.resolved.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+			if (packages[target]) linkTargets.set(key, target);
+		}
 	}
+	for (const [link, target] of linkTargets) {
+		const name = keyNames.get(link);
+		if (name && !keyNames.has(target)) keyNames.set(target, name);
+	}
+	const present = new Set<string>();
+	for (const name of keyNames.values()) if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
 	const rootEntry = recordValue(packages[""]);
 	const rootDeps = [...new Set([...Object.keys(recordValue(rootEntry.dependencies)), ...Object.keys(recordValue(rootEntry.optionalDependencies))])];
 	const queue: string[] = [];
