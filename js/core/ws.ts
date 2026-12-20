@@ -513,13 +513,14 @@ export class KernelWebSocket extends EventTarget {
 		const ws = this.#ws;
 		if (!ws) return;
 		const run = async () => {
-			const bytes = typeof data === "string" ? data
-				: data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
-				: data instanceof ArrayBuffer ? new Uint8Array(data.slice(0))
-				: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
 			const n = byteLength(data);
-			try { if (this.#readyState === 1) await (typeof bytes === "string" ? ws.send(bytes) : ws.send(bytes)); }
-			catch { /* the connection close is reported by close */ }
+			try {
+				const bytes = typeof data === "string" ? data
+					: data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
+					: data instanceof ArrayBuffer ? new Uint8Array(data.slice(0))
+					: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+				if (this.#readyState === 1) await (typeof bytes === "string" ? ws.send(bytes) : ws.send(bytes));
+			} catch { /* a failed conversion or write ends in the connection's close */ }
 			finally { this.#bufferedAmount = Math.max(0, this.#bufferedAmount - n); }
 		};
 		this.#sendChain = this.#sendChain.then(run);
