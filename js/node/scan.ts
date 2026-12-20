@@ -134,6 +134,11 @@ const PYDANTIC_REVIEW_FEATURES: Array<[string, RegExp]> = [
 	["model configuration", /\b(?:model_config|ConfigDict)\b/],
 	["generic models", /\b(?:GenericModel|BaseModel\s*\[)/],
 ];
+const FASTAPI_IMPORT_LINE_RE = /^\s*(?:from\s+fastapi|import\s+fastapi)\b/;
+const PYDANTIC_IMPORT_LINE_RE = /^\s*(?:from\s+pydantic|import\s+pydantic)\b/;
+const PYTHON_NETWORK_IMPORT_LINE_RE = /^\s*(?:from\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette)|import\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette))\b/;
+const PYTHON_TYPED_LINE_RE = /^\s*(?:async\s+)?def\s+\w+\([^)]*(?::|\)\s*->)|^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/;
+
 const MACHINE_NAMES: Record<number, string> = {
 	3: "i386",
 	40: "arm",
@@ -1425,21 +1430,25 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 		const srcBuf = await readLimited(file, facts, maxBytes);
 		if (!srcBuf) break;
 		const src = srcBuf.toString("utf8");
-		const importsFastapiHere = /^\s*(?:from\s+fastapi|import\s+fastapi)\b/m.test(src);
-		const importsPydanticHere = /^\s*(?:from\s+pydantic|import\s+pydantic)\b/m.test(src);
+		let importsFastapiHere = false;
+		let importsPydanticHere = false;
+		const scanFastapiImport = !importsFastapi || src.includes("fastapi");
+		const scanPydanticImport = !importsPydantic || src.includes("pydantic");
+		for (const line of src.split(/\r?\n/)) {
+			if (scanFastapiImport && !importsFastapiHere && FASTAPI_IMPORT_LINE_RE.test(line)) importsFastapiHere = true;
+			if (scanPydanticImport && !importsPydanticHere && PYDANTIC_IMPORT_LINE_RE.test(line)) importsPydanticHere = true;
+			if (!networkEvidence && PYTHON_NETWORK_IMPORT_LINE_RE.test(line)) networkEvidence = true;
+			if (!annotatedLines && PYTHON_TYPED_LINE_RE.test(line)) annotatedLines++;
+		}
 		if (importsFastapiHere) importsFastapi = true;
 		if (importsPydanticHere) importsPydantic = true;
-		if (/^\s*(?:from\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette)|import\s+(?:socket|urllib|httpx|aiohttp|requests|uvicorn|fastapi|starlette))\b/m.test(src)) networkEvidence = true;
-		if (/@\w+\.(?:get|post|put|delete|patch|options|head|trace)\s*\(/.test(src) && /(?:async\s+)?def\s+\w+\([^)]*\)\s*->/.test(src)) fastapiStaticRoutes = true;
-		if (/class\s+\w+\s*\(\s*BaseModel\s*\)/.test(src) && /^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/m.test(src)) pydanticStaticModels = true;
+		if (!fastapiStaticRoutes && /@\w+\.(?:get|post|put|delete|patch|options|head|trace)\s*\(/.test(src) && /(?:async\s+)?def\s+\w+\([^)]*\)\s*->/.test(src)) fastapiStaticRoutes = true;
+		if (!pydanticStaticModels && /class\s+\w+\s*\(\s*BaseModel\s*\)/.test(src) && /^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/m.test(src)) pydanticStaticModels = true;
 		if (importsFastapiHere) {
 			for (const [feature, pattern] of FASTAPI_REVIEW_FEATURES) if (pattern.test(src)) fastapiFeatures.add(feature);
 		}
 		if (importsPydanticHere) {
 			for (const [feature, pattern] of PYDANTIC_REVIEW_FEATURES) if (pattern.test(src)) pydanticFeatures.add(feature);
-		}
-		for (const line of src.split(/\r?\n/)) {
-			if (/^\s*(?:async\s+)?def\s+\w+\([^)]*(?::|\)\s*->)|^\s*\w+\s*:\s*[A-Za-z_][\w.[\], |]*(?:\s*=|$)/.test(line)) annotatedLines++;
 		}
 	}
 	networkEvidence ||= ["requests", "httpx", "aiohttp", "uvicorn", "fastapi", "starlette"].some((name) => deps.has(name));
