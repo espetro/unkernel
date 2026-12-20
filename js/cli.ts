@@ -515,16 +515,26 @@ process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bu
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
+const memoryDiskWrites = flag("snapshot");
+const dataPath = opt("data");
+const persistentWritableDisk = (arg: string): boolean => {
+	const ro = arg.endsWith(":ro") && !existsSync(arg);
+	const spec = ro ? arg.slice(0, -3) : arg;
+	return !ro && !/^https?:\/\//.test(spec);
+};
+if (forkDisks && !memoryDiskWrites && (dataPath || diskSpecs.some(persistentWritableDisk))) {
+	process.stderr.write("[host] --fork-disks cannot capture persistent writable --disk/--data images; use --snapshot for in-memory overlays or remove --fork-disks\n");
+	process.exit(1);
+}
 // IMG:ro is IMG read-only (unless a file of that whole name exists).
 const addDisk = async (arg: string) => {
 	const ro = arg.endsWith(":ro") && !existsSync(arg);
 	const spec = ro ? arg.slice(0, -3) : arg;
-	if (!worker) disks.push(await openDisk(spec, { snapshot: flag("snapshot"), readOnly: ro }));
-	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: flag("snapshot"), readOnly: ro });
+	if (!worker) disks.push(await openDisk(spec, { snapshot: memoryDiskWrites, readOnly: ro }));
+	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: memoryDiskWrites, readOnly: ro });
 };
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
-const dataPath = opt("data");
 if (dataPath) {
 	if (!existsSync(dataPath)) {
 		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
