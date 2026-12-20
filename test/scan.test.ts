@@ -388,6 +388,51 @@ test("npm package-lock reachability separates runtime transitive native risk fro
 	}
 });
 
+test("pnpm lockfile reachability uses importer and snapshot dependency edges", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		const lock = (edge: string) => `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      leftpad:
+        specifier: latest
+        version: 1.0.0
+
+packages:
+
+  leftpad@1.0.0:
+    resolution: {integrity: x}
+  sharp@0.33.0:
+    resolution: {integrity: y}
+
+snapshots:
+
+  leftpad@1.0.0:${edge}
+
+  sharp@0.33.0: {}
+`;
+
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock(" {}"));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN109"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN112"), JSON.stringify(unreached.diagnostics));
+		assert.equal(route(unreached, "bolo").fit, "feasible");
+
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("\n    dependencies:\n      sharp: 0.33.0"));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "bolo").fit, "fallback");
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
