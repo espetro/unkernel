@@ -62,7 +62,7 @@ function count(file: string): number {
 function run(fx: ReturnType<typeof fixture>) {
 	return spawnSync("/usr/bin/bash", [shim], {
 		encoding: "utf8",
-		env: { ...process.env, HOME: fx.home, PATH: `${fx.bin}:/usr/bin:/bin`, KW_FX_VERSION: "v1.2.3" },
+		env: { ...process.env, HOME: fx.home, PATH: `${fx.bin}:/usr/bin:/bin`, KW_FX_VERSION: "v1.2.3", KW_SHIM_DOWNLOAD_ATTEMPTS: "1" },
 	});
 }
 
