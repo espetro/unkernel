@@ -563,6 +563,55 @@ Define the adapter interface for remote native sandboxes/microVMs. First impleme
 
 Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement, deterministic capability failures and audit events with a local/manual/memory implementation. Scanner-to-placement evidence bridging is implemented in fork PR #48. Remaining work: real remote vendor adapters, durable execution/session lifecycle integration and conformance corpora.
 
+
+### 4.13 Snapshot-aware host services on vsock
+
+Title: `sdk: snapshot-aware host services on vsock`
+
+```markdown
+## Summary
+
+unkernel snapshots capture guest memory and device state, but ordinary host/guest vsock connections are reset on restore. That is correct as a default. It is becoming a structural integration limit because the strongest host-side acceleration and filesystem integrations deliberately live outside the guest: host file-system mounts already use a narrow private exception, kwwasi explicitly documents that accelerated programs are not part of snapshots, and external integrations such as LayerFS report that a browser-wasm FUSE service cannot survive a guest restore because its vsock connection resets.
+
+The missing piece is not transparent checkpointing of arbitrary host programs. JavaScript engines cannot serialize wasm instance memory, host processes, sockets, or service-specific caches as part of a guest snapshot. The feasible design is an explicit host-service participation contract for services whose durable state is owned outside the connection and whose wire session can be quiesced.
+
+## Design question
+
+Can the existing private 9p mechanism become a small public, versioned host-service snapshot contract?
+
+The current pieces already exist but are mount-specific:
+
+- `saveVsockConnection()` can snapshot an established connection's credit/counters when no data or shutdown is in flight;
+- `VsockHost.adopt()` can restore that connection before the kernel resumes;
+- `VsockDevice.keep` tells the kernel which guest/host port pair not to reset;
+- host file systems save their 9p session state in `VsockSnapshot.mounts` and restore it explicitly;
+- worker mode has additional owner-thread consistency rules for packets already on the way to the guest.
+
+A general contract likely needs named service registrations with stable ids/versions, `snapshotBusy()` / `save()` / `restore()` callbacks, explicit connection adoption, deterministic snapshot refusal while requests or bytes are in flight, and restore-time mismatch errors. Service state should be serialized by the service itself or externally durable; the SDK must not imply that host-side wasm memory, native processes, sockets, or opaque caches are checkpointed.
+
+## First PR scope
+
+Keep the kernel unchanged. Generalize the SDK host-service snapshot surface enough for a small test service:
+
+1. a host service registers a stable name/version and one or more vsock listeners/connections;
+2. a snapshot is refused while the service has data, a request, or a shutdown in flight;
+3. a quiet established connection is saved and adopted across restore without repeating its handshake;
+4. ordinary unregistered connections still reset;
+5. worker mode either supports the same contract or fails explicitly rather than silently dropping service state;
+6. kwwasi remains explicitly non-participating because executing host programs are not serializable.
+
+## Acceptance metrics
+
+- a controlled host echo/stateless service answers before and after restore on the same adopted connection;
+- a second restored instance from the same snapshot does not corrupt the first instance's service state unless the service explicitly supports forking;
+- in-flight request/data cases refuse the snapshot with actionable errors;
+- service version/name mismatches fail restore deterministically;
+- no claim that arbitrary host-accelerated programs, wasm instances, host sockets, or opaque service memory are checkpointed;
+- integration tests cover inline mode and, if supported, worker mode.
+```
+
+Status: design draft only, motivated by current kwwasi documentation and external LayerFS evidence. This is high ecosystem/business ROI because host acceleration and filesystem services are exactly the workloads that need to leave emulated user space, but it is architecturally sensitive and should not be implemented unreviewed. It is not a request for CRIU-like host process checkpointing.
+
 ## 5. Not worth opening upstream now
 
 | Candidate | Recommendation |
@@ -581,7 +630,7 @@ Status: alpha implemented in fork PR #17. It covers the SPI, explicit placement,
 1. First upstream submissions, in order: PR #14 streaming snapshots (#284), PR #16 migration scanner (#292), PR #12 asynchronous file flush (event-loop performance plus legacy-kernel ordering after upstream #340), PR #15 core MCP server (#132), then PR #81 reproducible Alpine image (#370); PR #74 first-use shim download retries (#299) is a small high-adoption-fit follow-up; PR #84 worker-side relay-UDP filtering (#341) is the strongest newly prepared narrow networking follow-up; PR #85 web preview/profile hardening (#353) is the matching small security follow-up; PR #88 k3s NetworkPolicy configuration (#347) is the matching small kernel-config follow-up; PR #89 host-controlled kwnet MTU/offloads (#234) is the matching small network-interface follow-up; PR #90 snapshot random-reseed regression coverage (#343) is the matching narrow test-only security audit; PR #93 Firefox `vm.fetch` body handling (#389) and PR #95 browser-filtered guest-fetch headers (#390) are the matching small browser-compatibility follow-ups; PR #96 kwvsock OOM receive recovery (#391) is the matching high-value kernel-correctness follow-up. PR #91 zero-sized profile symbol offsets (#367) is validated but deliberately only a backup because the issue reporter says they already have a tiny patch ready. PR #15 should still be framed as an alpha placement question if maintainers prefer an ecosystem package.
 2. Small follow-on exact-issue or host-side evidence candidates if the first wave is well received: PR #46 deterministic vsock refusal injection, PR #11 worker proxy custom net backends (#15), PR #36 SMP derivation cache (#43 host-side evidence), and PR #49 SMP bring-up timing (#283 evidence/configuration rather than a competing kernel fix).
 3. Agent validation infrastructure: PR #4.
-4. Durable-execution storage after PR #14 orientation: provenance PRs #21/#26, chunk-store PR #18, semantic snapshot chunks with forked overlays PR #62, parallel memory/overlay IO PR #64, compression PR #69, CLI checkpoints with `--snapshot` fork capture PR #63, periodic checkpoints PR #71, overlay-aware fail-closed GC PR #72 and backend adapters PR #47/#40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39, #41, #42, #43, #44 and #45; external ownership-checked GC is PR #51. This stack is now much stronger technically because real forked-disk branch independence is measured, but it remains a large review series and should still follow the small trust-building exact-issue PRs. Track upstream #348 before publishing caller-side snapshot retry or periodic-checkpoint semantics.
+4. Durable-execution storage after PR #14 orientation: provenance PRs #21/#26, chunk-store PR #18, semantic snapshot chunks with forked overlays PR #62, parallel memory/overlay IO PR #64, compression PR #69, CLI checkpoints with `--snapshot` fork capture PR #63, periodic checkpoints PR #71, overlay-aware fail-closed GC PR #72 and backend adapters PR #47/#40, then disk-generation PRs #19, #20, #28, #29, #31, #32, #34, #39, #41, #42, #43, #44 and #45; external ownership-checked GC is PR #51. The follow-on design issue should be 4.13 snapshot-aware host services on vsock, because it is the missing integration boundary for LayerFS/FUSE/host-accelerated service durability. This stack is now much stronger technically because real forked-disk branch independence is measured, but it remains a large review series and should still follow the small trust-building exact-issue PRs. Track upstream #348 before publishing caller-side snapshot retry or periodic-checkpoint semantics.
 5. Connectivity second wave: PR #60 local Wisp server (#24), then PR #78 Wisp v2 password authentication (#317). Rebase rather than duplicate if upstream networking PRs land first.
 6. Network-policy chain PR #5 through PR #9 only after maintainer orientation on the security boundary. PR #10 is closed as a backup behind upstream #155 rather than a competing TLS intercept.
 7. Scanner-dependent placement: after PR #16, remote-fallback SPI PRs #17/#48 can be reviewed as the migration-story continuation.
