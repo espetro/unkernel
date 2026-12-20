@@ -1531,12 +1531,20 @@ export class Kernel {
 		// refuse to boot early if that cannot leave the kernel 32 MiB.
 		if (initrd?.length) {
 			const memSize = this.memory.buffer.byteLength;
-			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
 			// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
 			const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
-			if (start < kernelEnd + 32 * 1024 * 1024)
+			const initrdStart = (bytes: number) => Math.floor((bytes - initrd.length) / 4096) * 4096;
+			const requiredEnd = kernelEnd + 32 * 1024 * 1024;
+			const fits = (bytes: number) => initrdStart(bytes) >= requiredEnd;
+			if (!fits(memSize)) {
+				// The placement check rounds the initrd start down to a page, so
+				// report the first whole MiB size that passes that same check rather
+				// than a conservative rounded-up estimate.
+				let minimumMiB = Math.floor(memSize / 1048576) + 1;
+				while (!fits(minimumMiB * 1048576)) minimumMiB++;
 				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
-					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 32 * 1048576 + initrd.length) / 1048576) + 1} MiB)`);
+					`(have ${memSize / 1048576} MiB, need at least ${minimumMiB} MiB)`);
+			}
 		}
 
 		this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];
