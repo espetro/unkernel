@@ -289,7 +289,6 @@ try {
 	try {
 		console.error(`keepalive: requesting on ${keepServer.port}`);
 		await getJson(keepServer.port, "/boot-keepalive", 5000);
-		await waitMs(500);
 		console.error("keepalive: probing");
 		keepalive = await probeUntil(keepServer.port, true, 10000);
 		console.error(`keepalive: booted=${keepalive.booted} after ${keepalive.harnessMs} ms`);
@@ -356,7 +355,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive additionally holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {

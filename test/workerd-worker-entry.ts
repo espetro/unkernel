@@ -136,6 +136,9 @@ export default {
 				})();
 				ctx.waitUntil?.(pending);
 				void pending.catch(() => {});
+				// Finish the boot in the first request; waitUntil then only has to
+				// keep the already-warm guest pumpable for the measured later command.
+				await boot(vm);
 				return Response.json({ ok: true, mode: "keepalive", tail: output.slice(-200) });
 			}
 			if (path === "/probe") {
