@@ -388,6 +388,33 @@ test("npm package-lock reachability separates runtime transitive native risk fro
 	}
 });
 
+test("node-gyp-build is native lockfile evidence even in exact-token fallback", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "file:../localpkg" } }));
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      localpkg:
+        specifier: file:../localpkg
+        version: file:../localpkg
+
+snapshots:
+
+  node-gyp-build@4.8.4: {}
+`);
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN109"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN112"), JSON.stringify(report.diagnostics));
+		assert.equal(route(report, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("npm workspace links reach workspace dependency edges", async () => {
 	const dir = tempdir();
 	try {

@@ -110,7 +110,7 @@ interface Facts {
 }
 
 const ROUTE_ORDER: ScanRoute[] = ["unkernel", "host-wasi", "bolo", "scriptc", "pyscriptc", "remote-native"];
-const NATIVE_NODE_DEPS = new Set(["sharp", "sqlite3", "better-sqlite3", "bcrypt", "canvas", "node-gyp", "node-sass", "grpc", "sqlite", "lmdb", "level", "re2"]);
+const NATIVE_NODE_DEPS = new Set(["sharp", "sqlite3", "better-sqlite3", "bcrypt", "canvas", "node-gyp", "node-gyp-build", "node-sass", "grpc", "sqlite", "lmdb", "level", "re2"]);
 const NATIVE_PYTHON_DEPS = new Set(["numpy", "scipy", "pandas", "cryptography", "psycopg", "psycopg2", "psycopg2-binary", "pillow", "lxml", "uvloop", "orjson", "pydantic-core", "pyarrow", "torch", "tensorflow"]);
 const FASTAPI_REVIEW_FEATURES: Array<[string, RegExp]> = [
 	["dependency injection", /\b(?:Depends|Security)\s*\(/],
