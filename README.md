@@ -680,6 +680,26 @@ guest's 127.0.0.1 at the URL's port; the host name only goes into the
 listening on port 8000. `fetchOver(connect, url, init)` is the same client
 over any byte stream.
 
+`guestWebSocketConstructor(vm)` returns a browser-shaped WebSocket constructor
+bound to one VM, for guest code or frontend code that already uses `open`,
+`message`, `error` and `close` events:
+
+```js
+const GuestWebSocket = guestWebSocketConstructor(vm);
+const ws = new GuestWebSocket("ws://localhost:8000/socket", ["chat"]);
+
+ws.onopen = () => ws.send("hello");
+ws.onmessage = (event) => console.log(event.data);
+ws.onerror = () => console.log("guest socket failed");
+ws.onclose = (event) => console.log(event.code, event.reason, event.wasClean);
+```
+
+The facade implements the constructor constants, `readyState`, `protocol`,
+`bufferedAmount`, `binaryType`, `send()` and `close()` over the guest's
+loopback transport. It accepts `ws:` and `http:` URLs only; the host name goes
+into the `Host` header and the port selects the guest server. It is not an
+internet WebSocket and does not add TLS.
+
 ### Share memory
 
 ```js
