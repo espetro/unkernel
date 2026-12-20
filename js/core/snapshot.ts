@@ -14,7 +14,7 @@
 // kernel does not tell again. Connections do not survive: the kernel
 // resets its vsock connections after a restore (kwvsock), and the network
 // stack answers TCP segments of flows it does not know with RST. Detachable
-// terminal sessions (tty.ts) do: the guest keeps them through that reset,
+// terminal and pipe sessions (tty.ts) do: the guest keeps them through that reset,
 // and the snapshot lists them (`ttys`) for attach().
 
 import { CowDisk, decodeOverlay, encodeOverlay, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
@@ -111,7 +111,7 @@ export interface KernelSnapshot {
 	/** The other devices (empty in snapshots from before devices were saved). */
 	devices: DeviceSnapshots;
 	/**
-	 * The detachable terminal sessions (PtyOptions.detachable) the host had
+	 * The detachable terminal and pipe sessions the host had
 	 * open at the snapshot point; attach() each in the restored machine
 	 * within its detachTimeout. Absent when there were none (and in
 	 * snapshots from before them).

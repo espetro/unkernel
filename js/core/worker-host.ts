@@ -26,7 +26,7 @@ import { ShmClient, ShmError, ShmInPlace, type ShmCall, type ShmCallResult, type
 import { SerialHost, serialPorts, type SerialOption } from "./serial.ts";
 import { BluetoothHost, type BluetoothOption } from "./bluetooth.ts";
 import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type AttachedSession, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
 import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
@@ -873,7 +873,7 @@ export class WorkerKernel implements KernelHandle {
 	}
 
 	/** Take over a detachable session, as inline (tty.ts attachPty(); the protocol runs on this thread). */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty> {
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession> {
 		return attachOn(this.#vsock, session, opts);
 	}
 
