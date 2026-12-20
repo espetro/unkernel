@@ -50,7 +50,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] [--max-files 
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
-       [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
+       [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot] [--fork-disks]
        [--data FILE [--data-template FILE.kwsparse.gz] [--disk-size SIZE]]
        [--data-generations DIR [--data-generation ID] [--data-template FILE.kwsparse.gz]
          [--data-chunk-store-url URL --data-chunk-store-id ID [--data-chunk-store-prefix PREFIX]
@@ -58,6 +58,7 @@ const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] [--max-files 
          [--data-chunk-store-sigv4 REGION (--data-chunk-store-sigv4-credentials-file FILE |
            --data-chunk-store-sigv4-access-key-env ENV --data-chunk-store-sigv4-secret-key-env ENV)]]]
        [--no-net | --net-wisp URL[,URL...]] [--net-policy FILE] [--net-mtu N] [--host-artifact-fetch] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -371,7 +372,12 @@ the console input.
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
-and --restore FILE resumes one instead of booting. {save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. --checkpoint-chunks DIR writes the same chunked checkpoint every --checkpoint-interval SECONDS (default 60) while the machine runs, reusing unchanged memory chunks. Restoring uses the same kernel (the
+and --restore FILE resumes one instead of booting. --fork-disks saves the overlays
+of in-memory copy-on-write disks with the snapshot, so one snapshot can restore
+independent writable VMs over the same unchanged base images; use --snapshot for
+file/data disks whose writes should stay in memory rather than reach the image.
+{save-chunks=DIR} and {suspend-chunks=DIR} instead store the snapshot as digest-verified content-addressed chunks in DIR and atomically update DIR/latest with the manifest key; --restore-chunks DIR resumes that latest key, or --restore-chunk-key KEY names another manifest in the same store. --snapshot-compression deflate compresses each checkpoint payload when the compressed form is smaller; restore detects the encoding automatically. --checkpoint-chunks DIR writes the same chunked checkpoint every --checkpoint-interval SECONDS (default 60) while the machine runs, reusing unchanged memory chunks. Restoring uses the same kernel (the
+
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
@@ -671,6 +677,8 @@ if (!checkpointChunksDir && checkpointIntervalArg !== undefined) {
 	process.stderr.write("[host] --checkpoint-interval needs --checkpoint-chunks DIR\n");
 	process.exit(1);
 }
+const forkDisks = flag("fork-disks");
+
 let restore: KernelSnapshot | undefined;
 if (restorePath) {
 	try {
@@ -1375,8 +1383,10 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 			rmSync(tmp, { force: true });
 			throw e;
 		}
+		const forkedBlocks = snap.disks.reduce((n, disk) => n + (disk.overlay?.size ?? 0), 0);
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
-			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
+			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out${forkedBlocks ? `, ${forkedBlocks} forked disk blocks` : ""}, ` +
+
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
 		if (saveProvenance) {
 			const tProvenance = performance.now();
@@ -1390,8 +1400,8 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	};
 	try {
 		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
-		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
-		else await persist(await vm.snapshot());
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000, forkDisks });
+		else await persist(await vm.snapshot({ forkDisks }));
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
@@ -1410,12 +1420,13 @@ async function writeChunkSnapshot(dir: string, stop: boolean): Promise<void> {
 		const result = await writeCliSnapshotChunks(dir, snap, { signal, compression: snapshotCompression });
 		process.stderr.write(`\n[host] snapshot chunks: ${dir}, ${result.key}, ${(result.manifest.memoryBytes / 1048576).toFixed(1)} MiB memory, ` +
 			`${result.stats.writtenMemoryChunks} new/${result.stats.memoryChunks} nonzero chunks (${(result.stats.writtenMemoryBytes / 1048576).toFixed(1)} MiB written, ${result.stats.compressedMemoryChunks} compressed/${(result.stats.memoryPayloadBytes / 1048576).toFixed(1)} MiB payload), ` +
+			`${result.stats.overlayObjects} overlays (${(result.stats.overlayBytes / 1024).toFixed(1)} KiB logical/${(result.stats.overlayPayloadBytes / 1024).toFixed(1)} KiB payload), ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, stored in ${(performance.now() - t - tSnap).toFixed(0)} ms\n`);
 	};
 	try {
 		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
-		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
-		else await persist(await vm.snapshot());
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000, forkDisks });
+		else await persist(await vm.snapshot({ forkDisks }));
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
