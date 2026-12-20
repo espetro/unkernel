@@ -111,7 +111,8 @@
     "bench:curl-runtime": "node test/curl-runtime-bench.ts",
     "build:web:cf": "KW_LOCAL=0 KW_EMBED_KERNEL=1 NITRO_PRESET=cloudflare-pages pnpm -C web build",
     "cf-pages-build": "pnpm build:web:cf",
-    "test:cf-pages": "node --test test/cf-pages-output.test.ts"
+    "test:cf-pages": "node --test test/cf-pages-output.test.ts",
+    "test:jit-restore-bench": "node test/jit-restore-bench.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
