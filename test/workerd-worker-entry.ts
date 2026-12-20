@@ -28,7 +28,12 @@ const decoder = new TextDecoder();
 
 function watch(vm: VM): void {
 	vm.onOutput((bytes) => {
-		output += decoder.decode(bytes);
+		const text = decoder.decode(bytes);
+		output += text;
+		// BusyBox ash asks for the cursor position before its prompt. A real
+		// terminal answers the device-status report; without an answer input can
+		// sit behind that query after a restore.
+		if (text.includes("\x1b[6n")) vm.write("\x1b[1;1R");
 		if (output.length > 30000) output = output.slice(-30000);
 	});
 }
