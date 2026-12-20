@@ -4,15 +4,16 @@
 // holding a FileOverlayStore plus a small generation.json written atomically.
 // Parent metadata is marked sealed before a child is created, so reopening an
 // old generation cannot silently rewrite history; fork it instead. Catalog
-// writes are single-writer per root directory.
+// mutations are serialized by the advisory single-writer lock in .lock.
 
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
-import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer } from "../core/overlay-generations.ts";
+import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer, type OverlayGenerationWriteSerializer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
 import { FileOverlayStore, replayFileOverlayBatches, scanFileOverlayChunkReferences, writeFileOverlayCheckpointStore, type FileOverlayCompactionResult, type FileOverlayRecordEntry } from "./file-overlay-store.ts";
+import { lockFileOverlayGenerationCatalog, type FileOverlayGenerationCatalogLock } from "./file-overlay-generation-lock.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 export interface FileOverlayGenerationMeta {
@@ -45,6 +46,26 @@ function parseMeta(input: unknown): FileOverlayGenerationMeta {
 function generationDir(rootDir: string, id: string): string {
 	assertId(id);
 	return join(rootDir, id);
+}
+
+export interface FileOverlayGenerationLockOptions {
+	/** An already held catalog lock. Without one, the mutation is locked for its own duration. */
+	lock?: FileOverlayGenerationCatalogLock;
+	/** How long an internally acquired lock waits for another writer, default fail-fast. */
+	lockTimeoutMs?: number;
+}
+
+async function withCatalogLock<T>(rootDir: string, opts: FileOverlayGenerationLockOptions | undefined, fn: (lock: FileOverlayGenerationCatalogLock) => Promise<T>): Promise<T> {
+	if (opts?.lock) {
+		await opts.lock.assertOwner();
+		return fn(opts.lock);
+	}
+	const lock = await lockFileOverlayGenerationCatalog(rootDir, { timeoutMs: opts?.lockTimeoutMs ?? 0 });
+	try {
+		return await fn(lock);
+	} finally {
+		await lock.release();
+	}
 }
 
 // Generation ids cannot start with a dot, so .chunks is reserved for the
@@ -87,16 +108,19 @@ async function writeFileOverlayGeneration(rootDir: string, meta: FileOverlayGene
 }
 
 /** Create the metadata for a root generation. The overlay store itself is initialized when the chain is opened. */
-export async function createFileOverlayGeneration(rootDir: string, id: string): Promise<void> {
+export async function createFileOverlayGeneration(rootDir: string, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<void> {
 	assertId(id);
-	await mkdir(rootDir, { recursive: true });
-	await syncDirectory(dirname(rootDir));
-	await mkdir(generationDir(rootDir, id));
-	await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, createdAt: new Date().toISOString(), sealed: false });
+	await withCatalogLock(rootDir, opts, async (lock) => {
+		await mkdir(rootDir, { recursive: true });
+		await syncDirectory(dirname(rootDir));
+		await mkdir(generationDir(rootDir, id));
+		await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, createdAt: new Date().toISOString(), sealed: false });
+		await lock.assertOwner();
+	});
 }
 
 /** Open a generation chain by id, following immutable parent links with cycle/depth protection. */
-export async function openFileOverlayGenerationChain(rootDir: string, id: string, { maxDepth = 128 }: { maxDepth?: number } = {}): Promise<LayeredOverlayStore> {
+export async function openFileOverlayGenerationChain(rootDir: string, id: string, { maxDepth = 128, withWrite }: { maxDepth?: number; withWrite?: OverlayGenerationWriteSerializer } = {}): Promise<LayeredOverlayStore> {
 	const chunks = catalogChunks(rootDir);
 	const layers: OverlayGenerationLayer[] = [];
 	const seen = new Set<string>();
@@ -110,7 +134,8 @@ export async function openFileOverlayGenerationChain(rootDir: string, id: string
 		layers.unshift({ id: meta.id, ...(meta.parent === undefined ? {} : { parent: meta.parent }), store: catalogStore(rootDir, meta.id, chunks), sealed: meta.sealed });
 		at = meta.parent;
 	}
-	return new LayeredOverlayStore(layers, { name: `file-overlay-generation:${id}` });
+	const serializeWrite: OverlayGenerationWriteSerializer = withWrite ?? ((write) => withCatalogLock(rootDir, undefined, () => write()));
+	return new LayeredOverlayStore(layers, { name: `file-overlay-generation:${id}`, withWrite: serializeWrite });
 }
 
 /**
@@ -118,14 +143,17 @@ export async function openFileOverlayGenerationChain(rootDir: string, id: string
  * child write then fails, history remains immutable rather than ambiguous.
  * The returned child starts unsealed.
  */
-export async function forkFileOverlayGeneration(rootDir: string, parent: LayeredOverlayStore, id: string): Promise<LayeredOverlayStore> {
+export async function forkFileOverlayGeneration(rootDir: string, parent: LayeredOverlayStore, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<LayeredOverlayStore> {
 	assertId(id);
-	const parentId = parent.generation().id;
-	const parentMeta = await readFileOverlayGeneration(rootDir, parentId);
-	if (!parentMeta.sealed) await writeFileOverlayGeneration(rootDir, { ...parentMeta, sealed: true });
-	await mkdir(generationDir(rootDir, id));
-	await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, parent: parentId, createdAt: new Date().toISOString(), sealed: false });
-	return parent.fork((childId) => catalogStore(rootDir, childId, catalogChunks(rootDir)), id);
+	return withCatalogLock(rootDir, opts, async (lock) => {
+		const parentId = parent.generation().id;
+		const parentMeta = await readFileOverlayGeneration(rootDir, parentId);
+		if (!parentMeta.sealed) await writeFileOverlayGeneration(rootDir, { ...parentMeta, sealed: true });
+		await mkdir(generationDir(rootDir, id));
+		await writeFileOverlayGeneration(rootDir, { schemaVersion: OVERLAY_GENERATION_SCHEMA_VERSION, id, parent: parentId, createdAt: new Date().toISOString(), sealed: false });
+		await lock.assertOwner();
+		return parent.fork((childId) => catalogStore(rootDir, childId, catalogChunks(rootDir)), id);
+	});
 }
 
 /** List every generation metadata record in a catalog, strict about unknown/corrupt entries. */
@@ -140,6 +168,7 @@ export async function listFileOverlayGenerations(rootDir: string): Promise<FileO
 	const generations: FileOverlayGenerationMeta[] = [];
 	for (const entry of entries) {
 		if (entry.isDirectory() && entry.name === ".chunks") continue;
+		if (entry.isDirectory() && (entry.name === ".lock" || entry.name.startsWith(".lock-reclaim-"))) continue;
 		if (!entry.isDirectory() || !validGenerationId(entry.name)) throw invalid(`unknown catalog entry ${entry.name}`);
 		const meta = await readFileOverlayGeneration(rootDir, entry.name);
 		if (meta.id !== entry.name) throw invalid(`generation directory ${entry.name} carries id ${meta.id}`);
@@ -154,10 +183,16 @@ export async function listFileOverlayGenerations(rootDir: string): Promise<FileO
  * change logical generation contents. Compact before fork() to keep sealed
  * generations cheap to reopen.
  */
-export async function compactFileOverlayGenerationHead(chain: LayeredOverlayStore): Promise<FileOverlayCompactionResult> {
+export async function compactFileOverlayGenerationHead(chain: LayeredOverlayStore, opts: FileOverlayGenerationLockOptions = {}): Promise<FileOverlayCompactionResult> {
 	const store = chain.head.store;
 	if (!(store instanceof FileOverlayStore)) throw new OverlayGenerationError(`overlay generation ${chain.head.id} is not file-backed`);
-	return store.compact();
+	const rootDir = dirname(store.dir);
+	return withCatalogLock(rootDir, opts, async (lock) => {
+		if (store.dir !== generationDir(rootDir, chain.head.id)) throw new OverlayGenerationError(`overlay generation ${chain.head.id} does not belong to this catalog`);
+		const result = await store.compact();
+		await lock.assertOwner();
+		return result;
+	});
 }
 
 /**
@@ -167,14 +202,17 @@ export async function compactFileOverlayGenerationHead(chain: LayeredOverlayStor
  * a new generation. Callers must close chains using the generation first, and
  * must run garbage collection separately to reclaim unreferenced chunks.
  */
-export async function deleteFileOverlayGeneration(rootDir: string, id: string): Promise<void> {
+export async function deleteFileOverlayGeneration(rootDir: string, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<void> {
 	assertId(id);
-	const generations = await listFileOverlayGenerations(rootDir);
-	if (!generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} is missing`);
-	const children = generations.filter((meta) => meta.parent === id).map((meta) => meta.id).sort();
-	if (children.length) throw new OverlayGenerationError(`cannot delete overlay generation ${id}: child generation ${children[0]} depends on it`);
-	await rm(generationDir(rootDir, id), { recursive: true, force: true });
-	await syncDirectory(rootDir);
+	await withCatalogLock(rootDir, opts, async (lock) => {
+		const generations = await listFileOverlayGenerations(rootDir);
+		if (!generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} is missing`);
+		const children = generations.filter((meta) => meta.parent === id).map((meta) => meta.id).sort();
+		if (children.length) throw new OverlayGenerationError(`cannot delete overlay generation ${id}: child generation ${children[0]} depends on it`);
+		await rm(generationDir(rootDir, id), { recursive: true, force: true });
+		await syncDirectory(rootDir);
+		await lock.assertOwner();
+	});
 }
 
 export interface FileOverlayGenerationGcResult {
@@ -197,54 +235,57 @@ export interface FileOverlayGenerationGcResult {
  * chunks overwritten within one generation are collectable while chunks still
  * visible in any rewindable generation or sibling branch are retained.
  *
- * The catalog remains single-writer: do not run this concurrently with
- * generation creation, deletion or overlay saves. GC first verifies that every
+ * GC takes the catalog's writer lock for the scan/delete pass; a caller that
+ * already holds it passes it through the options. GC first verifies that every
  * referenced chunk exists and refuses ambiguous/corrupt catalogs before it
  * deletes anything. Deletion durability is best-effort; a power loss can
  * resurrect garbage, never live data, and a later GC can repeat the pass.
  */
-export async function collectFileOverlayGenerationGarbage(rootDir: string, { dryRun = false }: { dryRun?: boolean } = {}): Promise<FileOverlayGenerationGcResult> {
-	const chunkDir = join(rootDir, ".chunks");
-	const chunks = catalogChunks(rootDir);
-	const scan = await scanFileChunkStoreEntries(chunkDir);
-	const generations = await listFileOverlayGenerations(rootDir);
-	const referenced = new Set<string>();
-	for (const meta of generations) {
-		for (const key of await scanFileOverlayChunkReferences(generationDir(rootDir, meta.id))) referenced.add(key);
-	}
-	const stored = new Map(scan.entries.map((entry) => [entry.key, entry.bytes]));
-	for (const key of referenced) if (!stored.has(key)) throw invalid(`a generation references missing chunk ${key}`);
-	let unreferencedChunks = 0, unreferencedBytes = 0, deletedChunks = 0, deletedBytes = 0;
-	for (const entry of scan.entries) {
-		if (referenced.has(entry.key)) continue;
-		unreferencedChunks++;
-		unreferencedBytes += entry.bytes;
+export async function collectFileOverlayGenerationGarbage(rootDir: string, { dryRun = false, lock, lockTimeoutMs }: { dryRun?: boolean } & FileOverlayGenerationLockOptions = {}): Promise<FileOverlayGenerationGcResult> {
+	return withCatalogLock(rootDir, { ...(lock ? { lock } : {}), ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }) }, async (held) => {
+		const chunkDir = join(rootDir, ".chunks");
+		const chunks = catalogChunks(rootDir);
+		const scan = await scanFileChunkStoreEntries(chunkDir);
+		const generations = await listFileOverlayGenerations(rootDir);
+		const referenced = new Set<string>();
+		for (const meta of generations) {
+			for (const key of await scanFileOverlayChunkReferences(generationDir(rootDir, meta.id))) referenced.add(key);
+		}
+		const stored = new Map(scan.entries.map((entry) => [entry.key, entry.bytes]));
+		for (const key of referenced) if (!stored.has(key)) throw invalid(`a generation references missing chunk ${key}`);
+		let unreferencedChunks = 0, unreferencedBytes = 0, deletedChunks = 0, deletedBytes = 0;
+		for (const entry of scan.entries) {
+			if (referenced.has(entry.key)) continue;
+			unreferencedChunks++;
+			unreferencedBytes += entry.bytes;
+			if (!dryRun) {
+				await chunks.delete(entry.key);
+				deletedChunks++;
+				deletedBytes += entry.bytes;
+			}
+		}
+		let tempFilesRemoved = 0;
 		if (!dryRun) {
-			await chunks.delete(entry.key);
-			deletedChunks++;
-			deletedBytes += entry.bytes;
+			for (const path of scan.tempFiles) {
+				await rm(path, { force: true });
+				tempFilesRemoved++;
+			}
 		}
-	}
-	let tempFilesRemoved = 0;
-	if (!dryRun) {
-		for (const path of scan.tempFiles) {
-			await rm(path, { force: true });
-			tempFilesRemoved++;
-		}
-	}
-	return {
-		dryRun,
-		generations: generations.length,
-		storedChunks: scan.entries.length,
-		storedBytes: scan.entries.reduce((n, entry) => n + entry.bytes, 0),
-		referencedChunks: referenced.size,
-		unreferencedChunks,
-		unreferencedBytes,
-		deletedChunks,
-		deletedBytes,
-		tempFiles: scan.tempFiles.length,
-		tempFilesRemoved,
-	};
+		await held.assertOwner();
+		return {
+			dryRun,
+			generations: generations.length,
+			storedChunks: scan.entries.length,
+			storedBytes: scan.entries.reduce((n, entry) => n + entry.bytes, 0),
+			referencedChunks: referenced.size,
+			unreferencedChunks,
+			unreferencedBytes,
+			deletedChunks,
+			deletedBytes,
+			tempFiles: scan.tempFiles.length,
+			tempFilesRemoved,
+		};
+	});
 }
 
 export interface FileOverlayGenerationFlattenResult {
@@ -276,10 +317,10 @@ async function pathExists(path: string): Promise<boolean> {
  * source chain and every rewindable generation in it are left untouched, while
  * the new root shares the same content-addressed chunks by reference. Delete
  * old generations explicitly afterwards only when their rewind points are no
- * longer wanted. Like the rest of the catalog this is single-writer and must
- * not run concurrently with saves, forks, deletion or GC.
+ * longer wanted. The catalog's writer lock serializes flattening with saves,
+ * forks, deletion and GC.
  */
-export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string): Promise<FileOverlayGenerationFlattenResult> {
+async function flattenFileOverlayGenerationChainLocked(rootDir: string, source: LayeredOverlayStore, id: string): Promise<FileOverlayGenerationFlattenResult> {
 	assertId(id);
 	const generations = await listFileOverlayGenerations(rootDir);
 	if (generations.some((meta) => meta.id === id)) throw invalid(`generation ${id} already exists`);
@@ -339,8 +380,18 @@ export async function flattenFileOverlayGenerationChain(rootDir: string, source:
 	};
 }
 
+export async function flattenFileOverlayGenerationChain(rootDir: string, source: LayeredOverlayStore, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<FileOverlayGenerationFlattenResult> {
+	return withCatalogLock(rootDir, opts, async (lock) => {
+		const result = await flattenFileOverlayGenerationChainLocked(rootDir, source, id);
+		await lock.assertOwner();
+		return result;
+	});
+}
+
 /** Rewind by branching from an immutable historical generation; history itself is never rewritten. */
-export async function rewindFileOverlayGeneration(rootDir: string, sourceId: string, id: string): Promise<LayeredOverlayStore> {
-	const source = await openFileOverlayGenerationChain(rootDir, sourceId);
-	return forkFileOverlayGeneration(rootDir, source, id);
+export async function rewindFileOverlayGeneration(rootDir: string, sourceId: string, id: string, opts: FileOverlayGenerationLockOptions = {}): Promise<LayeredOverlayStore> {
+	return withCatalogLock(rootDir, opts, async (lock) => {
+		const source = await openFileOverlayGenerationChain(rootDir, sourceId);
+		return forkFileOverlayGeneration(rootDir, source, id, { lock });
+	});
 }
