@@ -111,7 +111,7 @@ interface Facts {
 
 const ROUTE_ORDER: ScanRoute[] = ["unkernel", "host-wasi", "bolo", "scriptc", "pyscriptc", "remote-native"];
 const NATIVE_NODE_DEPS = new Set(["sharp", "sqlite3", "better-sqlite3", "bcrypt", "canvas", "node-gyp", "node-gyp-build", "node-sass", "grpc", "sqlite", "lmdb", "level", "re2"]);
-const NATIVE_NODE_PLATFORM_PACKAGE = /^@(?:img|esbuild|rollup|oxc-transform|swc|biomejs|parcel|resvg|lmdb|node-rs|napi-rs)\/.*(?:linux|darwin|win32|android|freebsd|openbsd|openharmony)(?:[-_.]|$)/;
+const NATIVE_NODE_PLATFORM_PACKAGE = /^@(?:img|esbuild|rollup|oxc-transform|swc|biomejs|parcel|resvg|lmdb|node-rs|napi-rs|tailwindcss|lightningcss|rolldown|rspack)\/.*(?:linux|darwin|win32|android|freebsd|openbsd|openharmony)(?:[-_.]|$)/;
 
 function isNativeNodePackage(name: string, nativeNames: ReadonlySet<string> = NATIVE_NODE_DEPS): boolean {
 	return nativeNames.has(name) || name.includes("node-gyp") || NATIVE_NODE_PLATFORM_PACKAGE.test(name);
