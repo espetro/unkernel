@@ -385,9 +385,10 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   page through Wisp). A host can explicitly register `kwshimfetchgz` for
   trusted gzip artifact downloads, but browser hosts still face
   CORS/mixed-content and opaque-redirect constraints. The page cannot generally
-  fetch every upstream for it: registry.npmjs.org and releases.fx.sh send
-  `Access-Control-Allow-Origin: *`; browser support for the other artifact
-  hosts needs explicit validation. Large-download guest TLS cost is no longer
+  fetch every upstream for it: a static 2026-12-20 header probe found
+  `Access-Control-Allow-Origin: *` at registry.npmjs.org and releases.fx.sh,
+  but not at nodejs.org, unofficial-builds.nodejs.org or releases.astral.sh.
+  Large-download guest TLS cost is no longer
   the dominant cost in the recorded server-host measurement (claude's `.zst`
   in 11 s and opencode's tarball in 4 s through the default Wisp server,
   2026-11-18); emulated gzip decompression is the larger artifact cost the
