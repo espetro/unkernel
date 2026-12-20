@@ -359,3 +359,32 @@ test("browser-shaped constructor: close follows a message sent in the same task"
 	await done;
 	server.close();
 });
+
+test("browser-shaped facade over a real guest loopback connection", async () => {
+	const { createKernel } = await import("../js/node.ts");
+	const { readFileSync } = await import("node:fs");
+	const vm = await createKernel({ memoryMiB: 160, log: () => {}, onOutput: () => {} });
+	try {
+		const script = readFileSync(new URL("./ws-echo.sh", import.meta.url));
+		let r = await vm.exec("/bin/sh", ["-c", "cat > /tmp/ws-echo && chmod 755 /tmp/ws-echo"], { input: script, timeout: 10000 });
+		assert.equal(r.exitCode, 0, r.stderr);
+		r = await vm.exec("/bin/sh", ["-c", "nc -lk -p 18080 -e /tmp/ws-echo >/tmp/ws-nc.log 2>&1 & echo $!"], { timeout: 10000 });
+		assert.equal(r.exitCode, 0, r.stderr);
+		r = await vm.exec("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do nc -z 127.0.0.1 18080 2>/dev/null && exit 0; sleep 0.1; done; exit 1"], { timeout: 10000 });
+		assert.equal(r.exitCode, 0, "the guest WebSocket echo server did not listen");
+
+		const WS = guestWebSocketConstructor(vm);
+		const ws = new WS("ws://localhost:18080/real");
+		await once(ws, "open");
+		const message = once(ws, "message") as Promise<MessageEvent>;
+		ws.send("hello-real-kernel");
+		assert.equal((await message).data, "hello-real-kernel");
+		const closedEvent = once(ws, "close") as Promise<CloseEvent>;
+		ws.close(1000, "done");
+		const close = await closedEvent;
+		assert.deepEqual([close.code, close.reason, close.wasClean], [1000, "done", true]);
+		assert.deepEqual(await ws.closed, { code: 1000, reason: "done", wasClean: true });
+	} finally {
+		await vm.stop({ code: 0, reason: "test done" }).catch(() => {});
+	}
+});
