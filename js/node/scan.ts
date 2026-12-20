@@ -89,7 +89,21 @@ interface Facts {
 		nativeDependencies: string[];
 	};
 	elf?: { machine: string; executableType: number; dynamic: boolean };
-	wasm?: { wasi: boolean };
+	wasm?: {
+		component: boolean;
+		coreVersion: boolean;
+		preview1: boolean;
+		preview0: boolean;
+		threadSpawn: boolean;
+		startExport: boolean;
+		threadStartExport: boolean;
+		memoryImport: boolean;
+		memoryShared: boolean;
+		memory64: boolean;
+		ownMemory64: boolean;
+		parseError: boolean;
+		unsupportedImports: string[];
+	};
 	container?: ScanContainerEvidence;
 }
 
@@ -188,18 +202,225 @@ function scanElf(data: Buffer, facts: Facts): void {
 	if (elf.dynamic) diag(facts, "UKSCAN003", "warning", "binary", "dynamic executable needs its runtime libraries present in the guest root filesystem");
 }
 
-function scanWasm(data: Buffer, facts: Facts): void {
-	if (data.byteLength < 8 || data.readUInt32LE(0) !== 0x6d736100) return;
-	facts.forms.add("wasm");
-	const wasi = data.includes("wasi_snapshot_preview1") || data.includes("wasi_unstable");
-	facts.wasm = { wasi };
-	facts.target.format = "wasm";
-	if (wasi) {
-		facts.target.runtime = "wasi-preview1";
-		diag(facts, "UKSCAN005", "info", "binary", "WASI preview1 module can use unkernel's host-side WASI acceleration seam");
-	} else {
-		diag(facts, "UKSCAN006", "warning", "binary", "wasm module does not expose a recognizable WASI preview import string in a static scan", "inspect imports before choosing host-WASI execution");
+interface WasmImport {
+	module: string;
+	name: string;
+	kind: number;
+	memoryShared?: boolean;
+	memory64?: boolean;
+}
+
+interface WasmExport {
+	name: string;
+	kind: number;
+}
+
+interface WasmScan {
+	component: boolean;
+	coreVersion: boolean;
+	imports: WasmImport[];
+	exports: WasmExport[];
+	ownMemory64: boolean;
+	parseError: boolean;
+}
+
+function leb(data: Buffer, pos: number, end: number): [number, number] | null {
+	let value = 0, shift = 0;
+	for (let i = 0; i < 5 && pos < end; i++) {
+		const byte = data[pos++]!;
+		value += (byte & 0x7f) * 2 ** shift;
+		if (!(byte & 0x80)) return [value, pos];
+		shift += 7;
 	}
+	return null;
+}
+
+function wasmName(data: Buffer, pos: number, end: number): [string, number] | null {
+	const len = leb(data, pos, end);
+	if (!len) return null;
+	const [n, start] = len;
+	if (start + n > end) return null;
+	return [data.subarray(start, start + n).toString("utf8"), start + n];
+}
+
+function readValType(data: Buffer, pos: number, end: number): number | null {
+	if (pos >= end) return null;
+	const type = data[pos++]!;
+	if (type === 0x63 || type === 0x64) {
+		const heap = leb(data, pos, end);
+		if (!heap) return null;
+		return heap[1];
+	}
+	return pos;
+}
+
+function readLimits(data: Buffer, pos: number, end: number): { next: number; flags: number } | null {
+	const flags = leb(data, pos, end);
+	if (!flags) return null;
+	pos = flags[1];
+	const min = leb(data, pos, end);
+	if (!min) return null;
+	pos = min[1];
+	if (flags[0] & 1) {
+		const max = leb(data, pos, end);
+		if (!max) return null;
+		pos = max[1];
+	}
+	return { next: pos, flags: flags[0] };
+}
+
+function parseWasm(data: Buffer): WasmScan | null {
+	if (data.byteLength < 8 || data.readUInt32LE(0) !== 0x6d736100) return null;
+	const version = data.readUInt32LE(4);
+	const scan: WasmScan = { component: version === 0x1000d, coreVersion: version === 1, imports: [], exports: [], ownMemory64: false, parseError: false };
+	if (!scan.coreVersion) return scan;
+	let pos = 8;
+	while (pos + 2 <= data.byteLength) {
+		const id = data[pos++]!;
+		const size = leb(data, pos, data.byteLength);
+		if (!size) {
+			scan.parseError = true;
+			break;
+		}
+		pos = size[1];
+		const end = pos + size[0];
+		if (end > data.byteLength) {
+			scan.parseError = true;
+			break;
+		}
+		if (id === 2) {
+			const count = leb(data, pos, end);
+			if (!count) {
+				scan.parseError = true;
+			} else {
+				pos = count[1];
+				for (let i = 0; i < count[0]; i++) {
+					const module = wasmName(data, pos, end);
+					if (!module) { scan.parseError = true; break; }
+					pos = module[1];
+					const name = wasmName(data, pos, end);
+					if (!name || name[1] >= end) { scan.parseError = true; break; }
+					pos = name[1];
+					const kind = data[pos++]!;
+					scan.imports.push({ module: module[0], name: name[0], kind });
+					if (kind === 0) {
+						const type = leb(data, pos, end);
+						if (!type) { scan.parseError = true; break; }
+						pos = type[1];
+					} else if (kind === 1) {
+						const typeEnd = readValType(data, pos, end);
+						if (typeEnd === null) { scan.parseError = true; break; }
+						pos = typeEnd;
+						const next = readLimits(data, pos, end);
+						if (next === null) { scan.parseError = true; break; }
+						pos = next.next;
+					} else if (kind === 2) {
+						const next = readLimits(data, pos, end);
+						if (next === null) { scan.parseError = true; break; }
+						scan.imports[scan.imports.length - 1]!.memoryShared = (next.flags & 2) !== 0;
+						scan.imports[scan.imports.length - 1]!.memory64 = (next.flags & 4) !== 0;
+						pos = next.next;
+					} else if (kind === 3) {
+						const typeEnd = readValType(data, pos, end);
+						if (typeEnd === null || typeEnd >= end) { scan.parseError = true; break; }
+						pos = typeEnd + 1;
+					} else if (kind === 4) {
+						if (pos >= end) { scan.parseError = true; break; }
+						pos++;
+						const type = leb(data, pos, end);
+						if (!type) { scan.parseError = true; break; }
+						pos = type[1];
+					} else {
+						scan.parseError = true;
+						break;
+					}
+				}
+			}
+		} else if (id === 5) {
+			const count = leb(data, pos, end);
+			if (!count) {
+				scan.parseError = true;
+			} else if (count[0] > 0) {
+				const first = readLimits(data, count[1], end);
+				if (!first) scan.parseError = true;
+				else scan.ownMemory64 = (first.flags & 4) !== 0;
+			}
+		} else if (id === 7) {
+			const count = leb(data, pos, end);
+			if (!count) {
+				scan.parseError = true;
+			} else {
+				pos = count[1];
+				for (let i = 0; i < count[0]; i++) {
+					const name = wasmName(data, pos, end);
+					if (!name || name[1] >= end) { scan.parseError = true; break; }
+					pos = name[1];
+					scan.exports.push({ name: name[0], kind: data[pos++]! });
+					const index = leb(data, pos, end);
+					if (!index) { scan.parseError = true; break; }
+					pos = index[1];
+				}
+			}
+		}
+		pos = end;
+	}
+	return scan;
+}
+
+function scanWasm(data: Buffer, facts: Facts): void {
+	const parsed = parseWasm(data);
+	if (!parsed) return;
+	facts.forms.add("wasm");
+	const preview1 = parsed.imports.some((x) => x.module === "wasi_snapshot_preview1");
+	const preview0 = parsed.imports.some((x) => x.module === "wasi_unstable");
+	const threadSpawn = parsed.imports.some((x) => x.module === "wasi" && x.name === "thread-spawn");
+	const memory = parsed.imports.find((x) => x.module === "env" && x.name === "memory" && x.kind === 2);
+	const unsupportedImports = parsed.imports
+		.filter((x) => !["wasi_snapshot_preview1", "wasi_unstable"].includes(x.module) && !(x.module === "wasi" && x.name === "thread-spawn") && !(x.module === "env" && x.name === "memory" && x.kind === 2))
+		.map((x) => `${x.module}.${x.name}`);
+	facts.wasm = {
+		component: parsed.component,
+		coreVersion: parsed.coreVersion,
+		preview1,
+		preview0,
+		threadSpawn,
+		startExport: parsed.exports.some((x) => x.name === "_start" && x.kind === 0),
+		threadStartExport: parsed.exports.some((x) => x.name === "wasi_thread_start" && x.kind === 0),
+		memoryImport: Boolean(memory),
+		memoryShared: memory?.memoryShared === true,
+		memory64: memory?.memory64 === true,
+		ownMemory64: parsed.ownMemory64,
+		parseError: parsed.parseError,
+		unsupportedImports: [...new Set(unsupportedImports)],
+	};
+	facts.target.format = "wasm";
+	if (parsed.component) {
+		facts.target.runtime = "component";
+		diag(facts, "UKSCAN007", "warning", "binary", "wasm component/WASI 0.2+ input is outside unkernel's current preview0/preview1 host-WASI seam", "use unkernel's compatibility lane or validate a component-runtime adapter separately");
+		return;
+	}
+	if (!parsed.coreVersion) {
+		diag(facts, "UKSCAN006", "warning", "binary", "wasm binary has an unrecognized core version/layer", "inspect the artifact before choosing host-WASI execution");
+		return;
+	}
+	if (preview1) {
+		facts.target.runtime = preview0 ? "wasi-preview0+1" : "wasi-preview1";
+		diag(facts, "UKSCAN005", "info", "binary", "WASI preview1 module can use unkernel's host-side WASI acceleration seam");
+	} else if (preview0) {
+		facts.target.runtime = "wasi-preview0";
+		diag(facts, "UKSCAN005", "info", "binary", "WASI preview0 module can use unkernel's host-side WASI acceleration seam through its preview0 compatibility path");
+	} else {
+		diag(facts, "UKSCAN006", "warning", "binary", "core wasm module does not import WASI preview0/preview1", facts.wasm.startExport ? "host-side execution may still run a pure or low-import _start module; validate exact behavior" : "inspect imports before choosing host-WASI execution");
+	}
+	if (threadSpawn) {
+		diag(facts, "UKSCAN008", "info", "binary", "wasi-threads import is supported only where the host shared-memory channel is available; the message/JSPI fallback refuses it");
+		if (!facts.wasm.memoryImport || !facts.wasm.memoryShared) diag(facts, "UKSCAN011", "warning", "binary", "wasi-threads module lacks a shared env.memory import", "host-WASI execution refuses this module before startup");
+		if (!facts.wasm.threadStartExport) diag(facts, "UKSCAN012", "warning", "binary", "wasi-threads module lacks a wasi_thread_start function export", "host-WASI execution refuses this module before startup");
+	}
+	if (!facts.wasm.startExport) diag(facts, "UKSCAN014", "warning", "binary", "core wasm module has no _start function export", "unkernel's host-WASI path executes WASI commands, not arbitrary library modules");
+	if (facts.wasm.memory64 || facts.wasm.ownMemory64) diag(facts, "UKSCAN013", "warning", "binary", "wasm64 memory is outside the wasm32 preview1 host-WASI seam", "host-WASI execution refuses this module before startup");
+	if (facts.wasm.unsupportedImports.length) diag(facts, "UKSCAN009", "warning", "binary", `imports outside unkernel's host-WASI seam: ${facts.wasm.unsupportedImports.slice(0, 5).join(", ")}`, "validate instantiation before routing; unsupported imports block the host-WASI fast path");
+	if (parsed.parseError) diag(facts, "UKSCAN010", "warning", "binary", "wasm import/export structure could not be parsed completely", "treat the static routing result as uncertain");
 }
 
 interface WalkResult {
@@ -745,7 +966,23 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 		put("unkernel", "fallback", "x86 compatibility exists only as an emulation fallback and needs workload-specific validation");
 	} else if (arch && arch !== "aarch64") put("remote-native", "recommended", `architecture ${arch} is not unkernel's aarch64 user space`);
 	if (facts.elf?.dynamic) put("unkernel", facts.elf.machine === "aarch64" ? "recommended" : "fallback", "dynamic binaries need matching guest runtime libraries");
-	if (facts.wasm?.wasi) put("host-wasi", "recommended", "WASI module can bypass guest CPU emulation for file/stdin/stdout-centric work");
+	if (facts.wasm?.component) {
+		put("host-wasi", "blocked", "wasm components/WASI 0.2+ are outside the current preview0/preview1 host-WASI seam");
+	} else if (facts.wasm?.coreVersion && (!facts.wasm.startExport || facts.wasm.memory64 || facts.wasm.ownMemory64 || (facts.wasm.threadSpawn && (!facts.wasm.memoryShared || !facts.wasm.threadStartExport)))) {
+		const blockers = [
+			...(facts.wasm.startExport ? [] : ["no _start function export"]),
+			...(facts.wasm.memory64 || facts.wasm.ownMemory64 ? ["wasm64 memory"] : []),
+			...(facts.wasm.threadSpawn && !facts.wasm.memoryShared ? ["wasi-threads without shared env.memory"] : []),
+			...(facts.wasm.threadSpawn && !facts.wasm.threadStartExport ? ["wasi-threads without wasi_thread_start"] : []),
+		];
+		put("host-wasi", "blocked", `host instantiation rejects ${blockers.join("; ")}`);
+	} else if (facts.wasm?.unsupportedImports.length) {
+		put("host-wasi", "blocked", `host instantiation rejects unsupported imports: ${facts.wasm.unsupportedImports.slice(0, 3).join(", ")}`);
+	} else if (facts.wasm?.preview1 || facts.wasm?.preview0) {
+		put("host-wasi", facts.wasm.parseError ? "fallback" : "recommended", "WASI module can bypass guest CPU emulation for file/stdin/stdout-centric work");
+	} else if (facts.wasm?.coreVersion && facts.wasm.startExport) {
+		put("host-wasi", facts.wasm.parseError ? "fallback" : "feasible", "_start-exporting core wasm may run host-side, but the absence of WASI imports leaves compatibility evidence narrow");
+	}
 	if (facts.forms.has("node-package")) {
 		const node = facts.nodePackage!;
 		const nativeRisk = node.nativeDependencies.length > 0 || node.lockfileNativeDependencies.length > 0;
@@ -790,7 +1027,7 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 	}
 	if (linuxish && facts.forms.has("containerfile") && !arch) put("unkernel", "feasible", "Linux container workload may fit after architecture-specific image inspection");
 	if (!byRoute.has("unkernel")) put("unkernel", facts.forms.size ? "fallback" : "blocked", facts.forms.size ? "no decisive static evidence; run workload-level validation" : "input was not recognized");
-	if (!byRoute.has("host-wasi")) put("host-wasi", facts.wasm && !facts.wasm.wasi ? "fallback" : "blocked", facts.wasm ? "WASI imports were not recognized statically" : "no WASI module or compilable workload evidence");
+	if (!byRoute.has("host-wasi")) put("host-wasi", facts.wasm?.coreVersion ? "fallback" : "blocked", facts.wasm ? "WASI imports/start evidence were not recognized statically" : "no WASI module or compilable workload evidence");
 	if (!byRoute.has("bolo")) put("bolo", facts.forms.has("node-package") ? "fallback" : "blocked", facts.forms.has("node-package") ? "needs dependency and browser compatibility validation" : "not a Node/JavaScript package");
 	if (!byRoute.has("scriptc")) put("scriptc", facts.forms.has("node-package") ? "feasible" : "blocked", facts.forms.has("node-package") ? "subset coverage must be measured" : "no TypeScript/JavaScript source evidence");
 	if (!byRoute.has("pyscriptc")) put("pyscriptc", facts.forms.has("python-project") ? "fallback" : "blocked", facts.forms.has("python-project") ? "typed subset evidence is weak or absent" : "not a Python project");
