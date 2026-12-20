@@ -107,4 +107,4 @@ export type { WasiExecOptions, WasiExecServer, WasiExecStats } from "./wasi-exec
 export { DistroDisk, probeDistro } from "./distro.ts";
 export type { DistroIndex, DistroIndexEntry, DistroInfo, DistroSource } from "./distro.ts";
 export { DEVICE_SPEC_VERSION, isDiskSpec, isNetSpec } from "./devices.ts";
-export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, FileGenerationDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";
+export type { DataDiskSpec, DiskSpec, DiskState, FileDiskSpec, FileGenerationChunkStoreSpec, FileGenerationDiskSpec, HttpDiskSpec, NetBackendSpec, NetSpec, SkippedDisk, TailscaleSpec } from "./devices.ts";
