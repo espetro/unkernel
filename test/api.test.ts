@@ -3119,14 +3119,28 @@ console.log(stdout.trim());
 	for (const { worker, name } of MODES) test(`snapshot() with a detachable pipe session: output waits in the pipes, attach() returns the same Subprocess, stdin and EOF propagate (${name})`,
 		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
 		const vm = await boot(t, { worker, log: () => {} });
-		const script = "while [ ! -e /tmp/go-detach ]; do sleep 0.05; done; " +
+		const script = "while [ ! -e /tmp/go-detach ]; do usleep 20000; done; " +
 			"i=1; while [ $i -le 20 ]; do echo out-$i; echo err-$i >&2; i=$((i+1)); done; " +
 			"read line; echo stdin-$line; echo stdinerr-$line >&2; exit 7";
 		const proc = await vm.spawn("sh", ["-c", script], { pty: false, detachable: true, detachTimeout: 30000 });
+		void proc.stdout.cancel().catch(() => {});
+		void proc.stderr.cancel().catch(() => {});
+		const eofScript = "cat >/dev/null; echo eof-seen >/tmp/eof-seen; while [ ! -e /tmp/go-detach ]; do usleep 20000; done; echo eof-out; echo eof-err >&2";
+		const eofProc = await vm.spawn("sh", ["-c", eofScript], { pty: false, detachable: true, detachTimeout: 30000 });
+		void eofProc.stdout.cancel().catch(() => {});
+		void eofProc.stderr.cancel().catch(() => {});
+		const eofInput = eofProc.stdin.getWriter();
+		await eofInput.write("before the snapshot\n");
+		await eofInput.close();
 		if (proc.sessionId === undefined) {
 			assert.equal(proc.features & sdk.TTY_FEATURE_DETACH_PIPES, 0);
 			await proc.close();
 			return t.skip("the kernel under test is older than detachable pipes");
+		}
+		for (let i = 0; ; i++) {
+			if ((await vm.exec("sh", ["-c", "[ -e /tmp/eof-seen ] && echo yes || echo no"])).stdout.trim() === "yes") break;
+			if (i >= 75) assert.fail("EOF sent before the snapshot did not reach cat");
+			await new Promise((r) => setTimeout(r, 100));
 		}
 
 		const snap: KernelSnapshot = await (async () => {
@@ -3139,14 +3153,20 @@ console.log(stdout.trim());
 				}
 			}
 		})();
-		assert.deepEqual(snap.ttys, [{ id: proc.sessionId, pid: proc.pid, pts: 0xffffffff, cols: 0, rows: 0, pipes: true }]);
-		await proc.stdout.cancel();
-		await proc.stderr.cancel();
+		const saved = snap.ttys!.find((x) => x.id === proc.sessionId)!;
+		const savedEof = snap.ttys!.find((x) => x.id === eofProc.sessionId)!;
+		assert.deepEqual(saved, { id: proc.sessionId, pid: proc.pid, pts: sdk.TTY_NO_PTS, cols: 0, rows: 0, pipes: true });
+		assert.deepEqual(savedEof, { id: eofProc.sessionId, pid: eofProc.pid, pts: sdk.TTY_NO_PTS, cols: 0, rows: 0, pipes: true, stdinEof: true });
 		assert.deepEqual(await proc.ended, { type: "lost" }, "the old host's Subprocess ends with the kernel");
 
 		const vm2 = await boot(t, { worker, restore: snap, log: () => {} });
 		assert.equal((await vm2.exec("touch", ["/tmp/go-detach"])).exitCode, 0);
-		const attached = (await vm2.attach(snap.ttys![0]!)) as Subprocess;
+		const state = async () => (await vm2.exec("sh", ["-c", `[ ! -d /proc/${eofProc.pid} ] && echo yes || echo no`])).stdout.trim();
+		for (let i = 0; (await state()) !== "yes"; i++) {
+			if (i >= 75) assert.fail("the EOF subprocess did not write and exit behind its pipes");
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		const attached = (await vm2.attach(saved)) as Subprocess;
 		assert.equal(attached.pid, proc.pid);
 		assert.equal(attached.sessionId, proc.sessionId);
 		assert.ok(!("pts" in attached));
@@ -3159,6 +3179,14 @@ console.log(stdout.trim());
 		assert.equal(out, `${Array.from({ length: 20 }, (_, i) => `out-${i + 1}`).join("\n")}\nstdin-hello\n`);
 		assert.equal(err, `${Array.from({ length: 20 }, (_, i) => `err-${i + 1}`).join("\n")}\nstdinerr-hello\n`);
 		assert.deepEqual(end, { type: "exit", code: 7 });
+
+		const attachedEof = (await vm2.attach(savedEof)) as Subprocess;
+		const eofOut = new Response(attachedEof.stdout).text();
+		const eofErr = new Response(attachedEof.stderr).text();
+		const [out2, err2, end2] = await Promise.all([eofOut, eofErr, attachedEof.ended]);
+		assert.equal(out2, "eof-out\n", "EOF sent before the snapshot still ended cat's stdin");
+		assert.equal(err2, "eof-err\n");
+		assert.deepEqual(end2, { type: "exit", code: 0 });
 	});
 
 	test("snapshot() with host file systems: the mounts and a process's open files on them survive; a file deleted on the host meanwhile answers ESTALE; refused without the mounts",

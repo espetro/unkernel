@@ -964,8 +964,9 @@ static void stash_pipe_frame(void)
 /*
  * The connection was reset under a detachable session (a snapshot restore,
  * see the top): let it go and keep the program; an attach takes it again.
- * A pty frame in flight is dropped (its output is in the ring); a pipe
- * frame is kept and sent again after the attach.
+ * A pty frame in flight is dropped (its output is in the ring); a complete
+ * pipe frame is kept and sent again after the attach. A pipe frame already
+ * accepted into the old host's stream cannot be recovered.
  */
 static void detach(void)
 {
@@ -1309,6 +1310,10 @@ static void attach(int fd, const unsigned char *msg)
 	if (msg[8] && !x.pipes)
 		build_replay();
 	attach_size(ws);
+	if (x.pipes) {
+		/* Pipe output was not read while detached, so its drain timeout starts now. */
+		x.quiet_at = now_ms();
+	}
 	put16(opened, KWTTY_VERSION);
 	put32(opened + 2, FEATURES);
 	put32(opened + 6, x.pid);

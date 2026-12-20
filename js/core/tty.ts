@@ -80,7 +80,8 @@ export const TTY_MAX_WRITE = 4096;
 /** Frame header: type, flags, u16 length. */
 export const TTY_HEADER_SIZE = 4;
 export const TTY_MAX_PAYLOAD = 0xffff;
-const TTY_NO_PTS = 0xffffffff;
+/** OPENED's pts value with PIPES or CONNECT: there is no pty. */
+export const TTY_NO_PTS = 0xffffffff;
 /** Frame flag: a receiver that does not know the type must fail the session. */
 export const TTY_FLAG_CRITICAL = 1;
 /** Option tag bit: a receiver that does not know the tag must fail the session. */
@@ -313,6 +314,8 @@ export interface TtySessionSnapshot {
 	rows: number;
 	/** true: a pipes session; absent: a pty (as in snapshots written before pipes could detach). */
 	pipes?: true;
+	/** On a pipe subprocess: stdin had already been closed (EOF). attach() sends that EOF again; on a pipe it is idempotent. */
+	stdinEof?: boolean;
 }
 
 /** What attach() takes. */
@@ -458,6 +461,9 @@ export interface Subprocess extends AsyncDisposable {
 	/** `await using`: close(). */
 	[Symbol.asyncDispose](): Promise<void>;
 }
+
+/** What attach() returns: a pty session or a pipe subprocess, whichever the guest session is. */
+export type AttachedSession = Pty | Subprocess;
 
 /** One frame as received. */
 export interface TtyFrame {
@@ -719,6 +725,8 @@ class Session {
 	readonly ptsNumber: number;
 	readonly pipes: boolean;
 	readonly sessionId: string | undefined;
+	/** @internal stdin.close()/abort() has queued EOF (meaningful on pipes). */
+	stdinEof = false;
 	/** @internal `ended` has not settled yet. */
 	live = true;
 	exitCode: number | null = null;
@@ -928,7 +936,7 @@ export function ttySessions(vsock: Vsock | undefined): TtySessionSnapshot[] {
 		id: s.sessionId!, pid: s.pid, pts: s.ptsNumber,
 		cols: s.pipes ? 0 : (s as PtySession).cols,
 		rows: s.pipes ? 0 : (s as PtySession).rows,
-		...(s.pipes ? { pipes: true } : {}),
+		...(s.pipes ? { pipes: true, ...(s.stdinEof ? { stdinEof: true } : {}) } : {}),
 	}));
 }
 
@@ -975,10 +983,14 @@ class PipeSession extends Session implements Subprocess {
 		this.stderr = this.stream(TTY_STDERR);
 		// EOF once the writes before it are sent; nothing to close once the session is over.
 		const eof = () => (this.done ? Promise.resolve() : this.send(encodeTtyFrame(TTY_EOF)).catch(() => {}));
+		const closeEof = () => {
+			this.stdinEof = true;
+			return eof();
+		};
 		this.stdin = new WritableStream<Uint8Array | string>({
 			write: (chunk) => this.sendData(chunk),
-			close: eof,
-			abort: eof,
+			close: closeEof,
+			abort: closeEof,
 		});
 	}
 
@@ -1193,7 +1205,7 @@ function newSessionId(): string {
  * hung up after its timeout) or the guest's kwtty cannot reattach (an
  * image from before ATTACH), and otherwise as spawnPty().
  */
-export async function attachPty(vsock: Vsock, session: string | TtySessionSnapshot, opts: AttachOptions = {}): Promise<Pty | Subprocess> {
+export async function attachPty(vsock: Vsock, session: string | TtySessionSnapshot, opts: AttachOptions = {}): Promise<AttachedSession> {
 	const saved = typeof session === "string" ? undefined : session;
 	const id = typeof session === "string" ? session : session.id;
 	const size: PtySize = { cols: opts.cols ?? saved?.cols ?? DEFAULT_COLS, rows: opts.rows ?? saved?.rows ?? DEFAULT_ROWS, xpixel: opts.xpixel, ypixel: opts.ypixel };
@@ -1209,7 +1221,11 @@ export async function attachPty(vsock: Vsock, session: string | TtySessionSnapsh
 		}
 		throw e;
 	}
-	if (s.opened.pts === TTY_NO_PTS) return new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened, vsock, id);
+	if (s.opened.pts === TTY_NO_PTS) {
+		const pipe = new PipeSession(s.conn, s.reader, s.writer, s.parser, s.opened, vsock, id);
+		if (saved?.stdinEof) void pipe.stdin.close().catch(() => {});
+		return pipe;
+	}
 	return new PtySession(s.conn, s.reader, s.writer, s.parser, s.opened, size, vsock, id);
 }
 
@@ -1423,7 +1439,7 @@ export function spawnOn(vsock: Vsock | undefined, file?: string, args?: readonly
 }
 
 /** attachPty() for an instance's `vsock`, with a clear error when the instance has none. */
-export function attachOn(vsock: Vsock | undefined, session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess> {
+export function attachOn(vsock: Vsock | undefined, session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession> {
 	if (!vsock) return Promise.reject(noDevice("attach()"));
 	return attachPty(vsock, session, opts);
 }

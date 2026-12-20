@@ -1437,15 +1437,16 @@ parts that are easy to get wrong.
   rows, replay })` (`attachPty()`, both handles, not gated on `mounts`)
   sends OPEN with ATTACH (critical) and gets a live Pty or Subprocess on
   the same program and pty or pipes. `close()` and the host's other ways
-  of ending a session hang it up as before; only a reset detaches. Every snapshot lists the
-  host's live detachable sessions in `KernelSnapshot.ttys` (`{ id, pid,
-  pts, cols, rows }`, with `pty: false` and zero sizes for pipes,
-  `ttySessions()`; inline from `Kernel.onSnapshot` at the
+  of ending a session hang it up as before; only a reset detaches. Every
+  snapshot lists the host's live detachable sessions in
+  `KernelSnapshot.ttys` (`{ id, pid, pts, cols, rows }`, with
+  `pipes: true`, `TTY_NO_PTS` and zero sizes for pipes, `ttySessions()`;
+  inline from `Kernel.onSnapshot` at the
   snapshot point, in worker mode added on the owner when the snapshot
   arrives), so the snapshot handed to `commit` has them; it is in the
   encoded header, and a snapshot without it decodes with none. A host that
   ignores them lets them time out. After a snapshot with `stop` the old
-  host's Pty ends `lost` with the kernel. `attach()` with an unknown id, a
+  host's session ends `lost` with the kernel. `attach()` with an unknown id, a
   session that ended or timed out, or a guest from before ATTACH (its
   ERROR "unknown critical OPEN option") rejects with `PtyError` ENOENT.
   REPLAY (default on) sends the session's last 64 KiB of output first,
@@ -1453,8 +1454,13 @@ parts that are easy to get wrong.
   a program on the alternate screen gets a one-row-short size first so
   that it redraws. Another `attach()` takes the session over (the first
   object ends `lost`). Pipe sessions detach the same way, with no replay:
-  output written while one is detached stays in its pipes. CONNECT has no
-  DETACH: a restore ends it as before.
+  output written while one is detached stays in its pipes. A pipe snapshot
+  also carries `stdinEof` when the host had closed stdin, and attach()
+  sends that EOF again (idempotent on a pipe), so an EOF frame lost with
+  the reset still reaches the program. The remaining restore boundary is
+  output already accepted into the old host's streams; a complete output
+  frame still inside kwtty is kept and sent again, but accepted host bytes
+  are not replayed. CONNECT has no DETACH: a restore ends it as before.
 - CLI `--forward HOSTPORT:GUESTPORT` (repeatable): listens on the host's
   127.0.0.1 before booting (a taken port exits 1), each connection is
   `vm.connect()` (node:net with `allowHalfOpen`, so half-closes pass
