@@ -78,6 +78,7 @@
     "test:kpatch": "node --test test/kpatch.test.ts",
     "test:profile": "node --test test/profile.test.ts",
     "test:wasi": "node test/wasi-node.ts",
+    "test:workerd": "node test/workerd-probe.ts",
     "test:api": "node --test test/api.test.ts",
     "test:distro": "node --test test/distro.test.ts",
     "test:distro-fetch": "node --test test/distro-fetch.test.ts",

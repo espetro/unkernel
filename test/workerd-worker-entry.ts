@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// The worker side of test/workerd-probe.ts. That probe bundles this entry with
+// esbuild and serves it with workerd; ./unkernel.wasm stays external because
+// workerd imports it as a statically declared wasm module.
+
+// @ts-expect-error workerd resolves this statically declared wasm module; esbuild leaves it external.
+import kernelModule from "./unkernel.wasm";
+import { createKernelOn } from "../js/core/create-kernel.ts";
+import type { Platform } from "../js/core/instance.ts";
+
+const platform: Platform = {
+	defaultKernel: () => kernelModule,
+	defaultMemoryMiB: () => 128,
+	whyNoCpus: () => ({ reason: "unsupported", message: "workerd invocation probe: no CPU thread platform" }),
+};
+
+type VM = Awaited<ReturnType<typeof createKernelOn>>;
+let vmPromise: Promise<VM> | undefined;
+let output = "";
+let bootWait: Promise<number> | undefined;
+const decoder = new TextDecoder();
+
+function watch(vm: VM): void {
+	vm.onOutput((bytes) => {
+		output += decoder.decode(bytes);
+		if (output.length > 30000) output = output.slice(-30000);
+	});
+}
+
+async function waitFor(needle: string, timeoutMs: number): Promise<number> {
+	const start = Date.now();
+	while (!output.includes(needle)) {
+		if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for ${needle}`);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	return Date.now() - start;
+}
+
+async function boot(vm: VM): Promise<number> {
+	if (!bootWait) {
+		vm.write("echo boot-$((40+2))\n");
+		bootWait = waitFor("boot-42", 15000);
+	}
+	return bootWait;
+}
+
+function stats(vm: VM): unknown {
+	const s = vm.stats();
+	return { jit: s.jit, cpus: s.cpus, uptimeMs: Math.round(s.uptimeMs * 1000) / 1000 };
+}
+
+async function run(vm: VM, timeoutMs: number): Promise<number> {
+	vm.write("echo run-$((40+2))\n");
+	return waitFor("run-42", timeoutMs);
+}
+
+export default {
+	async fetch(req: Request, _env: unknown, ctx: { waitUntil?: (p: Promise<unknown>) => void }): Promise<Response> {
+		const url = new URL(req.url);
+		const path = url.pathname;
+		try {
+			if (path === "/single") {
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, log: () => {} });
+				watch(vm);
+				const started = Date.now();
+				vm.write("echo single-$((40+2))\n");
+				const commandMs = await waitFor("single-42", 15000);
+				const result = { ok: true, mode: "single", ms: Date.now() - started, commandMs, stats: stats(vm), tail: output.slice(-200) };
+				await vm.stop().catch(() => {});
+				return Response.json(result);
+			}
+			if (!vmPromise) {
+				vmPromise = createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, log: () => {} }).then((vm) => {
+					watch(vm);
+					return vm;
+				});
+			}
+			const vm = await vmPromise;
+			if (path === "/boot-inline") {
+				const started = Date.now();
+				const commandMs = await boot(vm);
+				return Response.json({ ok: true, mode: "inline", ms: Date.now() - started, commandMs, stats: stats(vm), tail: output.slice(-200) });
+			}
+			if (path === "/boot-nowait") {
+				void boot(vm).catch(() => {});
+				return Response.json({ ok: true, mode: "nowait", tail: output.slice(-200) });
+			}
+			if (path === "/boot-waituntil") {
+				const pending = boot(vm);
+				ctx.waitUntil?.(pending);
+				void pending.catch(() => {});
+				return Response.json({ ok: true, mode: "waituntil", tail: output.slice(-200) });
+			}
+			if (path === "/boot-keepalive") {
+				const pending = (async () => {
+					await boot(vm);
+					// Keep real tasks in the first invocation, not only an unresolved
+					// promise: the later request can write input, but this invocation
+					// is the one whose event loop lets the guest consume it.
+					for (;;) await new Promise((resolve) => setTimeout(resolve, 10));
+				})();
+				ctx.waitUntil?.(pending);
+				void pending.catch(() => {});
+				return Response.json({ ok: true, mode: "keepalive", tail: output.slice(-200) });
+			}
+			if (path === "/probe") {
+				return Response.json({ ok: true, mode: "probe", booted: output.includes("boot-42"), stats: stats(vm), tail: output.slice(-300) });
+			}
+			if (path === "/run") {
+				const commandMs = await run(vm, Number(url.searchParams.get("timeout") ?? 10000));
+				return Response.json({ ok: true, mode: "run", commandMs, stats: stats(vm), tail: output.slice(-300) });
+			}
+			return Response.json({ ok: true, mode: "output", booted: output.includes("boot-42"), tail: output.slice(-1000) });
+		} catch (e) {
+			return Response.json({ ok: false, error: String(e), tail: output.slice(-1000) }, { status: 500 });
+		}
+	},
+};
