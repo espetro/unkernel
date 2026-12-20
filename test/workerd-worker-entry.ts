@@ -65,6 +65,12 @@ async function boot(vm: VM): Promise<number> {
 	return bootWait;
 }
 
+function memoryMiB(url: URL): number {
+	const value = Number(url.searchParams.get("memory") ?? 128);
+	if (!Number.isInteger(value) || value < 32 || value > 512) throw new Error(`unsupported memoryMiB ${url.searchParams.get("memory")}`);
+	return value;
+}
+
 function stats(vm: VM): unknown {
 	const s = vm.stats();
 	return { jit: s.jit, cpus: s.cpus, uptimeMs: Math.round(s.uptimeMs * 1000) / 1000 };
@@ -81,7 +87,8 @@ export default {
 		const path = url.pathname;
 		try {
 			if (path === "/single") {
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, log: () => {} });
+				const memory = memoryMiB(url);
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
 				watch(vm);
 				const started = Date.now();
 				vm.write("echo single-$((40+2))\n");
@@ -91,7 +98,8 @@ export default {
 				return Response.json(result);
 			}
 			if (path === "/snapshot") {
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, log: () => {} });
+				const memory = memoryMiB(url);
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
 				watch(vm);
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
@@ -102,7 +110,7 @@ export default {
 				const snapshotMs = Date.now() - snapshotStarted;
 				await vm.stop().catch(() => {});
 				const restoreStarted = Date.now();
-				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: snap, log: () => {} });
+				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, restore: snap, log: () => {} });
 				watch(restoredVm);
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");

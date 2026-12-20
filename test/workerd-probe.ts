@@ -259,6 +259,41 @@ try {
 		await compileServer.close();
 	}
 
+	const memoryProbe: Record<string, any> = {};
+	for (const memory of [32, 48, 64]) {
+		const server = await serve();
+		try {
+			console.error(`memory ${memory}: requesting on ${server.port}`);
+			if (memory === 32) {
+				const body = await getJsonBody(server.port, `/single?memory=${memory}`, 10_000);
+				memoryProbe[String(memory)] = { ok: body.ok === true, error: body.error };
+				if (body.ok !== false || !String(body.error ?? "").includes("need at least 46 MiB")) {
+					throw new Error(`32 MiB did not refuse with the exact memory floor: ${JSON.stringify(body)}`);
+				}
+				console.error(`memory ${memory}: exact refusal`);
+			} else {
+				const result = await getJson(server.port, `/snapshot?memory=${memory}`, 20_000);
+				memoryProbe[String(memory)] = {
+					ok: true,
+					snapshotMs: result.snapshotMs,
+					restoreCreateMs: result.restoreCreateMs,
+					restoredCommandMs: result.restoredCommandMs,
+					encodedBytes: result.snapshotEncodedBytes,
+					exactState: result.exactState,
+				};
+				if (result.exactState !== true || !(result.snapshotMs > 0) || !(result.restoredCommandMs > 0) || !(result.snapshotEncodedBytes > 0)) {
+					throw new Error(`${memory} MiB snapshot probe missed exact state or positive measurements: ${JSON.stringify(result)}`);
+				}
+				if (result.stats?.jit?.enabled !== false || result.stats?.jit?.compiled !== 0 || result.stats?.jit?.failed !== 0) {
+					throw new Error(`${memory} MiB snapshot probe did not keep the JIT disabled cleanly: ${JSON.stringify(result.stats?.jit)}`);
+				}
+				console.error(`memory ${memory}: snapshot ${result.snapshotMs} ms, restore command ${result.restoredCommandMs} ms`);
+			}
+		} finally {
+			await server.close();
+		}
+	}
+
 	const crossSnapshotServer = await serve();
 	let crossSnapshotSave: any;
 	let crossSnapshotRestore: any;
@@ -378,6 +413,7 @@ try {
 				exactState: snapshotRestore.exactState,
 				jitEnabled: snapshotRestore.stats?.jit?.enabled,
 			},
+			memoryProbe,
 			crossInvocationSnapshotRestore: {
 				snapshotMs: crossSnapshotSave.snapshotMs,
 				compressionMs: crossSnapshotSave.compressionMs,
@@ -408,7 +444,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. memoryProbe checks the exact 32 MiB refusal and snapshot/restore at 48 and 64 MiB, while the main scenarios use 128 MiB. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
