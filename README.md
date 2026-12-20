@@ -778,8 +778,9 @@ payloads (for example `.tar.gz`/`.tgz`, not HTTP content encoding) on the host
 before streaming stdout; use a distinct command name for gzip artifacts because
 uncompressed responses then fail, and `maxBodyBytes` caps decoded bytes. Under
 the exact name `kwshimfetchgz` it also accelerates gzip artifact downloads in
-the first-use `fx`/`opencode`/`node`/`bun`/`uv` shims; that opt-in is
-authoritative rather than falling back after a failed download.
+the first-use `fx`/`opencode`/`node`/`bun`/`uv` shims; if the accelerated
+download fails, the shim discards staged output and falls back to the normal
+guest download.
 
 ### Mount host files
 

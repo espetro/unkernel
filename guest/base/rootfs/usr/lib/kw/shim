@@ -55,7 +55,9 @@
 # The shell is the base's busybox (pipefail on any distro); the other
 # commands are the distro's: wget, else curl, for the downloads (Alpine has
 # busybox wget, Debian curl). A host can explicitly register kwshimfetchgz
-# to fetch and gzip-decompress the large gzip artifacts instead. The download
+# to fetch and gzip-decompress the large gzip artifacts instead; if that
+# accelerated fetch fails, the staged output is discarded and the normal
+# guest download is tried instead. The download
 # streams straight into its final directory (no copy in /tmp); free space is
 # checked first. One install at a time per tool (flock); an interrupted one
 # leaves nothing behind. A failed download is tried once more by default
@@ -341,36 +343,54 @@ trap 'exit 143' TERM
 # fetch URL: download and unpack it; the pipeline's status in rc. A broken
 # connection can otherwise waste a large first-use install even though a
 # fresh stream would succeed; try each URL twice by default.
+wait_pipe() {
+	pp=$!
+	wait $pp
+	rc=$?
+	pp=
+}
+reset_part() {
+	rm -rf "$part"
+	[ -z "$top" ] || mkdir "$part" || die "cannot create $part"
+}
+guest_fetch() {
+	if [ -n "$top" ]; then
+		(get "$1" | unpack_compressed) &
+	else
+		(get "$1" | unpack_compressed > "$part") &
+	fi
+	wait_pipe
+}
 fetch() {
 	attempt=1
 	while :; do
 		if [ "$compression" = gz ] && command -v kwshimfetchgz >/dev/null 2>&1; then
 			# Explicit host acceleration: the host fetches and gzip-decompresses;
-			# unpack() reads the uncompressed tar stream. A retry restarts the
-			# same authoritative host path from scratch; it does not fall back.
+			# unpack() reads the uncompressed tar stream.
 			if [ -n "$top" ]; then
-				(kwshimfetchgz "$1" 2>/dev/null | unpack) &
+				(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null) &
 			else
-				(kwshimfetchgz "$1" 2>/dev/null | unpack > "$part") &
+				(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null > "$part") &
 			fi
-		elif [ -n "$top" ]; then
-			(get "$1" | unpack_compressed) &
+			wait_pipe
+			if [ $rc != 0 ]; then
+				# A host can be offline, CORS-limited or unable to reach a mirror
+				# that the guest network reaches. The output is staged, so start
+				# the ordinary guest download from nothing rather than resuming
+				# partial output.
+				say "host artifact fetch failed; trying the guest download"
+				reset_part
+				guest_fetch "$1"
+			fi
 		else
-			(get "$1" | unpack_compressed > "$part") &
+			guest_fetch "$1"
 		fi
-		pp=$!
-		wait $pp
-		rc=$?
-		pp=
 		[ $rc = 0 ] && return
 		[ $attempt -lt $attempts ] || return
 		attempt=$((attempt + 1))
 		say "download failed; retrying ($attempt/$attempts)"
 		sleep 1
-		if [ -n "$top" ]; then
-			rm -rf "$part"
-			mkdir "$part" || die "cannot create $part"
-		fi
+		reset_part
 	done
 }
 say "installing $name $ver ($url)"

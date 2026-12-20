@@ -293,8 +293,8 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   downloads use the distro's wget, else curl: Alpine's busybox wget, Debian's
   curl (the image has curl and ca-certificates). A gzip artifact uses the host's
   explicit `kwshimfetchgz` command where one is registered (hostFetchCommand
-  with gzip decoding; authoritative once used because streaming downloads cannot
-  safely restart), else the same guest download plus gzip/pigz decoding. Its
+  with gzip decoding; staged output is discarded and the guest download is
+  tried instead when it fails), else the same guest download plus gzip/pigz decoding. Its
   other commands are the distro's.
   It fails with exit 127 and a message when there is neither, no network
   (no default route) or too little space.
@@ -383,7 +383,7 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   one until it cleans up, so up to twice its size on the data disk.
 - By default the guest downloads everything itself (TLS in the guest; on the
   page through Wisp). A host can explicitly register `kwshimfetchgz` for
-  trusted gzip artifact downloads, but browser hosts still face
+  trusted gzip artifact downloads (with guest-download fallback), but browser hosts still face
   CORS/mixed-content and opaque-redirect constraints. The page cannot generally
   fetch every upstream for it: a static 2026-12-20 header probe found
   `Access-Control-Allow-Origin: *` at registry.npmjs.org and releases.fx.sh,
