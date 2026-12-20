@@ -12,9 +12,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ZeroBase, CowDisk } from "../js/core/block.ts";
-import { FileChunkStoreBackend } from "../js/node/chunk-store-file.ts";
+import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "../js/node/chunk-store-file.ts";
 import { FileOverlayStore } from "../js/node/file-overlay-store.ts";
-import { createFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
+import { collectFileOverlayGenerationGarbage, createFileOverlayGeneration, deleteFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain, readFileOverlayGeneration, rewindFileOverlayGeneration } from "../js/node/file-overlay-generations.ts";
 
 const B = 4096;
 const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
@@ -230,6 +230,116 @@ test("file generation catalogs reject malformed parent chains", async () => {
 		await writeFile(join(dir, "gen-a", "generation.json"), `${JSON.stringify({ schemaVersion: 1, id: "gen-a", parent: "gen-b", createdAt: new Date().toISOString(), sealed: true })}\n`);
 		await writeFile(join(dir, "gen-b", "generation.json"), `${JSON.stringify({ schemaVersion: 1, id: "gen-b", parent: "gen-a", createdAt: new Date().toISOString(), sealed: true })}\n`);
 		await assert.rejects(openFileOverlayGenerationChain(dir, "gen-a"), /cycles/);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("generation garbage collection removes chunks overwritten within one generation", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(1)]], []);
+		await root.save([[1, fill(2)]], []);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 2, bytes: 2 * B });
+
+		const dry = await collectFileOverlayGenerationGarbage(dir, { dryRun: true });
+		assert.equal(dry.unreferencedChunks, 1);
+		assert.equal(dry.unreferencedBytes, B);
+		assert.equal(dry.deletedChunks, 0);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 2, bytes: 2 * B });
+
+		const result = await collectFileOverlayGenerationGarbage(dir);
+		assert.equal(result.referencedChunks, 1);
+		assert.equal(result.deletedChunks, 1);
+		assert.equal(result.deletedBytes, B);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 1, bytes: B });
+		assert.deepEqual((await root.getBlocks([1])).get(1), fill(2));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("deleting a leaf generation lets garbage collection reclaim only its unique chunks", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(1)]], []);
+		const left = await forkFileOverlayGeneration(dir, root, "gen-left");
+		await left.open("base");
+		await left.save([[2, fill(2)]], []);
+		const right = await rewindFileOverlayGeneration(dir, "gen-a", "gen-right");
+		await right.open("base");
+		await right.save([[3, fill(3)]], []);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 3, bytes: 3 * B });
+
+		await assert.rejects(deleteFileOverlayGeneration(dir, "gen-a"), /child generation/);
+		await deleteFileOverlayGeneration(dir, "gen-left");
+		await assert.rejects(readFileOverlayGeneration(dir, "gen-left"), /missing/);
+		const result = await collectFileOverlayGenerationGarbage(dir);
+		assert.equal(result.generations, 2);
+		assert.equal(result.referencedChunks, 2);
+		assert.equal(result.deletedChunks, 1);
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 2, bytes: 2 * B });
+		assert.deepEqual((await right.getBlocks([1, 3])).get(1), fill(1));
+		assert.deepEqual((await right.getBlocks([1, 3])).get(3), fill(3));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("generation garbage collection preserves shared branch chunks and removes interrupted write temporaries", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(9)]], []);
+		const child = await forkFileOverlayGeneration(dir, root, "gen-b");
+		await child.open("base");
+		await child.save([[2, fill(9)]], []);
+		// Identical content is one shared physical chunk even though two logical blocks use it.
+		assert.deepEqual(await new FileChunkStoreBackend(join(dir, ".chunks")).usage(), { chunks: 1, bytes: B });
+		const scan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+		const fanout = scan.entries[0]!.key.slice("sha256:".length, "sha256:".length + 2);
+		const temp = join(dir, ".chunks", fanout, ".interrupted.tmp");
+		await writeFile(temp, "partial");
+		const result = await collectFileOverlayGenerationGarbage(dir);
+		assert.equal(result.deletedChunks, 0);
+		assert.equal(result.tempFiles, 1);
+		assert.equal(result.tempFilesRemoved, 1);
+		assert.deepEqual(await scanFileChunkStoreEntries(join(dir, ".chunks")), { entries: scan.entries, tempFiles: [] });
+		assert.deepEqual((await child.getBlocks([1, 2])).get(1), fill(9));
+		assert.deepEqual((await child.getBlocks([1, 2])).get(2), fill(9));
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("generation garbage collection refuses corrupt catalogs before deleting anything", async () => {
+	const dir = await tempdir();
+	try {
+		await createFileOverlayGeneration(dir, "gen-a");
+		const root = await openFileOverlayGenerationChain(dir, "gen-a");
+		await root.open("base");
+		await root.save([[1, fill(1)]], []);
+		await root.save([[1, fill(2)]], []);
+		const scan = await scanFileChunkStoreEntries(join(dir, ".chunks"));
+		// Remove the live fill(2) chunk. The overwritten fill(1) chunk is garbage,
+		// but corruption must stop the pass before even that collectible chunk is deleted.
+		const entries = scan.entries;
+		let live;
+		for (const entry of entries) {
+			const data = await new FileChunkStoreBackend(join(dir, ".chunks")).get(entry.key);
+			if (data?.[0] === 2) live = entry;
+		}
+		await new FileChunkStoreBackend(join(dir, ".chunks")).delete(live!.key);
+		await assert.rejects(collectFileOverlayGenerationGarbage(dir), /missing chunk/);
+		assert.equal((await scanFileChunkStoreEntries(join(dir, ".chunks"))).entries.length, 1);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
