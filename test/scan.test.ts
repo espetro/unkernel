@@ -1017,6 +1017,7 @@ test("FastAPI runtime machinery and Pydantic dynamic validation stay explicit mi
 	const dir = tempdir();
 	try {
 		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\npydantic>=2\n");
+		writeFileSync(path.join(dir, "basic.py"), "from fastapi import FastAPI\n\napp = FastAPI()\n");
 		writeFileSync(path.join(dir, "main.py"), "from fastapi import Depends, FastAPI, WebSocket\nfrom pydantic import BaseModel, TypeAdapter, field_validator\n\napp = FastAPI()\n\ndef dep():\n    return 1\n\nclass Item(BaseModel):\n    name: str\n\n    @field_validator('name')\n    @classmethod\n    def check_name(cls, value):\n        return value\n\nadapter = TypeAdapter(Item)\n\n@app.websocket('/ws')\nasync def ws(socket: WebSocket, value=Depends(dep)):\n    pass\n");
 		const report = await scanWorkload(dir);
 		assert.ok(codes(report).includes("UKSCAN210"), JSON.stringify(report.diagnostics));
