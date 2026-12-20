@@ -41,8 +41,8 @@ another CPU's packets wait in the tx queue.
 ---
  net/vmw_vsock/Kconfig   |  13 ++
  net/vmw_vsock/Makefile  |   1 +
- net/vmw_vsock/kwvsock.c | 359 ++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 373 insertions(+)
+ net/vmw_vsock/kwvsock.c | 366 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 380 insertions(+)
  create mode 100644 net/vmw_vsock/kwvsock.c
 
 diff --git a/net/vmw_vsock/Kconfig b/net/vmw_vsock/Kconfig
@@ -83,7 +83,7 @@ diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 new file mode 100644
 --- /dev/null
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,366 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwvsock: an AF_VSOCK transport to the JavaScript host (unkernel).
@@ -344,7 +344,14 @@ new file mode 100644
 +			kwvsock.rx_dropped++;
 +			continue;
 +		}
-+		skb = virtio_vsock_alloc_linear_skb(len, GFP_KERNEL);
++		/*
++		 * NOWAIT, not GFP_KERNEL: host file systems reach the host
++		 * through this transport, so entering reclaim or the OOM slowpath
++		 * here can wait for a victim whose exit itself needs a 9p answer
++		 * from this worker. A failed allocation is not a lost packet: the
++		 * host keeps it, and the work retries once memory is freed.
++		 */
++		skb = virtio_vsock_alloc_linear_skb(len, GFP_NOWAIT);
 +		if (!skb) {
 +			/* The host keeps the packet: try again a little later. */
 +			queue_delayed_work_on(KWVSOCK_CPU, system_percpu_wq,
