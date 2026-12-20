@@ -1069,6 +1069,7 @@ function pydanticVersionEvidence(requirements: PythonRequirement[], deps: Set<st
 
 
 interface PythonLockEvidence {
+	manager: "uv" | "poetry";
 	present: string[];
 	reachable: string[];
 	unreached: string[];
@@ -1159,7 +1160,7 @@ function uvLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): P
 	}
 	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
 	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
-	return { present: [...present].sort(), reachable, unreached };
+	return { manager: "uv", present: [...present].sort(), reachable, unreached };
 }
 
 async function uvLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<PythonLockEvidence | undefined> {
@@ -1168,6 +1169,125 @@ async function uvLockfileNativeEvidence(root: string, files: string[], facts: Fa
 	const data = await readLimited(file, facts, maxBytes);
 	if (!data) return undefined;
 	return uvLockNativeEvidence(data.toString("utf8"), NATIVE_PYTHON_DEPS);
+}
+
+
+interface PoetryRuntimeDependencyEvidence {
+	deps: Set<string>;
+	sawRuntimeSection: boolean;
+}
+
+function poetryPyprojectRuntimeDependencies(text: string): PoetryRuntimeDependencyEvidence {
+	const deps = new Set<string>();
+	let section = "";
+	let sawRuntimeSection = false;
+	let collectingProjectDependencies = false;
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.trim();
+		if (!line || line.startsWith("#")) continue;
+		const header = /^\[([^\]]+)\]/.exec(line)?.[1]?.trim().toLowerCase();
+		if (header) {
+			section = header;
+			collectingProjectDependencies = false;
+			if (section === "tool.poetry.dependencies") sawRuntimeSection = true;
+			continue;
+		}
+		if (collectingProjectDependencies) {
+			for (const quoted of line.matchAll(/["']([^"']+)["']/g)) {
+				const requirement = parsePythonRequirement(quoted[1]!);
+				if (requirement) deps.add(requirement.name);
+			}
+			if (line.includes("]")) collectingProjectDependencies = false;
+			continue;
+		}
+		if (section === "project" && /^dependencies\s*=\s*\[/.test(line)) {
+			sawRuntimeSection = true;
+			for (const quoted of line.matchAll(/["']([^"']+)["']/g)) {
+				const requirement = parsePythonRequirement(quoted[1]!);
+				if (requirement) deps.add(requirement.name);
+			}
+			collectingProjectDependencies = !line.includes("]");
+			continue;
+		}
+		if (section !== "tool.poetry.dependencies") continue;
+		const key = /^["']?([A-Za-z0-9_.-]+)["']?\s*=/.exec(line)?.[1];
+		if (key && pythonPackageName(key) !== "python") deps.add(pythonPackageName(key));
+	}
+	return { deps, sawRuntimeSection };
+}
+
+/**
+ * Small poetry.lock reader for scanner evidence. Poetry locks do not record
+ * the workspace root, so runtime roots come from pyproject's PEP 621 or
+ * Poetry dependency table while dependency edges come from locked packages.
+ * Groups, markers, extras and multiple versions remain conservative
+ * approximations rather than full Poetry resolver semantics.
+ */
+function poetryLockNativeEvidence(lockText: string, pyprojectText: string, nativeNames: ReadonlySet<string>): PythonLockEvidence | undefined {
+	const runtime = poetryPyprojectRuntimeDependencies(pyprojectText);
+	if (!runtime.sawRuntimeSection) return undefined;
+	const packages = new Map<string, string[]>();
+	let currentName: string | undefined;
+	let currentDeps: string[] = [];
+	let inPackage = false;
+	let inDependencies = false;
+	const flush = () => {
+		if (!currentName) return;
+		const name = pythonPackageName(currentName);
+		const prior = packages.get(name) ?? [];
+		packages.set(name, [...new Set([...prior, ...currentDeps])]);
+	};
+	for (const raw of lockText.split(/\r?\n/)) {
+		const line = raw.trim();
+		if (line === "[[package]]") {
+			flush();
+			currentName = undefined;
+			currentDeps = [];
+			inPackage = true;
+			inDependencies = false;
+			continue;
+		}
+		if (!inPackage) continue;
+		if (line.startsWith("[")) {
+			inDependencies = line === "[package.dependencies]";
+			continue;
+		}
+		if (!currentName) {
+			const name = tomlStringValue(raw, "name");
+			if (name) currentName = name;
+			continue;
+		}
+		if (!inDependencies) continue;
+		const key = /^["']?([A-Za-z0-9_.-]+)["']?\s*=/.exec(line)?.[1];
+		if (key && pythonPackageName(key) !== "python") currentDeps.push(pythonPackageName(key));
+	}
+	flush();
+	if (!packages.size) return undefined;
+	const normalizedNative = new Set([...nativeNames].map(pythonPackageName));
+	const present = new Set([...packages.keys()].filter((name) => normalizedNative.has(name)));
+	const normalizedRoots = [...runtime.deps].map(pythonPackageName).filter((name) => packages.has(name));
+	if (runtime.deps.size && !normalizedRoots.length) return undefined;
+	const reachableNames = new Set<string>();
+	const queue = [...normalizedRoots];
+	while (queue.length) {
+		const name = queue.shift()!;
+		if (reachableNames.has(name)) continue;
+		reachableNames.add(name);
+		for (const dep of packages.get(name) ?? []) if (!reachableNames.has(dep)) queue.push(dep);
+	}
+	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
+	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
+	return { manager: "poetry", present: [...present].sort(), reachable, unreached };
+}
+
+async function poetryLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<PythonLockEvidence | undefined> {
+	const lock = path.join(root, "poetry.lock");
+	const pyproject = path.join(root, "pyproject.toml");
+	if (!files.includes(lock) || !files.includes(pyproject)) return undefined;
+	const lockData = await readLimited(lock, facts, maxBytes);
+	const pyprojectData = await readLimited(pyproject, facts, maxBytes);
+	if (!lockData || !pyprojectData) return undefined;
+	return poetryLockNativeEvidence(lockData.toString("utf8"), pyprojectData.toString("utf8"), NATIVE_PYTHON_DEPS);
 }
 
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
@@ -1186,7 +1306,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	requirementsParsed.push(...pyprojectRequirements(pyprojectText));
 	const deps = new Set(requirementsParsed.map((req) => req.name));
 	const uvEvidence = await uvLockfileNativeEvidence(root, files, facts, maxBytes);
-	const lockfileNative = uvEvidence ? uvEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes, ["uv.lock", "poetry.lock", "pdm.lock"], NATIVE_PYTHON_DEPS);
+	const pythonLockEvidence = uvEvidence ?? await poetryLockfileNativeEvidence(root, files, facts, maxBytes);
+	const lockfileNative = pythonLockEvidence ? pythonLockEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes, ["uv.lock", "poetry.lock", "pdm.lock"], NATIVE_PYTHON_DEPS);
 	for (const name of lockfileNative) deps.add(name);
 	const pyFiles = files.filter((f) => f.endsWith(".py"));
 	let annotatedLines = 0;
@@ -1221,7 +1342,7 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const pydanticVersion = pydantic ? pydanticVersionEvidence(requirementsParsed, deps) : "unknown";
 	const directNativeDependencies = [...new Set(requirementsParsed.map((req) => req.name).filter((name) => NATIVE_PYTHON_DEPS.has(name)))].sort();
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !directNativeDependencies.includes(name));
-	const unreachedNativeDependencies = (uvEvidence?.unreached ?? []).filter((name) => !directNativeDependencies.includes(name) && !transitiveNativeDependencies.includes(name));
+	const unreachedNativeDependencies = (pythonLockEvidence?.unreached ?? []).filter((name) => !directNativeDependencies.includes(name) && !transitiveNativeDependencies.includes(name));
 	const nativeDependencies = [...new Set([...directNativeDependencies, ...transitiveNativeDependencies])].sort();
 	const fastapiFeatureList = [...fastapiFeatures].sort();
 	const pydanticFeatureList = [...pydanticFeatures].sort();
@@ -1243,8 +1364,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	if (pydanticVersion === "v2") diag(facts, "UKSCAN206", "warning", "python", "Pydantic v2/native-core dependency evidence detected", "direct compiler migration must isolate or replace the validation layer; unkernel aarch64 Linux or remote-native preserves the existing dependency chain");
 	else if (pydanticVersion === "v1") diag(facts, "UKSCAN207", "info", "python", "Pydantic v1 constraint evidence detected", "v1 avoids pydantic-core but remains dynamic Python; evaluate a narrow typed pyscriptc core rather than assuming framework compilation");
 	if (directNativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${directNativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
-	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN208", "warning", "python", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, uvEvidence ? "the uv lock dependency-edge approximation marks this as reachable from the editable workspace runtime roots; verify native builds or replacements before choosing a compiler/browser lane" : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
-	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN212", "info", "python", `uv lock native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
+	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN208", "warning", "python", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, pythonLockEvidence ? `the ${pythonLockEvidence.manager} lock dependency-edge approximation marks this as reachable from the runtime dependency roots; verify native builds or replacements before choosing a compiler/browser lane` : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
+	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN212", "info", "python", `${pythonLockEvidence?.manager ?? "python"} lock native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
 	if (networkEvidence) diag(facts, "UKSCAN205", "warning", "python", "Python network client/server evidence observed", "inbound listeners, raw sockets and exact TLS behavior need explicit adapter validation; unsupported cases route to unkernel networking or remote-native");
 }
 

@@ -751,6 +751,113 @@ source = { registry = "https://pypi.org/simple" }
 	}
 });
 
+test("poetry lock reachability uses Poetry runtime dependency roots", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "pyproject.toml"), `[tool.poetry]
+name = "app"
+
+[tool.poetry.dependencies]
+python = "^3.12"
+fastapi = "^0.100"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8"
+`);
+		writeFileSync(path.join(dir, "poetry.lock"), `[[package]]
+name = "fastapi"
+version = "0.100.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+
+[package.dependencies]
+pydantic = ">=2"
+
+[[package]]
+name = "pydantic"
+version = "2.0.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+
+[package.dependencies]
+pydantic-core = {version = "2.0.0", markers = "python_version >= '3.8'"}
+
+[[package]]
+name = "pydantic-core"
+version = "2.0.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["dev"]
+
+[package.dependencies]
+orjson = ">=3"
+
+[[package]]
+name = "orjson"
+version = "3.0.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["dev"]
+`);
+		const report = await scanWorkload(dir);
+		const reachable = report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN208");
+		const unreached = report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN212");
+		assert.ok(reachable, JSON.stringify(report.diagnostics));
+		assert.ok(unreached, JSON.stringify(report.diagnostics));
+		assert.match(reachable.message, /pydantic-core/);
+		assert.doesNotMatch(reachable.message, /orjson/);
+		assert.match(unreached.message, /orjson/);
+		assert.match(unreached.message, /^poetry lock/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("poetry lock reachability accepts PEP 621 runtime dependencies", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "pyproject.toml"), `[project]
+name = "app"
+dependencies = [
+  "fastapi>=0.100",
+]
+`);
+		writeFileSync(path.join(dir, "poetry.lock"), `[[package]]
+name = "fastapi"
+version = "0.100.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+
+[package.dependencies]
+cryptography = ">=42"
+
+[[package]]
+name = "cryptography"
+version = "42.0.0"
+optional = false
+python-versions = ">=3.8"
+groups = ["main"]
+`);
+		const report = await scanWorkload(dir);
+		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN208");
+		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
+		assert.match(diagnostic.message, /cryptography/);
+		assert.match(diagnostic.hint ?? "", /poetry lock dependency-edge approximation/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
