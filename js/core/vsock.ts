@@ -33,10 +33,12 @@
 // writer at the other end.
 //
 // Snapshots: connections end at a restore (the kernel resets them), except
-// the host file systems' (mounts.ts), whose counters the snapshot keeps
+// the host file systems' (mounts.ts) and snapshot-aware host services'
+// (vsock-services.ts), whose counters the snapshot keeps
 // (Connection.saveState(), VsockHost.adopt()).
 
 import type { MountsSnapshot } from "./mounts.ts";
+import type { VsockServiceSnapshot } from "./vsock-services.ts";
 import { errorText } from "./output.ts";
 
 /** The host's CID (VMADDR_CID_HOST). */
@@ -149,6 +151,8 @@ export interface VsockSnapshot {
 	 * resets every other.
 	 */
 	mounts?: MountsSnapshot;
+	/** Snapshot-aware host services (vsock-services.ts), saved on the owner in worker mode. */
+	services?: VsockServiceSnapshot[];
 }
 
 /** @internal A connection a snapshot keeps: its ports and credit counters (Connection.saveState()). */
@@ -199,12 +203,12 @@ export class VsockDevice {
 	 * Connections (`guestPort:hostPort`) the kernel keeps after a restore;
 	 * it resets every other connected socket (wasm_driver_vsock_keep, asked
 	 * by kwvsock's park restore notifier). Set by the host's restore of
-	 * its mounts before the kernel runs; undefined resets them all.
+	 * its mounts and services before the kernel runs; undefined resets them all.
 	 */
 	keep: Set<string> | undefined;
-	/** Saved with the device at the snapshot point: the host file systems (inline mode). */
-	onSave: (() => MountsSnapshot | undefined) | undefined;
-	/** Why the host's end cannot be saved at the snapshot point (a 9p request in flight), or "". */
+	/** Saved with the device at the snapshot point: host file systems and snapshot-aware host services (inline mode). */
+	onSave: (() => { mounts?: MountsSnapshot; services?: VsockServiceSnapshot[] } | undefined) | undefined;
+	/** Why the host's end cannot be saved at the snapshot point (a 9p request or service operation in flight), or "". */
 	hostBusy: (() => string) | undefined;
 	stats: VsockDeviceStats = { fromGuest: 0, fromGuestBytes: 0, toGuest: 0, toGuestBytes: 0, refused: 0 };
 	#queue: Uint8Array[] = [];
@@ -291,12 +295,13 @@ export class VsockDevice {
 
 	/**
 	 * The state a snapshot keeps. Connections do not survive, except those
-	 * of host file systems (`mounts`, inline mode): after a restore the
-	 * kernel resets every connected socket that `keep` does not name.
+	 * of host file systems and participating host services (inline mode):
+	 * after a restore the kernel resets every connected socket that `keep`
+	 * does not name.
 	 */
 	saveState(): VsockSnapshot {
-		const mounts = this.onSave?.();
-		return { guestCid: this.guestCid, rxMax: this.rxMax, ...(mounts ? { mounts } : {}) };
+		const extra = this.onSave?.();
+		return { guestCid: this.guestCid, rxMax: this.rxMax, ...extra };
 	}
 
 	/**
@@ -327,8 +332,8 @@ export class VsockDevice {
 // The host's end of the protocol.
 
 /** @internal A snapshot of a connection VsockHost made (its counters), or why it cannot be kept now. */
-export function saveVsockConnection(c: VsockConnection): VsockConnSnapshot | string {
-	return c instanceof Connection ? c.saveState() : "not a connection of this host";
+export function saveVsockConnection(c: VsockConnection, host?: VsockHost): VsockConnSnapshot | string {
+	return c instanceof Connection && (!host || c.belongs(host)) ? c.saveState() : "not a connection of this host";
 }
 
 /** Why a vsock operation failed: `code` is the errno name. */
@@ -505,6 +510,10 @@ class Connection implements VsockConnection {
 
 	get key(): string {
 		return `${this.localPort}:${this.remotePort}`;
+	}
+
+	belongs(host: VsockHost): boolean {
+		return this.#host === host;
 	}
 
 	/**

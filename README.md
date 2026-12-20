@@ -918,7 +918,8 @@ By default disks are not copied: a restore needs the same disks, unwritten
 since, and the same devices and CPU count, or `createKernel()` rejects with
 the reason. With `snapshot({ forkDisks: true })`, the overlays of in-memory
 CowDisks are kept with the snapshot, so each restore can write independently
-over the same base images. Host mounts and detachable sessions survive a restore, and only a session on a pty can be
+over the same base images. Host mounts, detachable sessions and explicitly participating
+`vsockServices` survive a restore, and only a session on a pty can be
 detachable; other vsock sessions and TCP connections are reset. The encoded
 size grows with `memoryMiB` even for an idle guest (the base shell: 22 MiB at
 512 MiB, 76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the
@@ -950,8 +951,9 @@ Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later
 with `worker: true` (starting the worker), and from then on an `exec()`
 round trip (about 2.5 ms) and guest code ran at the same speed in both
 modes. In worker mode a snapshot taken while host file systems are mounted
-keeps the guest at the snapshot point until its disks are durable and the
-mounts are saved, as with `commit`, also when the guest runs on afterwards.
+or snapshot-aware host services participate keeps the guest at the snapshot
+point until its disks are durable and that owner state is saved, as with
+`commit`, also when the guest runs on afterwards.
 
 An SMP kernel boots on several CPUs with `cpus: 4` (at most `MAX_CPUS`,
 16, the kernel's limit), each CPU in a thread of its own on one shared

@@ -141,7 +141,7 @@ export interface WorkerBootSpec {
 	restore?: KernelSnapshot;
 	/**
 	 * The vsock connections (`guestPort:hostPort`) the restored kernel keeps:
-	 * those of the host file systems the owner serves again (MountTable.restore()).
+	 * those of the host file systems and snapshot-aware services the owner serves again.
 	 */
 	vsockKeep?: string[];
 	/** Sample guest pcs (CreateKernelOptions.profile); the worker starts the sampler thread itself. */
