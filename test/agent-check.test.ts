@@ -46,7 +46,7 @@ test("mixed sdk and network files keep focused checks ordered and unrouted files
 });
 
 test("snapshot and host-job routes keep kernel validation manual and activate focused tests only when present", () => {
-	const missing = planAgentChecks(["js/core/snapshot.ts", "js/core/host-jobs.ts"]);
+	const missing = planAgentChecks(["js/core/snapshot.ts", "js/core/host-jobs.ts"], { exists: () => false });
 	assert.equal(missing.checks.some((c) => c.id === "snapshot"), false);
 	assert.equal(missing.checks.some((c) => c.id === "host-jobs"), false);
 	assert.equal(missing.manual.some((m) => m.id === "snapshot" && /real-kernel/.test(m.manual ?? "")), true);
