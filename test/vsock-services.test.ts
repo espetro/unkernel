@@ -243,3 +243,32 @@ test("snapshot-aware vsock service: worker mode rejects a late packet on a kept 
 	await out.wait(/ALIVE/);
 	assert.equal(service.pauses, service.resumes);
 });
+
+test("snapshot-aware vsock service: two restores keep independent echo sessions", {
+	skip: !kernelHasVsock && "the kernel under test has no kwvsock",
+}, async (t) => {
+	const service = new EchoService(6105);
+	const vm = await sdk.createKernel({ kernel, memoryMiB: 128, vsockServices: [service], log: () => {} });
+	t.after(() => { void vm.stop({ code: 0, reason: "test done" }).catch(() => {}); });
+	const out = watch(vm);
+	vm.write(connectScript.replace("connect 6100", "connect 6105"));
+	await out.wait(/GOT:ping/);
+	const packed = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
+
+	const serviceA = new EchoService(6105);
+	const serviceB = new EchoService(6105);
+	const restoredA = await sdk.createKernel({ kernel, memoryMiB: 128, restore: packed, vsockServices: [serviceA], log: () => {} });
+	const restoredB = await sdk.createKernel({ kernel, memoryMiB: 128, restore: packed, vsockServices: [serviceB], log: () => {} });
+	t.after(() => { void restoredA.stop({ code: 0, reason: "test done" }).catch(() => {}); });
+	t.after(() => { void restoredB.stop({ code: 0, reason: "test done" }).catch(() => {}); });
+	const outA = watch(restoredA), outB = watch(restoredB);
+	const script = (word: string) => `echo ${word} >&3; i=0; while ! grep -q '^${word}$' /tmp/vout 2>/dev/null && [ $i -lt 1000 ]; do usleep 10000; i=$((i+1)); done; echo DONE-${word}\n`;
+	restoredA.write(script("alpha"));
+	restoredB.write(script("beta"));
+	await outA.wait(/DONE-alpha/);
+	await outB.wait(/DONE-beta/);
+	assert.equal(serviceA.adopted, 1);
+	assert.equal(serviceB.adopted, 1);
+	assert.doesNotMatch(outA.text(), /DONE-beta/);
+	assert.doesNotMatch(outB.text(), /DONE-alpha/);
+});
