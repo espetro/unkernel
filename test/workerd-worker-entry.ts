@@ -38,6 +38,16 @@ function watch(vm: VM): void {
 	});
 }
 
+async function deflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
+	const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream("deflate") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>);
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function inflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
+	const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>);
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
 async function waitFor(needle: string, timeoutMs: number): Promise<number> {
 	const start = Date.now();
 	while (!output.includes(needle)) {
@@ -141,16 +151,22 @@ export default {
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
 				const readyMs = await waitFor("ready-42", 15000);
 				const snapshotStarted = Date.now();
-				invocationSnapshot = encodeSnapshot(await vm.snapshot());
+				const encoded = encodeSnapshot(await vm.snapshot());
 				const snapshotMs = Date.now() - snapshotStarted;
+				const compressionStarted = Date.now();
+				invocationSnapshot = await deflateBytes(encoded);
+				const compressionMs = Date.now() - compressionStarted;
 				await vm.stop().catch(() => {});
-				return Response.json({ ok: true, mode: "snapshot-save", ms: Date.now() - started, readyMs, snapshotMs, snapshotEncodedBytes: invocationSnapshot.byteLength, stats: stats(vm), tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "snapshot-save", ms: Date.now() - started, readyMs, snapshotMs, compressionMs, snapshotEncodedBytes: encoded.byteLength, snapshotCompressedBytes: invocationSnapshot.byteLength, stats: stats(vm), tail: output.slice(-200) });
 			}
 			if (path === "/snapshot-restore") {
 				if (!invocationSnapshot) return Response.json({ ok: false, error: "no invocation snapshot", tail: output.slice(-300) }, { status: 500 });
 				const started = Date.now();
+				const decompressionStarted = Date.now();
+				const encoded = await inflateBytes(invocationSnapshot);
+				const decompressionMs = Date.now() - decompressionStarted;
 				const restoreStarted = Date.now();
-				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: decodeSnapshot(invocationSnapshot), log: () => {} });
+				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
 				watch(restoredVm);
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
@@ -159,6 +175,7 @@ export default {
 					ok: true,
 					mode: "snapshot-restore",
 					ms: Date.now() - started,
+					decompressionMs,
 					restoreCreateMs,
 					restoredCommandMs,
 					exactState: output.includes("snap-42"),
