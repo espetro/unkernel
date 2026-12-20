@@ -181,8 +181,8 @@ parts that are easy to get wrong.
   wait are not in the snapshot. A snapshot asked for when the kernel ends
   before its consistent point rejects. It rejects when a disk cannot be in a
   snapshot, when a task does not park (the error names it), when block,
-  net, vsock or shm queues are not empty at that point, or a 9p request
-  is in flight (`VsockDevice.blocker()`), and while a mount or unmount
+  net, vsock or shm queues are not empty at that point, or a 9p request or
+  snapshot-aware service operation is in flight (`VsockDevice.blocker()`), and while a mount or unmount
   runs (`MountTable.snapshotBlocker()`); mounted host file systems do not
   refuse it, inline or in worker mode (Host file systems below).
   `createKernel({ restore })` checks the CPU count
@@ -282,8 +282,8 @@ parts that are easy to get wrong.
     keep, since a snapshot is refused while it holds resources (virtio and
     virtio-gpu, below).
   - vsock: the guest CID and `rx_max`; the restore replays `onVsockInit`.
-    Connections do not survive, except host file systems' (`mounts`,
-    below): after a restore the kernel resets every connected socket the
+    Connections do not survive, except host file systems' and snapshot-aware
+    host services' (`mounts`, `vsockServices`, below): after a restore the kernel resets every connected socket the
     host does not keep (kwvsock's park restore notifier asks
     `wasm_driver_vsock_keep`, answered from `VsockDevice.keep`, kernel/parking.md),
     so kwtty's programs, `--forward` and `connect()` relays and guest
@@ -334,6 +334,22 @@ parts that are easy to get wrong.
   session on a real VsockHost (GuestVsock: the guest's end of the vsock
   protocol), and `test/api.test.ts` a process with files open on a nodeFs
   mount, and a MemoryFs mount, across a restore.
+- Snapshot-aware host services (`vsock-services.ts`; `createKernel({
+  vsockServices })`): an explicit contract for host services whose durable
+  state is outside the connection or serializable to JSON. Each service has
+  a stable name and version. Before a snapshot, `snapshotPause()` stops
+  host-initiated writes and external side effects; at the snapshot point
+  `busy()` must be empty and `save()` returns JSON-compatible state. A quiet
+  connection is kept by calling `ctx.saveConnection()` inside `save()`, which
+  records the same ports and credit counters as a mount's connection; a
+  restore calls the same service before the kernel runs and the service takes
+  it over with `ctx.adoptConnection()`. Inline the table saves with
+  `VsockDevice.saveState()`; in worker mode the owner saves it in
+  `#commitHeld()` and uses the same late-packet check as mounts. A missing
+  service or version mismatch rejects the restore. This is not host process,
+  wasm instance or external socket checkpointing; kwwasi remains
+  non-participating. `test/vsock-services.test.ts` round-trips a quiet echo
+  connection inline and in worker mode.
   What a restore guarantees, and what it does not: no dirty data is lost
   or carried, because the mount's writes are unbuffered (Cache mode
   below: each write(2) has reached the file system before the guest
@@ -615,11 +631,11 @@ parts that are easy to get wrong.
   `exportParts()` (CowDisk or OpfsDisk).
 - Snapshots in worker mode: the 9p servers run on the owner, which the
   worker's snapshot point cannot save, so a snapshot with anything
-  mounted goes the way of `commit`: `WorkerKernel.snapshot()` without a
+  mounted or a participating service goes the way of `commit`: `WorkerKernel.snapshot()` without a
   `commit` or `hold` of the caller's makes its own (a commit that keeps
   the snapshot, a hold that answers "stop" for `stop` and "continue"
   otherwise, `dropCaches` as for a plain snapshot) and posts `snapshot`.
-  The owner saves the mounts in `#commitHeld()`, while the kernel waits at its
+  The owner saves the mounts and services in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
   unless a request is unanswered (`MountTable.snapshotBusy()`) or a packet
   it sent on a mount's connection had not reached the kernel at the
@@ -629,14 +645,14 @@ parts that are easy to get wrong.
   connections the others were on, and packets on other connections do
   not count, since a restore resets those);
   either fails the commit, and the kernel goes on (a SnapshotCommitError
-  with `commit`; without it a plain Error `snapshot: host file systems: ...`,
-  as a busy snapshot point inline: the owner records the reason on the
+  with `commit`; without it a plain Error `snapshot: host file systems: ...` or
+  `snapshot: host services: ...`, as a busy snapshot point inline: the owner records the reason on the
   snapshot's waiter, `busy`, and rejects with it for its `own` commit; no
   message is parsed). A guest task inside a 9p request the
   host has not answered does not park: that rejects too (`snapshot: ...
   did not park`), as inline; try again. Such a snapshot waits as a commit
   does: the kernel stays at the snapshot point until its disks are durable
-  (`Kernel.holdForCommit()`) and the owner has saved the mounts, not just
+  (`Kernel.holdForCommit()`) and the owner has saved the mounts and services, not just
   for the copy as a plain snapshot without mounts, and its clocks advance by
   that wait; a disk that fails or takes longer than `commitTimeoutMs` (30 s)
   rejects it with a SnapshotCommitError, the kernel going on.

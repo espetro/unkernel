@@ -1046,9 +1046,10 @@ export class Kernel {
 	 * if shm requests are waiting for the kernel. The other devices keep
 	 * their host side's state (DeviceSnapshots); vsock connections and the
 	 * network's TCP connections do not survive a restore (the guest's get
-	 * reset), except the 9p sessions of host file systems, which the vsock
-	 * device saves (VsockDevice.onSave; a request in flight on one makes
-	 * the snapshot point busy, VsockDevice.blocker()). An SMP kernel's
+	 * reset), except the 9p sessions of host file systems and the quiet
+	 * connections of snapshot-aware host services, which the vsock device
+	 * saves (VsockDevice.onSave; a request or service operation in flight
+	 * makes the snapshot point busy, VsockDevice.blocker()). An SMP kernel's
 	 * snapshot records its CPU count (KernelSnapshot.cpus); a restore needs
 	 * as many, each task resuming on the CPU it ran on. With `commit`
 	 * (SnapshotOptions) the kernel waits at the consistent point until the
@@ -1191,12 +1192,19 @@ export class Kernel {
 		const pending = this.input.map((c, i) => (i ? c : c.subarray(this.inputOffset)));
 		const input = new Uint8Array(pending.reduce((n, c) => n + c.length, 0));
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
+		let devices: DeviceSnapshots;
+		try {
+			devices = this.saveDevices();
+		} catch (e) {
+			w.reject(new Error(`snapshot: host device state: ${(e as Error)?.message ?? e}`));
+			return -EBUSY;
+		}
 		const snap: KernelSnapshot = {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
 			...copy,
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
-			devices: this.saveDevices(),
+			devices,
 		};
 		try {
 			this.onSnapshot?.(snap);
