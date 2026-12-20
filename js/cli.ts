@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend, hostFetchCommand,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -50,7 +50,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL] [--net-mtu N] [--host-artifact-fetch] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -130,6 +130,12 @@ Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
 The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
+--host-artifact-fetch lets the first-use shims for fx, opencode, node, bun
+and uv fetch their gzip artifacts through this trusted host and decompress
+them there (the guest still checks that the result is an ELF program). This
+can make first use much faster, but those downloads bypass the guest network
+path/policy and use the host's DNS/TLS/HTTP semantics; artifact version
+metadata still uses the guest path. It needs vsock.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
 DERP, and they reach the guest, which gets the address on a tailscale0
@@ -637,6 +643,22 @@ if (forwards.length && flag("no-vsock")) {
 	process.stderr.write("[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock\n");
 	process.exit(1);
 }
+if (flag("host-artifact-fetch") && flag("no-vsock")) {
+	process.stderr.write("[host] --host-artifact-fetch needs vsock (host commands run over it); drop --no-vsock\n");
+	process.exit(1);
+}
+
+const shimArtifactHosts = [
+	"releases.fx.sh",
+	"registry.npmjs.org",
+	"nodejs.org",
+	"unofficial-builds.nodejs.org",
+	"releases.astral.sh",
+];
+const commands = flag("host-artifact-fetch")
+	? { kwshimfetchgz: hostFetchCommand({ allow: shimArtifactHosts, decompress: "gzip" }) }
+	: undefined;
+if (commands) log("[host] first-use gzip shim artifacts: trusted host fetch/decompression is on");
 
 const interactive = process.stdin.isTTY && !scripted;
 let vm: KernelHandle;
@@ -714,6 +736,7 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
+		commands,
 		restore,
 		distro,
 		profile,
