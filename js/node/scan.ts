@@ -809,8 +809,10 @@ function yarnDescriptorName(input: string): string | undefined {
  * generated lock shape and the common Berry YAML shape well enough to map
  * package names and dependency edges. It is not a Yarn resolver: versions are
  * intentionally collapsed conservatively, so multiple installed variants all
- * count as possible edges, while link/workspace/file/patch/portal or aliases
- * are precision failures that keep the caller's exact-token fallback.
+ * count as possible edges. Link/workspace/file/patch/portal versions do not
+ * need resolver semantics because only package names are traversed; missing
+ * entries still fall back, while npm aliases are precision failures because
+ * their edge key can name a different package.
  */
 function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
 	const lines = text.split(/\r?\n/);
@@ -856,7 +858,6 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 		if (colon > 0) {
 			nameText = trimmed.slice(0, colon);
 			const value = yamlScalar(trimmed.slice(colon + 1));
-			if (/^(?:link|file|workspace|patch|portal):/.test(value)) precisionFailure = true;
 			if (value.startsWith("npm:") && value.slice(4).includes("@")) precisionFailure = true; // npm aliases need resolver semantics
 		} else {
 			nameText = trimmed.split(/\s+/, 1)[0] ?? "";

@@ -489,6 +489,32 @@ test("berry yarn lock reachability uses dependency edges", async () => {
 	}
 });
 
+test("berry workspace lock entries keep dependency reachability", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "workspace:*" } }));
+		writeFileSync(path.join(dir, "yarn.lock"), `__metadata:
+  version: 8
+
+"localpkg@workspace:packages/localpkg":
+  version: 0.0.0-use.local
+  resolution: "localpkg@workspace:packages/localpkg"
+  dependencies:
+    sharp: "npm:^0.33.0"
+
+"sharp@npm:^0.33.0":
+  version: 0.33.0
+  resolution: "sharp@npm:0.33.0"
+`);
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("imprecise pnpm workspace links keep conservative native lockfile evidence", async () => {
 	const dir = tempdir();
 	try {
