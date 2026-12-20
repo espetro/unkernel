@@ -1535,13 +1535,12 @@ export class Kernel {
 			const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
 			const initrdStart = (bytes: number) => Math.floor((bytes - initrd.length) / 4096) * 4096;
 			const requiredEnd = kernelEnd + 32 * 1024 * 1024;
-			const fits = (bytes: number) => initrdStart(bytes) >= requiredEnd;
-			if (!fits(memSize)) {
-				// The placement check rounds the initrd start down to a page, so
-				// report the first whole MiB size that passes that same check rather
-				// than a conservative rounded-up estimate.
-				let minimumMiB = Math.floor(memSize / 1048576) + 1;
-				while (!fits(minimumMiB * 1048576)) minimumMiB++;
+			if (initrdStart(memSize) < requiredEnd) {
+				// The first page-aligned initrd start that can fit, plus the initrd
+				// itself, is the exact byte floor; round that to whole MiB for the
+				// allocation size callers choose.
+				const requiredStart = Math.ceil(requiredEnd / 4096) * 4096;
+				const minimumMiB = Math.ceil((requiredStart + initrd.length) / 1048576);
 				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
 					`(have ${memSize / 1048576} MiB, need at least ${minimumMiB} MiB)`);
 			}
