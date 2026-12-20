@@ -488,7 +488,7 @@ async function lockfileNativeDependencies(root: string, files: string[], facts: 
 }
 
 interface LockfileReachabilityEvidence {
-	manager: "npm" | "pnpm";
+	manager: "npm" | "pnpm" | "yarn";
 	present: string[];
 	reachable: string[];
 	unreached: string[];
@@ -771,6 +771,143 @@ async function pnpmLockfileNativeEvidence(root: string, files: string[], facts: 
 	return pnpmLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS);
 }
 
+function splitYarnEntryHeader(header: string): string[] {
+	const out: string[] = [];
+	let current = "";
+	let quote = "";
+	for (let i = 0; i < header.length; i++) {
+		const ch = header[i]!;
+		if ((ch === "'" || ch === '"') && header[i - 1] !== "\\") quote = quote === ch ? "" : quote || ch;
+		if (ch === "," && !quote) {
+			if (current.trim()) out.push(current.trim());
+			current = "";
+		} else current += ch;
+	}
+	if (current.trim()) out.push(current.trim());
+	return out;
+}
+
+function yarnDescriptorName(input: string): string | undefined {
+	let text = input.trim();
+	if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) text = text.slice(1, -1);
+	if (/^(?:link|file|workspace|patch|portal):/.test(text)) return undefined;
+	if (text.startsWith("npm:")) return undefined; // aliases need resolver semantics
+	const berryProtocol = text.indexOf("@npm:");
+	if (berryProtocol >= 0 && text.slice(berryProtocol + 5).includes("@")) return undefined; // npm aliases need resolver semantics
+	if (text.startsWith("@")) {
+		const slash = text.indexOf("/");
+		if (slash < 0) return undefined;
+		const at = text.indexOf("@", slash);
+		return at > slash ? text.slice(0, at) : text;
+	}
+	const at = text.indexOf("@");
+	return at > 0 ? text.slice(0, at) : undefined;
+}
+
+/**
+ * Small Yarn lock reader for scanner evidence. It handles Yarn v1's machine
+ * generated lock shape and the common Berry YAML shape well enough to map
+ * package names and dependency edges. It is not a Yarn resolver: versions are
+ * intentionally collapsed conservatively, so multiple installed variants all
+ * count as possible edges, while link/workspace/file/patch/portal or aliases
+ * are precision failures that keep the caller's exact-token fallback.
+ */
+function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
+	const lines = text.split(/\r?\n/);
+	const entries: { names: string[]; dependencies: string[] }[] = [];
+	let current: { names: string[]; dependencies: string[] } | undefined;
+	let dependencyGroup = false;
+	let precisionFailure = false;
+	for (const raw of lines) {
+		if (!raw.trim() || raw.trimStart().startsWith("#")) continue;
+		const indent = raw.match(/^ */)?.[0].length ?? 0;
+		const trimmed = raw.trim();
+		if (indent === 0) {
+			if (!trimmed.endsWith(":")) {
+				current = undefined;
+				dependencyGroup = false;
+				continue;
+			}
+			const rawHeader = trimmed.slice(0, -1).trim();
+			if (yamlKey(trimmed) === "__metadata") {
+				current = undefined;
+				dependencyGroup = false;
+				continue;
+			}
+			const names: string[] = [];
+			for (const descriptor of splitYarnEntryHeader(rawHeader)) {
+				const name = yarnDescriptorName(descriptor);
+				if (!name) precisionFailure = true;
+				else if (!names.includes(name)) names.push(name);
+			}
+			current = { names, dependencies: [] };
+			entries.push(current);
+			dependencyGroup = false;
+			continue;
+		}
+		if (!current) continue;
+		if (indent === 2) {
+			dependencyGroup = trimmed === "dependencies:" || trimmed === "optionalDependencies:" || trimmed === "peerDependencies:";
+			continue;
+		}
+		if (!dependencyGroup || indent < 4) continue;
+		let nameText = "";
+		const colon = trimmed.indexOf(":");
+		if (colon > 0) {
+			nameText = trimmed.slice(0, colon);
+			const value = yamlScalar(trimmed.slice(colon + 1));
+			if (/^(?:link|file|workspace|patch|portal):/.test(value)) precisionFailure = true;
+			if (value.startsWith("npm:") && value.slice(4).includes("@")) precisionFailure = true; // npm aliases need resolver semantics
+		} else {
+			nameText = trimmed.split(/\s+/, 1)[0] ?? "";
+		}
+		const name = yarnDescriptorName(nameText) ?? yamlKey(nameText);
+		if (!name || /^(?:link|file|workspace|patch|portal):/.test(nameText)) precisionFailure = true;
+		else if (!current.dependencies.includes(name)) current.dependencies.push(name);
+	}
+	const byName = new Map<string, { names: string[]; dependencies: string[] }[]>();
+	const present = new Set<string>();
+	for (const entry of entries) {
+		for (const name of entry.names) {
+			const list = byName.get(name) ?? [];
+			list.push(entry);
+			byName.set(name, list);
+			if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+		}
+	}
+	if (!entries.length || !byName.size) return undefined;
+	const queue = [...rootDependencies];
+	const reachableNames = new Set<string>();
+	const seenEntries = new Set<{ names: string[]; dependencies: string[] }>();
+	while (queue.length) {
+		const name = queue.shift()!;
+		const matches = byName.get(name);
+		if (!matches?.length) {
+			precisionFailure = true;
+			continue;
+		}
+		if (reachableNames.has(name)) continue;
+		reachableNames.add(name);
+		for (const entry of matches) {
+			if (seenEntries.has(entry)) continue;
+			seenEntries.add(entry);
+			for (const dep of entry.dependencies) if (!reachableNames.has(dep)) queue.push(dep);
+		}
+	}
+	if (precisionFailure) return undefined;
+	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
+	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
+	return { manager: "yarn", present: [...present].sort(), reachable, unreached };
+}
+
+async function yarnLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number, rootDependencies: readonly string[]): Promise<LockfileReachabilityEvidence | undefined> {
+	const file = path.join(root, "yarn.lock");
+	if (!files.includes(file)) return undefined;
+	const data = await readLimited(file, facts, maxBytes);
+	if (!data) return undefined;
+	return yarnLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS, rootDependencies);
+}
+
 async function scanNodePackage(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pkgPath = path.join(root, "package.json");
 	if (!files.includes(pkgPath)) return;
@@ -790,7 +927,7 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp"));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp")));
-	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes);
+	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
 	const lockfileNative = structuredEvidence ? structuredEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
@@ -829,7 +966,7 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	if (nativeDependencies.length) diag(facts, "UKSCAN102", "warning", "node", `native or prebuilt runtime dependency risk: ${nativeDependencies.join(", ")}`, "Bolo/browser execution needs a wasm or pure-JS replacement; unkernel needs aarch64 Linux builds");
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
 	if (transitiveNativeDependencies.length) {
-		const hint = structuredEvidence ? "the package-lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane" : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
+		const hint = structuredEvidence ? `the ${structuredEvidence.manager} lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane` : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
 		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, hint);
 	}
 	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");

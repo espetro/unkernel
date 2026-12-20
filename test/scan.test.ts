@@ -433,6 +433,62 @@ snapshots:
 	}
 });
 
+test("yarn lock reachability separates runtime transitive native risk from audit-only packages", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		const lock = (edge: string) => `# yarn lockfile v1
+
+"leftpad@^1.0.0", "leftpad@^1.1.0":
+  version "1.0.0"${edge}
+
+sharp@^0.33.0:
+  version "0.33.0"
+`;
+
+		writeFileSync(path.join(dir, "yarn.lock"), lock(""));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN109"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN112"), JSON.stringify(unreached.diagnostics));
+		assert.equal(route(unreached, "bolo").fit, "feasible");
+
+		writeFileSync(path.join(dir, "yarn.lock"), lock("\n  dependencies:\n    sharp \"^0.33.0\""));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "bolo").fit, "fallback");
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("berry yarn lock reachability uses dependency edges", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		writeFileSync(path.join(dir, "yarn.lock"), `__metadata:
+  version: 8
+
+"leftpad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "leftpad@npm:1.0.0"
+  dependencies:
+    sharp: "npm:^0.33.0"
+
+"sharp@npm:^0.33.0":
+  version: 0.33.0
+  resolution: "sharp@npm:0.33.0"
+`);
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("imprecise pnpm workspace links keep conservative native lockfile evidence", async () => {
 	const dir = tempdir();
 	try {
