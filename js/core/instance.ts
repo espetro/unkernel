@@ -21,6 +21,7 @@ import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, ty
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
+import { VsockServiceTable, type VsockSnapshotService } from "./vsock-services.ts";
 import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
 import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
 import type { VaHost, VaOption } from "./va.ts";
@@ -70,7 +71,9 @@ export interface CreateKernelOptions {
 	 * in the snapshot, read-only as it was, and the guest's open files on
 	 * it are opened again by path (a file gone meanwhile answers ESTALE);
 	 * nothing of their files is in the snapshot. Other `mounts` are
-	 * mounted as at boot. `cpus` defaults to the snapshot's CPU count, and
+	 * mounted as at boot. Snapshot-aware `vsockServices` can keep their
+	 * quiet connections when a service with the same name and version
+	 * accepts the saved state. `cpus` defaults to the snapshot's CPU count, and
 	 * another count rejects (every task resumes on the CPU it ran on).
 	 */
 	restore?: KernelSnapshot;
@@ -259,6 +262,17 @@ export interface CreateKernelOptions {
 	 */
 	vsock?: boolean | VsockOption;
 	/**
+	 * Host services that participate in snapshots through explicit, versioned
+	 * service state (vsock-services.ts). A service can keep quiet vsock
+	 * connections across a restore, but only service-owned JSON state is in
+	 * the snapshot: host-side wasm instances, processes, sockets and opaque
+	 * caches are not checkpointed. The service decides and reports when its
+	 * wire state is quiescent. Use a fresh service object for each machine
+	 * or restore unless the service explicitly supports sharing. Needs
+	 * vsock (the default).
+	 */
+	vsockServices?: readonly VsockSnapshotService[];
+	/**
 	 * kwshm: `shm` on the instance opens guest shmem files (by name in
 	 * /dev/shm, or by the id a guest program got from /dev/kwshm) and reads
 	 * and writes their pages in place (shm.ts). Default false: no device.
@@ -422,7 +436,7 @@ export interface VsockOption {
 	raw?: {
 		onPacket: (pkt: Uint8Array) => void;
 		onInit?: (guestCid: number, rxMax: number) => void;
-		/** @internal Worker mode: the connections (`guestPort:hostPort`) a restored kernel keeps, its owner's host file systems'. */
+		/** @internal Worker mode: the connections (`guestPort:hostPort`) a restored kernel keeps, its owner's host file systems' and services'. */
 		keep?: readonly string[];
 	};
 }
@@ -786,6 +800,7 @@ export class KernelInstance implements KernelHandle {
 	usbWorker: UsbWorkerSide | undefined;
 	#mounts = new MountTable(undefined, () => {});
 	#commands = new CommandTable(undefined, () => {});
+	#services = new VsockServiceTable(undefined);
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
@@ -806,6 +821,7 @@ export class KernelInstance implements KernelHandle {
 			this.#va?.shutdown();
 			this.#commands.shutdown();
 			this.#mounts.shutdown();
+			this.#services.shutdown();
 			this.#vsock?.shutdown();
 			this.#shm?.shutdown();
 			this.#serial?.shutdown();
@@ -821,19 +837,38 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** @internal The vsock protocol's host end, when the vsock option is set (and not raw). */
-	attachVsock(host: VsockHost): void {
+	attachVsock(host: VsockHost, serviceList: readonly VsockSnapshotService[] = []): void {
 		this.#vsock = host;
 		const mounts = this.#mounts = new MountTable(host, host.log);
+		const services = this.#services = new VsockServiceTable(host, serviceList);
 		this.#commands = new CommandTable(host, host.log);
-		// The 9p server runs here, on the kernel's thread: its sessions are
-		// saved at the snapshot point, with the vsock device.
-		this.kernel.vsock.onSave = () => mounts.save();
-		this.kernel.vsock.hostBusy = () => mounts.snapshotBusy();
+		// The 9p server and snapshot-aware services run here, on the kernel's
+		// thread: their sessions are saved at the snapshot point, with the vsock device.
+		this.kernel.vsock.onSave = () => {
+			const m = mounts.save();
+			const svc = services.save();
+			if (!m && !svc?.services.length) return undefined;
+			return {
+				...(m ? { mounts: m } : {}),
+				...(svc?.services.length ? { services: svc.services } : {}),
+			};
+		};
+		this.kernel.vsock.hostBusy = () => mounts.snapshotBusy() || services.busy();
 		// The detachable sessions open at the snapshot point (their Ptys end with a stopped kernel).
 		this.kernel.onSnapshot = (snap) => {
 			const ttys = ttySessions(host);
 			if (ttys.length) snap.ttys = ttys;
 		};
+	}
+
+	/** @internal Start createKernel's snapshot-aware host services (a normal boot). */
+	async startVsockServices(): Promise<void> {
+		await this.#services.start();
+	}
+
+	/** @internal createKernel({ restore, vsockServices }), before the kernel runs. */
+	async restoreVsockServices(snap: KernelSnapshot): Promise<Set<string>> {
+		return this.#services.restore(snap.devices?.vsock?.services);
 	}
 
 	/**
@@ -1083,9 +1118,10 @@ export class KernelInstance implements KernelHandle {
 	 * are not (a restored guest's ends are reset), but detachable terminal
 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
 	 * each mount's 9p session and the guest's open files on it (not the
-	 * files themselves; restore with the same `mounts`). Rejects while a
-	 * mount or unmount runs, or when a 9p request is in flight at the
-	 * snapshot point. `commit` stores the snapshot while the kernel waits
+	 * files themselves; restore with the same `mounts`). Participating
+	 * vsock services keep only their explicit state and quiet connections.
+	 * Rejects while a mount or unmount runs, or when a 9p request or
+	 * service operation is in flight at the snapshot point. `commit` stores the snapshot while the kernel waits
 	 * at that point, and the kernel stops only once it succeeded (with
 	 * `hold`, or waits on there until told to stop or go on); if it fails
 	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
@@ -1093,7 +1129,19 @@ export class KernelInstance implements KernelHandle {
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
-		return this.kernel.snapshot(opts);
+		try {
+			this.#services.snapshotPause();
+		} catch (e) {
+			return Promise.reject(e);
+		}
+		let p: Promise<KernelSnapshot>;
+		try {
+			p = this.kernel.snapshot(opts);
+		} catch (e) {
+			this.#services.snapshotResume();
+			throw e;
+		}
+		return p.finally(() => this.#services.snapshotResume());
 	}
 
 	/**
@@ -1250,6 +1298,8 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	const progress = (p: BootProgress) => { try { onProgress?.(p); } catch {} };
 	const vopt = opts.vsock ?? true;
 	const raw = typeof vopt === "object" ? vopt.raw : undefined;
+	if (opts.vsockServices?.length && (!vopt || raw))
+		throw new BootError("boot", "createKernel({ vsockServices }) needs the SDK vsock host; it was turned off or raw");
 	const mounts = parseMounts(opts.mounts, !!vopt && !raw);
 	const commands = parseCommands(opts.commands, !!vopt && !raw);
 	const savedMounts = opts.restore?.devices?.vsock?.mounts;
@@ -1410,7 +1460,7 @@ export async function bootLocalKernel(
 		throw e;
 	}
 	instance.attachTailscale(tailscale);
-	if (vsock) instance.attachVsock(vsock);
+	if (vsock) instance.attachVsock(vsock, opts.vsockServices ?? []);
 	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);
 	if (serialHost) attachSerialBackends(serialHost, serialOpt?.attach, log);
@@ -1434,6 +1484,20 @@ export async function bootLocalKernel(
 		} catch (e) {
 			instance.stop({ code: 1, reason: (e as Error).message });
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error).message}`, { cause: e });
+		}
+		try {
+			const serviceKeep = await instance.restoreVsockServices(opts.restore);
+			if (serviceKeep.size) kernel.vsock.keep = new Set([...(kernel.vsock.keep ?? []), ...serviceKeep]);
+		} catch (e) {
+			instance.stop({ code: 1, reason: (e as Error).message });
+			throw new BootError("boot", `snapshot: host services: ${(e as Error).message}`, { cause: e });
+		}
+	} else if (!opts.restore && vsock) {
+		try {
+			await instance.startVsockServices();
+		} catch (e) {
+			instance.stop({ code: 1, reason: (e as Error).message });
+			throw new BootError("boot", `host services: ${(e as Error).message}`, { cause: e });
 		}
 	}
 

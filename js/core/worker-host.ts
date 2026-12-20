@@ -30,6 +30,7 @@ import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, 
 import { fetchOver } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
 import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
+import { VsockServiceTable, type VsockSnapshotService } from "./vsock-services.ts";
 import type { GlHost } from "./gl.ts";
 import type { VkHost } from "./vk.ts";
 import type { VaHost } from "./va.ts";
@@ -70,6 +71,8 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
+	if (opts.vsockServices?.length && opts.vsock === false)
+		throw new BootError("support", "createKernel({ worker: true, vsockServices }) needs the vsock device; it was turned off");
 }
 
 /** Disk specs as they cross: template bytes copied into buffers to transfer, relative URLs made absolute. */
@@ -169,6 +172,8 @@ export interface WorkerKernelOptions {
 	cameraChunks?: SharedArrayBuffer;
 	/** The vsock protocol runs here (VsockHost); the worker's kernel only passes packets. */
 	vsock?: boolean | VsockOption;
+	/** Snapshot-aware host services, running here with VsockHost. */
+	vsockServices?: readonly VsockSnapshotService[];
 	/** kwshm: the API (ShmClient) runs here, the calls run in the worker. */
 	shm?: boolean;
 	/** kwserial: the ports (SerialHost and its backends) run here, the kernel's end in the worker. */
@@ -256,6 +261,7 @@ export class WorkerKernel implements KernelHandle {
 	#mountsLeft: ReturnType<typeof parseMounts> | undefined;
 	#mounts: MountTable;
 	#commands: CommandTable;
+	#services: VsockServiceTable;
 	#gl: GlHost | undefined;
 	#vk: VkHost | undefined;
 	#va: VaHost | undefined;
@@ -287,10 +293,11 @@ export class WorkerKernel implements KernelHandle {
 		resolve: (s: KernelSnapshot) => void; reject: (e: Error) => void;
 		commit?: SnapshotOptions["commit"]; hold?: SnapshotOptions["hold"];
 		held?: KernelSnapshot; abort?: AbortController; committed?: boolean; holding?: AbortController; decided?: boolean;
-		/** The commit and hold are the snapshot's own, made for host file systems (snapshot()). */
+		/** The commit and hold are the snapshot's own, made for owner-side host state (snapshot()). */
 		own?: boolean;
-		/** Why #commitHeld() could not save the host file systems. */
+		/** Why #commitHeld() could not save owner-side host state, and which part. */
 		busy?: string;
+		busyWhat?: string;
 	}>();
 
 	/** @internal Use createKernel({ worker: true }). */
@@ -356,6 +363,7 @@ export class WorkerKernel implements KernelHandle {
 		}
 		this.#mounts = new MountTable(this.#vsock, opts.log);
 		this.#commands = new CommandTable(this.#vsock, opts.log);
+		this.#services = new VsockServiceTable(this.#vsock, opts.vsockServices ?? []);
 		if (opts.gpu) {
 			const gpu = opts.gpu;
 			this.#gpu = gpu;
@@ -601,8 +609,9 @@ export class WorkerKernel implements KernelHandle {
 			}
 			w.abort?.abort(new Error(m.error));
 			const e = m.commitFailed ? new SnapshotCommitError(m.error, { timedOut: m.timedOut }) : new Error(m.error);
-			// The host file systems were busy for a snapshot without the caller's commit: a busy snapshot point, as inline.
-			w.reject(m.commitFailed && w.own && w.busy ? new Error(`snapshot: host file systems: ${w.busy}`, { cause: e }) : e);
+			// Host state was busy for a snapshot without the caller's commit: a busy snapshot point, as inline.
+			const busyWhat = w.busyWhat ?? (this.#services.count ? "host services" : "host file systems");
+			w.reject(m.commitFailed && w.own && w.busy ? new Error(`snapshot: ${busyWhat}: ${w.busy}`, { cause: e }) : e);
 			break;
 		}
 		case "profile-result":
@@ -699,6 +708,7 @@ export class WorkerKernel implements KernelHandle {
 		void this.#tailscale?.close();
 		this.#commands.shutdown();
 		this.#mounts.shutdown();
+		this.#services.shutdown();
 		this.#vsock?.shutdown();
 		for (const resolve of this.#profiles.values()) resolve(this.#profile);
 		this.#profiles.clear();
@@ -931,6 +941,16 @@ export class WorkerKernel implements KernelHandle {
 		return [...keep];
 	}
 
+	/** @internal Start createKernel's snapshot-aware host services (a normal boot). */
+	async startVsockServices(): Promise<void> {
+		await this.#services.start();
+	}
+
+	/** @internal createKernel({ worker, restore, vsockServices }), before the worker boots. */
+	async restoreVsockServices(snap: KernelSnapshot): Promise<string[]> {
+		return [...await this.#services.restore(snap.devices?.vsock?.services)];
+	}
+
 	/** Host commands, as inline (commands.ts): the handlers run on this thread. */
 	addCommand(name: string, handler: HostCommand, opts?: { timeout?: number }): Promise<void> {
 		return this.#commands.add(name, handler, opts);
@@ -1071,20 +1091,29 @@ export class WorkerKernel implements KernelHandle {
 	 * no `commit` of the caller's goes the way of `commit` (`own`): its own
 	 * commit keeps the snapshot, and its own hold stops the kernel (`stop`)
 	 * or lets it go on. The kernel waits there until its disks are durable
-	 * and the mounts are saved, not just for the copy (the guest's clocks
+	 * and the mounts and services are saved, not just for the copy (the guest's clocks
 	 * advance by the wait). A request in flight rejects it with a plain
 	 * Error (try again), as a busy snapshot point inline; a disk that fails
 	 * or is not durable within `commitTimeoutMs` rejects it with a
 	 * SnapshotCommitError, the kernel going on.
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
+		try {
+			this.#services.snapshotPause();
+		} catch (e) {
+			return Promise.reject(e);
+		}
+		return this.#snapshot(opts).finally(() => this.#services.snapshotResume());
+	}
+
+	#snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.#result) return Promise.reject(new Error(`snapshot: the kernel has exited (${this.#result.reason})`));
 		let { commit, hold } = opts;
 		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
-		const own = !commit && this.#mounts.mounts.size > 0;
+		const own = !commit && (this.#mounts.mounts.size > 0 || this.#services.count > 0);
 		if (own) {
 			const { stop } = opts;
 			// #commitHeld() keeps the snapshot (`held`), which snapshot-result resolves with.
@@ -1120,13 +1149,25 @@ export class WorkerKernel implements KernelHandle {
 	#commitHeld(id: number, snap: KernelSnapshot, vsockIn: number): void {
 		const w = this.#snapshots.get(id);
 		if (!w?.commit) return;
-		if (this.#mounts.mounts.size) {
+		if (this.#mounts.mounts.size || this.#services.count) {
 			let busy = this.#mounts.snapshotBusy();
-			const mounts = busy ? undefined : this.#mounts.save();
+			let what = busy || !this.#services.count ? "host file systems" : "host services";
+			if (!busy) busy = this.#services.busy();
+			let mounts: ReturnType<MountTable["save"]> | undefined;
+			let services: ReturnType<VsockServiceTable["save"]> | undefined;
+			if (!busy) {
+				try {
+					mounts = this.#mounts.save();
+					services = this.#services.save();
+				} catch (e) {
+					busy = (e as Error)?.message ?? String(e);
+				}
+			}
 			const late = this.#vsockSent - vsockIn;
 			if (!busy && late > VSOCK_SENT_RING) busy = `${late} vsock packets are on the way to the guest`;
-			else if (!busy && late && mounts) {
-				const keep = new Set(mounts.mounts.map((m) => `${m.export.conn.remotePort}:${m.export.conn.localPort}`));
+			else if (!busy && late && (mounts || services)) {
+				const keep = new Set(mounts?.mounts.map((m) => `${m.export.conn.remotePort}:${m.export.conn.localPort}`) ?? []);
+				for (const key of services?.keep ?? []) keep.add(key);
 				let n = 0;
 				for (let i = vsockIn; i < this.#vsockSent; i++) {
 					const at = (i % VSOCK_SENT_RING) * 2;
@@ -1136,10 +1177,16 @@ export class WorkerKernel implements KernelHandle {
 			}
 			if (busy) {
 				w.busy = busy;
-				if (!this.#result) this.#endpoint.post({ t: "snapshot-commit", id, ok: false, error: `host file systems: ${busy}` });
+				w.busyWhat = what;
+				if (!this.#result) this.#endpoint.post({ t: "snapshot-commit", id, ok: false, error: `${what}: ${busy}` });
 				return;
 			}
-			if (mounts && snap.devices.vsock) snap.devices.vsock = { ...snap.devices.vsock, mounts };
+			if ((mounts || services?.services.length) && snap.devices.vsock)
+				snap.devices.vsock = {
+					...snap.devices.vsock,
+					...(mounts ? { mounts } : {}),
+					...(services?.services.length ? { services: services.services } : {}),
+				};
 		}
 		w.held = snap;
 		const abort = (w.abort = new AbortController());
@@ -1265,10 +1312,11 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const endpoint = platform.spawnWorker!();
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
-		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
+		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, vsockServices: opts.vsockServices, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
-	// A snapshot's host file systems are served here again before the worker resumes the kernel.
+	// A snapshot's host file systems and snapshot-aware services are served
+	// here again before the worker resumes the kernel.
 	let vsockKeep: string[] | undefined;
 	if (opts.restore?.devices?.vsock?.mounts?.mounts.length) {
 		try {
@@ -1276,6 +1324,22 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		} catch (e) {
 			vm.abandon((e as Error)?.message ?? String(e));
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	}
+	if (opts.restore) {
+		try {
+			const serviceKeep = await vm.restoreVsockServices(opts.restore);
+			if (serviceKeep.length) vsockKeep = [...(vsockKeep ?? []), ...serviceKeep];
+		} catch (e) {
+			vm.abandon((e as Error)?.message ?? String(e));
+			throw new BootError("boot", `snapshot: host services: ${(e as Error)?.message ?? e}`, { cause: e });
+		}
+	} else {
+		try {
+			await vm.startVsockServices();
+		} catch (e) {
+			vm.abandon((e as Error)?.message ?? String(e));
+			throw new BootError("boot", `host services: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}
 	let spec: WorkerBootSpec, transfer: ArrayBuffer[];

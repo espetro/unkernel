@@ -292,7 +292,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		if (packets.length) post({ t: "vsock", packets }, packets.map((p) => p.buffer as ArrayBuffer));
 	};
 	// The owner's packets delivered to the kernel, for a commit to check that none is on the way
-	// (a snapshot with host file systems, whose 9p servers run on the owner).
+	// (a snapshot with host file systems or services, whose owner-side state must agree).
 	let vsockIn = 0;
 	const deliverVsock = (kernel: Kernel, pkt: Uint8Array) => {
 		vsockIn++;
