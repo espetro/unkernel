@@ -218,14 +218,17 @@ would return EINTR at the scheduler's whim. Tasks preempted in the kernel
 (`cond_resched()`) stay where they are (status.md, SMP, open items).
 
 A fork child starts on its parent's CPU when the parent is all that CPU
-runs (`kw_fork_local=1`, the default, in `select_task_rq_fair()`; new
-threads and the children of a busy parent take the idlest CPU, 2 keeps
-every child local, 0 is upstream's). A child the parent does not wait for
-has not run yet when an idle CPU's balance pulls it. Against
-`kw_fork_local=0` (2026-12-08, base shell, a 4-thread host,
-`test/smp-scale.ts --scale 10`, medians of 5 alternating rounds):
-fork+exec of `/bin/true` 506 to 423 ms on 2 CPUs and 745 to 608 on 4,
-subshell forks 946 to 789 and 1150 to 826.
+runs and no other allowed CPU has no runnable tasks (`kw_fork_local=1`,
+the default, in `select_task_rq_fair()`; new threads and the children of
+a busy parent take the idlest CPU, 2 keeps every child local, 0 is
+upstream's). The idle-CPU exception keeps a lone shell pipeline or a
+service manager's fork workers spread; once every CPU has work, starting
+local avoids a host-thread wakeup and a fresh stack. Against
+`kw_fork_local=0` (2026-12-20, base shell, an 8-thread host,
+`test/smp-fork-local.ts`, medians of 7 interleaved rounds on 2 CPUs):
+serial fork+exec of `/bin/true` 320 ms either way, parallel fork+exec 150
+to 190 ms. Without the idle-CPU exception serial fork+exec was 460 ms in
+the same run.
 
 ### `/proc/kwmove`
 
