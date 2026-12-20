@@ -706,6 +706,22 @@ snapshots:
 	}
 });
 
+test("root dependency metadata survives directory scan truncation", async () => {
+	const dir = tempdir();
+	try {
+		mkdirSync(path.join(dir, "aaa"));
+		for (let i = 0; i < 10; i++) writeFileSync(path.join(dir, "aaa", `f${i}.txt`), "noise\n");
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "truncated-root", dependencies: { sharp: "latest" } }));
+		const report = await scanWorkload(dir, { maxFiles: 3 });
+		assert.equal(report.stats.truncated, true);
+		assert.ok(report.stats.filesScanned <= 3);
+		assert.ok(report.input.forms.includes("node-package"), JSON.stringify(report.input));
+		assert.ok(codes(report).includes("UKSCAN102"), JSON.stringify(report.diagnostics));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("requirements includes follow bounded runtime and non-runtime graphs", async () => {
 	const dir = tempdir();
 	try {
