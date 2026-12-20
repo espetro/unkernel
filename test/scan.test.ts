@@ -645,6 +645,7 @@ snapshots:
 		const reachable = await scanWorkload(dir);
 		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
 		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.match(reachable.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN109")?.hint ?? "", /pnpm lock dependency-edge approximation/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
