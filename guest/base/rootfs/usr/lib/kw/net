@@ -22,7 +22,19 @@ fi
 ip link set lo up
 [ -e /sys/class/net/eth0 ] || exit 0
 ip link set eth0 up
-dhcp() { udhcpc -i eth0 -s /usr/lib/kw/udhcpc -q -n -t 3 -T 1 >/dev/null 2>&1; }
+dhcp() {
+	# udhcpc's packet binds/releases wait for an RCU grace period once
+	# another CPU is online. Expedite only this run, then restore the setting.
+	local rcu=/sys/kernel/rcu_expedited old= st=
+	if [ -w "$rcu" ]; then
+		old=$(cat "$rcu" 2>/dev/null)
+		echo 1 > "$rcu" 2>/dev/null
+	fi
+	udhcpc -i eth0 -s /usr/lib/kw/udhcpc -q -n -t 3 -T 1 >/dev/null 2>&1
+	st=$?
+	if [ -n "$old" ]; then echo "$old" > "$rcu" 2>/dev/null; fi
+	return $st
+}
 if [ "$1" = background ]; then
 	# Locked before this returns; the job inherits the lock with fd 9.
 	exec 9> $lock
