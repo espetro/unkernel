@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { applyKernelPatch, kernelPatchInfo, smpKernelFromBundle } from "../js/core/kpatch.ts";
+import { applyKernelPatch, clearSmpKernelCache, kernelPatchInfo, smpKernelCacheStats, smpKernelFromBundle } from "../js/core/kpatch.ts";
 import { applyRemap, walkBody } from "../js/core/kremap.ts";
 // @ts-expect-error: a build tool in plain JavaScript, without types
 import { makePatch } from "../kernel/tools/kwdiff.mjs";
@@ -138,6 +138,62 @@ test("a bundle whose patch does not match its kernel: smpKernelFromBundle and lo
 	const { loadKernelModule, BootError } = await import("../js/core/load.ts");
 	await assert.rejects(loadKernelModule(changed, { smp: true }), (e: unknown) =>
 		e instanceof BootError && e.stage === "compile" && /Deriving the SMP kernel from the bundle failed: kernel patch: the base module/.test(e.message));
+});
+
+test("smpKernelFromBundle caches verified derivations by exact input bytes", async () => {
+	const headerBytes = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
+	const base = cat(headerBytes, custom("kernel", rand(50_000, 21)));
+	const target = cat(headerBytes, custom("kernel", rand(60_000, 22)));
+	const { patch } = makePatch(base, target);
+	const initrd = custom("unkernel.initrd", rand(100, 23));
+	const bundled = cat(base, initrd, custom("unkernel.kernel.smp.kwpatch", patch));
+	const expected = cat(target, initrd);
+	clearSmpKernelCache();
+	const before = smpKernelCacheStats();
+	const first = await smpKernelFromBundle(bundled);
+	assert.ok(first);
+	assert.deepEqual(first, expected);
+	const afterMiss = smpKernelCacheStats();
+	assert.equal(afterMiss.lookups, before.lookups + 1);
+	assert.equal(afterMiss.hits, before.hits);
+	assert.equal(afterMiss.stores, before.stores + 1);
+	// The caller owns the first result; mutating it must not mutate later hits.
+	first[0]! ^= 1;
+	const second = await smpKernelFromBundle(bundled);
+	assert.deepEqual(second, expected);
+	const afterHit = smpKernelCacheStats();
+	assert.equal(afterHit.lookups, afterMiss.lookups + 1);
+	assert.equal(afterHit.hits, afterMiss.hits + 1);
+	assert.equal(afterHit.stores, afterMiss.stores);
+	// Exact input bytes are the key: a changed extra section is not a hit.
+	const changedInitrd = bundled.slice();
+	changedInitrd[base.length + initrd.length - 1]! ^= 1;
+	const changed = await smpKernelFromBundle(changedInitrd);
+	assert.ok(changed && changed[target.length + initrd.length - 1] !== expected[target.length + initrd.length - 1]);
+	assert.equal(smpKernelCacheStats().hits, afterHit.hits);
+	// verify: false is an explicit uncached fast path.
+	const beforeUnsafe = smpKernelCacheStats();
+	assert.deepEqual(await smpKernelFromBundle(bundled, { verify: false }), expected);
+	assert.equal(smpKernelCacheStats().lookups, beforeUnsafe.lookups);
+	// Concurrent derivations of the same bytes share one patch application.
+	clearSmpKernelCache();
+	const beforeConcurrent = smpKernelCacheStats();
+	const [a, b] = await Promise.all([smpKernelFromBundle(bundled), smpKernelFromBundle(bundled)]);
+	assert.deepEqual(a, expected);
+	assert.deepEqual(b, expected);
+	assert.notEqual(a, b);
+	const afterConcurrent = smpKernelCacheStats();
+	assert.equal(afterConcurrent.stores, beforeConcurrent.stores + 1);
+	assert.equal(afterConcurrent.hits + afterConcurrent.deduplicated, beforeConcurrent.hits + beforeConcurrent.deduplicated + 1);
+	// clear() during a derivation invalidates that derivation's entry too.
+	clearSmpKernelCache();
+	const clearing = smpKernelFromBundle(bundled);
+	clearSmpKernelCache();
+	assert.deepEqual(await clearing, expected);
+	assert.equal(smpKernelCacheStats().entries, 0);
+	clearSmpKernelCache();
+	assert.equal(smpKernelCacheStats().entries, 0);
+	assert.equal(smpKernelCacheStats().bytes, 0);
 });
 
 const up = process.env.KPATCH_UP, smp = process.env.KPATCH_SMP;
