@@ -240,11 +240,17 @@ test("hostFetchCommand requires an explicit allow rule", () => {
 });
 
 test("hostFetchCommand runs in a real guest without guest networking", async (t) => {
+	const artifact = gzipSync(Buffer.from("gzip-artifact-ok\n"));
 	const server = createServer((req, res) => {
 		if (req.url === "/redirect") {
 			res.statusCode = 302;
 			res.setHeader("location", "/hello");
 			res.end();
+			return;
+		}
+		if (req.url === "/artifact.tgz") {
+			res.statusCode = 200;
+			res.end(artifact);
 			return;
 		}
 		res.statusCode = req.url === "/hello" ? 200 : 404;
@@ -258,7 +264,10 @@ test("hostFetchCommand runs in a real guest without guest networking", async (t)
 	});
 	const vm = await createKernel({
 		memoryMiB: 128,
-		commands: { hfetch: hostFetchCommand({ allow: "127.0.0.1" }) },
+		commands: {
+			hfetch: hostFetchCommand({ allow: "127.0.0.1" }),
+			hgzip: hostFetchCommand({ allow: "127.0.0.1", decompress: "gzip" }),
+		},
 		log: () => {},
 		onOutput: () => {},
 	});
@@ -267,6 +276,10 @@ test("hostFetchCommand runs in a real guest without guest networking", async (t)
 	assert.equal(result.exitCode, 0, result.stderr);
 	assert.equal(result.stdout, "host-fetch-ok\n");
 	assert.equal(result.stderr, "");
+	const decoded = await vm.exec("hgzip", [`http://127.0.0.1:${port}/artifact.tgz`], { timeout: 20_000 });
+	assert.equal(decoded.exitCode, 0, decoded.stderr);
+	assert.equal(decoded.stdout, "gzip-artifact-ok\n");
+	assert.equal(decoded.stderr, "");
 	const missing = await vm.exec("hfetch", [`http://127.0.0.1:${port}/missing`], { timeout: 20_000 });
 	assert.equal(missing.exitCode, 1);
 	assert.equal(missing.stdout, "");
