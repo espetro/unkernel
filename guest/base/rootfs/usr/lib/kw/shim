@@ -56,10 +56,11 @@
 # commands are the distro's: wget, else curl, for the downloads (Alpine has
 # busybox wget, Debian curl). The download streams straight into its final
 # directory (no copy in /tmp); free space is checked first. One install at a
-# time per tool (flock); an interrupted one leaves nothing behind. Exit 127
-# when it cannot install. The packages a download needs first (zstd, pigz,
-# a library) are installed as root: directly, or with `sudo -n` (the
-# distro images' user has it without a password).
+# time per tool (flock); an interrupted one leaves nothing behind. A failed
+# download is tried once more by default (KW_SHIM_DOWNLOAD_ATTEMPTS, total
+# attempts per URL). Exit 127 when it cannot install. The packages a download
+# needs first (zstd, pigz, a library) are installed as root: directly, or
+# with `sudo -n` (the distro images' user has it without a password).
 tool=${0##*/}
 # name: what gets installed (node for node, npm and npx; bun for bunx).
 case $tool in
@@ -91,6 +92,9 @@ gray= reset=
 [ -t 2 ] && gray='\033[90m' reset='\033[0m'
 say() { printf "${gray}%s${reset}\n" "$tool: $*" >&2; }
 die() { printf '%s\n' "$tool: $*" >&2; exit 127; }
+# Total download attempts per URL (a broken first stream gets one retry).
+attempts=${KW_SHIM_DOWNLOAD_ATTEMPTS:-2}
+case $attempts in ''|*[!0-9]*|0) die "unexpected KW_SHIM_DOWNLOAD_ATTEMPTS '$KW_SHIM_DOWNLOAD_ATTEMPTS'" ;; esac
 # get URL: the body on stdout, quiet; fails on an HTTP error.
 if command -v wget >/dev/null; then
 	get() { wget -q -U kw-shim -O - "$1"; }
@@ -321,17 +325,31 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT HUP
 trap 'exit 143' TERM
-# fetch URL: download and unpack it; the pipeline's status in rc.
+# fetch URL: download and unpack it; the pipeline's status in rc. A broken
+# connection can otherwise waste a large first-use install even though a
+# fresh stream would succeed; try each URL twice by default.
 fetch() {
-	if [ -n "$top" ]; then
-		(get "$1" | unpack) &
-	else
-		(get "$1" | unpack > "$part") &
-	fi
-	pp=$!
-	wait $pp
-	rc=$?
-	pp=
+	attempt=1
+	while :; do
+		if [ -n "$top" ]; then
+			(get "$1" | unpack) &
+		else
+			(get "$1" | unpack > "$part") &
+		fi
+		pp=$!
+		wait $pp
+		rc=$?
+		pp=
+		[ $rc = 0 ] && return
+		[ $attempt -lt $attempts ] || return
+		attempt=$((attempt + 1))
+		say "download failed; retrying ($attempt/$attempts)"
+		sleep 1
+		if [ -n "$top" ]; then
+			rm -rf "$part"
+			mkdir "$part" || die "cannot create $part"
+		fi
+	done
 }
 say "installing $name $ver ($url)"
 fetch "$url"

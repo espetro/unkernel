@@ -300,7 +300,9 @@ upstream when the mirror fails; elsewhere from the upstreams only.
   program. claude comes as its `.zst` and needs zstd. The download
   streams into a temporary file next to the final one (no copy in /tmp),
   after a free-space check; one install at a time per tool (flock); a
-  cut-off one leaves nothing.
+  failed download is tried once more by default
+  (`KW_SHIM_DOWNLOAD_ATTEMPTS`, total attempts per URL); a cut-off install
+  leaves nothing.
 - node, npm and npx install one thing: the Node.js release tarball,
   unpacked as `~/.local/share/node/vVER` with `bin/node`, `npm` and `npx`
   symlinked from `~/.local/bin` (so `npm install -g` writes into that
