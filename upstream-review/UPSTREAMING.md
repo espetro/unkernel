@@ -26,7 +26,7 @@ Do not lead with the broad network-policy, storage-generation, or sandbox-placem
 | Fork PR | Upstream topic | Status and evidence |
 |---|---|---|
 | [PR #3 — net: add serializable offline backend](https://github.com/espetro/unkernel/pull/3) | [#126](https://github.com/pithings/unkernel/issues/126), safe offline restore | Closed as a duplicate/backup because upstream [pithings#331](https://github.com/pithings/unkernel/pull/331) directly implements the same offline backend/spec with strong validation. Our branch remains available as independent implementation/real-kernel evidence: 44/44 net tests; deterministic refusal measurement plus real-kernel network-snapshot restore validation in PR (offline restore boots, guest state survives, DNS SERVFAIL/direct TCP fails). Reopen only if #331 stalls or leaves a concrete gap |
-| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | New agent-smoke issue (draft 4.10) | First implementation slice. Rebased onto post-#371 upstream `580e63d` and refreshed through `8526c0b`: typecheck plus router tests 10/10; clean routed self-check selected only `test:agent-check`+`typecheck` and passed in 2.498 s with no unrouted files while keeping kernel/API integration an explicit manual gap. Newer routes cover hostFetch/gzip shims, snapshot-aware vsock services, guest shim downloads and the manual workerd probe, with trust boundaries explicit; the missing-fixture test is now checkout-independent after develop exposed the brittleness. Integrated into live `develop` through `da3af40a`; focused-host CI and Cloudflare are green through `8526c0b` |
+| [PR #4 — test: route focused agent and PR checks](https://github.com/espetro/unkernel/pull/4) | [pithings#402](https://github.com/pithings/unkernel/issues/402), PR smoke CI and agent check router | First implementation slice. Rebased onto post-#371 upstream `580e63d` and refreshed through `8526c0b`: typecheck plus router tests 10/10; clean routed self-check selected only `test:agent-check`+`typecheck` and passed in 2.498 s with no unrouted files while keeping kernel/API integration an explicit manual gap. Newer routes cover hostFetch/gzip shims, snapshot-aware vsock services, guest shim downloads and the manual workerd probe, with trust boundaries explicit; the missing-fixture test is now checkout-independent after develop exposed the brittleness. Integrated into live `develop` through `da3af40a`; focused-host CI and Cloudflare are green through `8526c0b` |
 | [PR #5 — net: add declarative L4/DNS egress policies](https://github.com/espetro/unkernel/pull/5) | New network-policy issue | Base of the split network-policy chain. Rebased onto post-#371 upstream `580e63d` as `699f6f4`: root/web typechecks, packaging-validated build, and net suite 71/71 pass; one trailing whitespace error removed. Earlier real Alpine inline+worker policy evidence retained. Cloudflare green |
 | [PR #6 — net: export policy audit events as OCSF](https://github.com/espetro/unkernel/pull/6) | New network-policy issue | Stacked on refreshed PR #5 as `ec7b74b`: root/web typechecks, packaging-validated build, and combined net/OCSF suite 76/76 pass. Cloudflare green |
 | [PR #7 — net: add endpoint-scoped credential injection](https://github.com/espetro/unkernel/pull/7) | New network-policy issue | Stacked on refreshed PR #6 as `1c0978e`: root/web typechecks, packaging-validated build, and combined net/credential suite 86/86 pass. Cloudflare green |
@@ -500,7 +500,7 @@ Split optional SMP/media/dev/demo/compiler assets behind profile manifests and p
 
 Status: measured in PR #67. The evidence weakens the original assumptions: distro images are already external, GL/Vulkan renderer assets are already outside the browser first-boot import closure, and those optional assets are about 10.2% of per-file gzip package bytes in the refreshed post-#323 measurement. `unkernel.wasm` remains about 92% of compressed browser first-boot bytes. Therefore a media/JS asset split is low first-activation ROI. PR #68 now supplies the refreshed kernel payload breakdown: executable code is still the largest compressed component, the SMP patch remains about one fifth of compressed section bytes, and the intentionally uncompressed initramfs is close behind. Any serious slimming work should begin with kernel code/config/dead-code reduction or lazy/external SMP-patch delivery, while treating initramfs compression as an explicit boot-latency/size tradeoff rather than an automatic win. Profile manifests may still be useful for integrators, but should be justified by install-disk or compliance needs rather than browser cold-start savings.
 
-### 4.10 PR smoke CI and agent check router
+### 4.10 PR smoke CI and agent check router (published upstream as #402)
 
 Title: `PR smoke CI and agent check router`
 
@@ -522,7 +522,7 @@ Add a fast static/unit/adapter smoke workflow and an `agent:check` command that 
 - coverage of changed-area routing fixtures.
 ```
 
-Status: first slice implemented in fork PR #4.
+Status: upstream issue published as [pithings#402](https://github.com/pithings/unkernel/issues/402); first slice implemented in fork PR #4.
 
 ### 4.11 Workload migration scanner alpha
 
