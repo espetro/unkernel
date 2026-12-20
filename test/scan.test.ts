@@ -433,6 +433,33 @@ snapshots:
 	}
 });
 
+test("imprecise pnpm workspace links keep conservative native lockfile evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "workspace:*" } }));
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      localpkg:
+        specifier: workspace:*
+        version: link:packages/localpkg
+
+snapshots:
+
+  sharp@0.33.0: {}
+`);
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN109"), JSON.stringify(report.diagnostics));
+		assert.ok(!codes(report).includes("UKSCAN112"), JSON.stringify(report.diagnostics));
+		assert.equal(route(report, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
