@@ -91,3 +91,12 @@ test("host acceleration, snapshot services, shims and workerd probes keep their 
 	assert.equal(plan.manual.some((m) => m.id === "vsock-services" && /snapshot\/restore/.test(m.manual ?? "")), true);
 	assert.equal(plan.manual.some((m) => m.id === "workerd" && /not part of PR smoke/.test(m.manual ?? "")), true);
 });
+
+test("opt-in benchmark harnesses stay measurement-only while focused host checks still run", () => {
+	const plan = planAgentChecks(["test/jit-restore-bench.ts", "test/host-fetch-bench.ts", "test/mm-switch-bench.ts"], { exists: () => true });
+	const measurement = plan.manual.filter((m) => m.id === "measurement-harness");
+	assert.deepEqual(measurement.flatMap((m) => m.files), ["test/host-fetch-bench.ts", "test/mm-switch-bench.ts"]);
+	assert.equal(plan.manual.some((m) => m.id === "jit-restore-bench" && /--bench wide/.test(m.manual ?? "")), true);
+	assert.equal(plan.checks.find((c) => c.id === "host-fetch")?.command, "node --test test/host-fetch-command.test.ts test/shim-host-fetch.test.ts");
+	assert.equal(plan.checks.some((c) => c.command === "node --test test/host-fetch-bench.ts"), false);
+});
