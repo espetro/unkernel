@@ -10,6 +10,9 @@ import { createKernelOn } from "../js/core/create-kernel.ts";
 import { decodeSnapshot, encodeSnapshot } from "../js/core/snapshot.ts";
 import type { Platform } from "../js/core/instance.ts";
 
+const COMPILE_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+	7, 5, 1, 1, 102, 0, 0, 10, 4, 1, 2, 0, 11]);
+
 const platform: Platform = {
 	defaultKernel: () => kernelModule,
 	defaultMemoryMiB: () => 128,
@@ -104,6 +107,27 @@ export default {
 				};
 				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
+			}
+			if (path === "/compile-probe") {
+				let syncOk = false;
+				let syncError = "";
+				let asyncOk = false;
+				let asyncError = "";
+				try {
+					const instance = new WebAssembly.Instance(new WebAssembly.Module(COMPILE_PROBE));
+					(instance.exports.f as () => void)();
+					syncOk = true;
+				} catch (error) {
+					syncError = error instanceof Error ? error.message : String(error);
+				}
+				try {
+					const result = await WebAssembly.instantiate(COMPILE_PROBE, {});
+					((result as unknown as { instance: WebAssembly.Instance }).instance.exports.f as () => void)();
+					asyncOk = true;
+				} catch (error) {
+					asyncError = error instanceof Error ? error.message : String(error);
+				}
+				return Response.json({ ok: true, mode: "compile-probe", syncOk, syncError, asyncOk, asyncError });
 			}
 			if (path === "/snapshot-save") {
 				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, log: () => {} });
