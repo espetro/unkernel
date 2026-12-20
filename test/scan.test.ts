@@ -460,6 +460,51 @@ snapshots:
 	}
 });
 
+test("uv lock reachability separates runtime transitive native risk from audit-only packages", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "pyproject.toml"), `[project]
+name = "app"
+version = "0.1.0"
+dependencies = ["leftpad"]
+`);
+		const lock = (edge: string) => `version = 1
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "leftpad" },
+]
+
+[[package]]
+name = "leftpad"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }${edge}
+
+[[package]]
+name = "orjson"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+`;
+
+		writeFileSync(path.join(dir, "uv.lock"), lock(""));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN208"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN212"), JSON.stringify(unreached.diagnostics));
+		assert.equal(route(unreached, "remote-native").fit, "fallback");
+
+		writeFileSync(path.join(dir, "uv.lock"), lock("\ndependencies = [\n    { name = \"orjson\" },\n]"));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN208"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN212"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
