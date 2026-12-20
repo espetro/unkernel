@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Reproducible workerd invocation-lifetime probe. It is intentionally not part
+// of the default test suite: workerd and esbuild are external, pinned tools.
+//
+//   node test/workerd-probe.ts
+//   node test/workerd-probe.ts --kernel /path/to/unkernel.wasm --out /tmp/workerd.json
+//
+// Tool lookup order: --workerd/--esbuild, WORKERD/ESBUILD, node_modules/.bin,
+// then `npx --yes` with the pinned versions below.
+
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import os from "node:os";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const workerdVersion = "1.20261207.1";
+const esbuildVersion = "0.28.2";
+const compatibilityDate = "2026-12-20";
+const memoryMiB = 128;
+
+interface Options {
+	kernel: string;
+	out?: string;
+	port: number;
+	rounds: number;
+	workerd?: string;
+	esbuild?: string;
+	keep: boolean;
+}
+
+const args = process.argv.slice(2);
+const value = (name: string): string | undefined => {
+	const at = args.indexOf(name);
+	return at >= 0 ? args[at + 1] : undefined;
+};
+const opts: Options = {
+	kernel: path.resolve(root, value("--kernel") ?? "vendor/build/bundle/unkernel.wasm"),
+	...(value("--out") ? { out: path.resolve(value("--out")!) } : {}),
+	port: Number(value("--port") ?? 8791),
+	rounds: Number(value("--rounds") ?? 3),
+	...(value("--workerd") ? { workerd: value("--workerd") } : {}),
+	...(value("--esbuild") ? { esbuild: value("--esbuild") } : {}),
+	keep: args.includes("--keep"),
+};
+if (!existsSync(opts.kernel)) throw new Error(`missing kernel bundle ${opts.kernel}; build one or pass --kernel`);
+if (!Number.isInteger(opts.port) || opts.port <= 0 || opts.port > 65535) throw new Error("--port must be a TCP port");
+if (!Number.isInteger(opts.rounds) || opts.rounds < 1 || opts.rounds > 20) throw new Error("--rounds must be 1..20");
+
+const localBin = (name: string): string | undefined => {
+	const candidate = path.join(root, "node_modules", ".bin", name);
+	return existsSync(candidate) ? candidate : undefined;
+};
+const command = (kind: "workerd" | "esbuild"): { cmd: string; prefix: string[]; versionArgs: string[] } => {
+	const explicit = kind === "workerd" ? opts.workerd ?? process.env.WORKERD : opts.esbuild ?? process.env.ESBUILD;
+	const found = explicit ?? localBin(kind);
+	if (found) return { cmd: found, prefix: [], versionArgs: ["--version"] };
+	const pinned = kind === "workerd" ? `workerd@${workerdVersion}` : `esbuild@${esbuildVersion}`;
+	return { cmd: "npx", prefix: ["--yes", pinned], versionArgs: ["--version"] };
+};
+const runVersion = (kind: "workerd" | "esbuild"): string => {
+	const tool = command(kind);
+	const result = spawnSync(tool.cmd, [...tool.prefix, ...tool.versionArgs], { encoding: "utf8" });
+	return (result.stdout || result.stderr).trim().split("\n").at(-1) ?? "unknown";
+};
+
+const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const portOpen = async (port: number): Promise<boolean> => {
+	return new Promise((resolve) => {
+		const socket = net.connect({ host: "127.0.0.1", port });
+		socket.setTimeout(200);
+		socket.once("connect", () => {
+			socket.end();
+			resolve(true);
+		});
+		socket.once("error", () => resolve(false));
+		socket.once("timeout", () => {
+			socket.destroy();
+			resolve(false);
+		});
+	});
+};
+
+const getJsonBody = async (port: number, route: string, timeoutMs = 20_000): Promise<any> => {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}${route}`, { signal: controller.signal });
+		return await response.json();
+	} finally {
+		clearTimeout(timer);
+	}
+};
+
+const getJson = async (port: number, route: string, timeoutMs = 20_000): Promise<any> => {
+	const body = await getJsonBody(port, route, timeoutMs);
+	if (body?.ok === false) throw new Error(`${route}: ${JSON.stringify(body)}`);
+	return body;
+};
+
+const configFor = (port: number) => `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [ (name = "main", worker = (
+    modules = [
+      (name = "worker.js", esModule = embed "worker.js"),
+      (name = "./unkernel.wasm", wasm = embed "unkernel.wasm")
+    ],
+    compatibilityDate = "${compatibilityDate}"
+  ) ) ],
+  sockets = [ (name = "http", address = "127.0.0.1:${port}", http = (), service = "main") ]
+);
+`;
+
+const median = (values: number[]) => {
+	const sorted = [...values].sort((a, b) => a - b);
+	return sorted[Math.floor(sorted.length / 2)] ?? 0;
+};
+
+const temp = await mkdtemp(path.join(os.tmpdir(), "unkernel-workerd-"));
+const children: ChildProcess[] = [];
+const terminate = (child: ChildProcess, signal: NodeJS.Signals) => {
+	if (!child.pid) return;
+	try {
+		// npx can exit after putting the real workerd binary in the same process
+		// group. Kill the group, not only the wrapper process.
+		if (process.platform !== "win32") process.kill(-child.pid, signal);
+		else child.kill(signal);
+	} catch {
+		try { child.kill(signal); } catch {}
+	}
+};
+const stopChildren = () => {
+	for (const child of children.splice(0)) terminate(child, "SIGTERM");
+};
+process.on("exit", stopChildren);
+try {
+	await copyFile(opts.kernel, path.join(temp, "unkernel.wasm"));
+	const esbuildTool = command("esbuild");
+	const bundle = spawnSync(esbuildTool.cmd, [
+		...esbuildTool.prefix,
+		path.join(root, "test", "workerd-worker-entry.ts"),
+		"--bundle",
+		"--format=esm",
+		"--platform=neutral",
+		"--external:./unkernel.wasm",
+		`--outfile=${path.join(temp, "worker.js")}`,
+	], { encoding: "utf8" });
+	if (bundle.status !== 0) throw new Error(`esbuild failed\n${bundle.stdout ?? ""}${bundle.stderr ?? ""}`);
+
+	let nextPort = opts.port;
+	const serve = async (): Promise<{ port: number; close: () => Promise<void> }> => {
+		const port = nextPort++;
+		await writeFile(path.join(temp, `config-${port}.capnp`), configFor(port), "utf8");
+		const tool = command("workerd");
+		const child = spawn(tool.cmd, [...tool.prefix, "serve", path.join(temp, `config-${port}.capnp`)], { cwd: temp, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+		children.push(child);
+		let output = "";
+		child.stdout.on("data", (chunk) => { output += chunk; });
+		child.stderr.on("data", (chunk) => { output += chunk; });
+		for (let attempt = 0; ; attempt++) {
+			// A TCP probe only: fetching even `/` would create the worker's shared VM
+			// in a readiness invocation and contaminate the lifetime scenario.
+			if (await portOpen(port)) break;
+			if (child.exitCode !== null) throw new Error(`workerd exited ${child.exitCode}\n${output}`);
+			if (attempt >= 50) throw new Error(`workerd did not listen on ${port}\n${output}`);
+			await waitMs(100);
+		}
+		return {
+			port,
+			close: async () => {
+				terminate(child, "SIGTERM");
+				if (child.exitCode !== null) {
+					await waitMs(100);
+					return;
+				}
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(() => {
+						terminate(child, "SIGKILL");
+						resolve();
+					}, 3000);
+					child.once("exit", () => {
+						clearTimeout(timer);
+						resolve();
+					});
+				});
+			},
+		};
+	};
+
+	const singleRounds: any[] = [];
+	for (let round = 0; round < opts.rounds; round++) {
+		const server = await serve();
+		try {
+			console.error(`single round ${round + 1}: requesting on ${server.port}`);
+			const result = await getJson(server.port, "/single", 20_000);
+			console.error(`single round ${round + 1}: ${result.ms} ms`);
+			if (!result.tail?.includes("single-42")) throw new Error(`single round ${round + 1} missed exact output`);
+			if (result.stats?.jit?.enabled !== false || result.stats?.jit?.compiled !== 0 || result.stats?.jit?.failed !== 0) {
+				throw new Error(`single round ${round + 1} did not keep the JIT disabled cleanly: ${JSON.stringify(result.stats?.jit)}`);
+			}
+			singleRounds.push(result);
+		} finally {
+			await server.close();
+		}
+	}
+
+	const probeUntil = async (port: number, expect: boolean, timeoutMs: number): Promise<any> => {
+		const started = Date.now();
+		let last: any;
+		for (;;) {
+			last = await getJson(port, "/probe", 5000);
+			if (last.booted === expect) {
+				last.harnessMs = Date.now() - started;
+				return last;
+			}
+			if (Date.now() - started > timeoutMs) {
+				last.harnessMs = Date.now() - started;
+				return last;
+			}
+			await waitMs(100);
+		}
+	};
+
+	const nowaitServer = await serve();
+	let nowait: any;
+	try {
+		console.error(`nowait: requesting on ${nowaitServer.port}`);
+		await getJson(nowaitServer.port, "/boot-nowait", 5000);
+		console.error("nowait: probing");
+		nowait = await probeUntil(nowaitServer.port, true, 2000);
+		console.error(`nowait: booted=${nowait.booted} after ${nowait.harnessMs} ms`);
+		if (nowait.booted !== false) throw new Error(`the no-wait guest advanced after its first invocation ended: ${JSON.stringify(nowait)}`);
+	} finally {
+		await nowaitServer.close();
+	}
+
+	const waitServer = await serve();
+	let waituntil: any;
+	let finiteWarmRun: any;
+	try {
+		console.error(`waituntil: requesting on ${waitServer.port}`);
+		await getJson(waitServer.port, "/boot-waituntil", 5000);
+		// Give the waitUntil invocation room to finish CPU work before the later
+		// probe invocation. Probing immediately can serialize behind that work in
+		// the same isolate and measures probe contention rather than lifetime.
+		await waitMs(500);
+		console.error("waituntil: probing");
+		waituntil = await probeUntil(waitServer.port, true, 10000);
+		console.error(`waituntil: booted=${waituntil.booted} after ${waituntil.harnessMs} ms`);
+		if (waituntil.booted !== true) throw new Error(`the waitUntil guest did not advance after its first response: ${JSON.stringify(waituntil)}`);
+		// Once the finite boot waitUntil promise has resolved, a later request can
+		// write input but does not itself pump the guest. Expect an explicit
+		// timeout rather than treating warm continuation as available.
+		await waitMs(150);
+		console.error("waituntil: finite warm-run refusal");
+		finiteWarmRun = await getJsonBody(waitServer.port, "/run?timeout=750", 3000);
+		if (finiteWarmRun.ok !== false || !String(finiteWarmRun.error ?? "").includes("timeout waiting for run-42")) {
+			throw new Error(`finite waitUntil warm run did not time out as expected: ${JSON.stringify(finiteWarmRun)}`);
+		}
+	} finally {
+		await waitServer.close();
+	}
+
+	const keepServer = await serve();
+	let keepalive: any;
+	let warmRun: any;
+	try {
+		console.error(`keepalive: requesting on ${keepServer.port}`);
+		await getJson(keepServer.port, "/boot-keepalive", 5000);
+		await waitMs(500);
+		console.error("keepalive: probing");
+		keepalive = await probeUntil(keepServer.port, true, 10000);
+		console.error(`keepalive: booted=${keepalive.booted} after ${keepalive.harnessMs} ms`);
+		if (keepalive.booted !== true) throw new Error(`the keepalive guest did not advance after its first response: ${JSON.stringify(keepalive)}`);
+		console.error("keepalive: warm run");
+		warmRun = await getJson(keepServer.port, "/run", 5000);
+		console.error(`keepalive: warm ${warmRun.commandMs} ms`);
+		if (!warmRun.tail?.includes("run-42")) throw new Error("the keepalive guest missed exact warm-run output");
+	} finally {
+		await keepServer.close();
+	}
+
+	const kernelBytes = await readFile(opts.kernel);
+	const artifact = {
+		schemaVersion: 1,
+		generatedAt: new Date().toISOString(),
+		validated: true,
+		tools: {
+			workerd: runVersion("workerd"),
+			esbuild: runVersion("esbuild"),
+			compatibilityDate,
+			platform: `${os.platform()}/${os.arch()}`,
+		},
+		kernel: {
+			path: path.relative(root, opts.kernel) || opts.kernel,
+			sha256: createHash("sha256").update(kernelBytes).digest("hex"),
+			bytes: kernelBytes.byteLength,
+		},
+		runtime: { memoryMiB, cpus: 1, guestNetwork: "disabled: no NetBackend passed" },
+		measurement: {
+			single: {
+				rounds: singleRounds.length,
+				ms: singleRounds.map((round) => round.ms),
+				medianMs: median(singleRounds.map((round) => round.ms)),
+				jitEnabled: singleRounds[0]?.stats?.jit?.enabled,
+				jitCompiled: singleRounds[0]?.stats?.jit?.compiled,
+				jitFailed: singleRounds[0]?.stats?.jit?.failed,
+			},
+			crossInvocationWithoutWait: {
+				bootedWithin2000ms: nowait.booted,
+				observedMs: nowait.harnessMs,
+				jitEnabled: nowait.stats?.jit?.enabled,
+			},
+			waitUntil: {
+				bootedInLaterInvocation: waituntil.booted,
+				observedMs: waituntil.harnessMs,
+				finiteWarmRunCompleted: finiteWarmRun.ok === true,
+				finiteWarmRunTimeoutMs: 750,
+				jitEnabled: waituntil.stats?.jit?.enabled,
+			},
+			keepAlive: {
+				bootedInLaterInvocation: keepalive.booted,
+				observedMs: keepalive.harnessMs,
+				warmRunMs: warmRun.commandMs,
+				jitEnabled: warmRun.stats?.jit?.enabled,
+			},
+		},
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive additionally holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+	};
+	const text = `${JSON.stringify(artifact, null, 2)}\n`;
+	if (opts.out) {
+		await mkdir(path.dirname(opts.out), { recursive: true });
+		await writeFile(opts.out, text, "utf8");
+	}
+	process.stdout.write(text);
+} finally {
+	stopChildren();
+	if (!opts.keep) await rm(temp, { recursive: true, force: true });
+	else console.error(`kept ${temp}`);
+}
