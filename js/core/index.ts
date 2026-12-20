@@ -67,7 +67,7 @@ export type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags, FsSetAttr
 export { MemoryFs } from "./memfs.ts";
 export type { FsTree, FsTreeFile, MemoryFsChange } from "./memfs.ts";
 export { MountError } from "./mounts.ts";
-export type { FsSource, Mount, MountErrorCode, MountOptions, MountSpec, MountStats, MountsOption } from "./mounts.ts";
+export type { FsSource, Mount, MountErrorCode, MountFsChange, MountOptions, MountSpec, MountStats, MountsOption } from "./mounts.ts";
 export { CMD_PORT, CommandError } from "./commands.ts";
 export { GL_FORWARDER, GL_PORT, GlHost } from "./gl.ts";
 export type { GlOption, GlOptions, GlRendererStatus, GlStats, VirglTotals } from "./gl.ts";

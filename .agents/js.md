@@ -1630,6 +1630,23 @@ parts that are easy to get wrong.
   own changes at once, `sync()` has nothing to wait for and `stop()`
   loses nothing already written. Exec from a mount works (read-only
   mmap).
+- Host-change notification: `Mount.notifyChange()` is the embedder's
+  explicit confirmation channel for a change the host already made
+  behind the guest (`write`, `attrib`, `create`, `delete`, or `rename`;
+  paths inside the mount). It runs `kwbox 9pnotify` in the guest, whose
+  ioctl on `/dev/kw9pnotify` (kernel patch `9p: add host change
+  notifications`) resolves the path with LOOKUP_REVAL before queuing the
+  fsnotify event: positive and negative dentries are refreshed even inside
+  the 1 s window, a write invalidates the inode's pages first, creates,
+  deletes and renames raise the directory events (renames paired with one
+  cookie), and modify/attrib use the normal dentry notification. The ioctl
+  verifies the state (a deleted path is gone, a rename source is gone and
+  its target exists), so resolution is the confirmation the issue asks
+  for; EBUSY means a mapped/busy page could not be invalidated. It is
+  synchronous process execution, not a persistent daemon: 25 sequential
+  write notifications on 2026-12-20 measured median 1.70 ms inline and
+  1.46 ms in worker mode. Calls are serialized per mount; MemoryFs/nodeFs
+  do not call it automatically.
 - Known limits of this mode:
   - Shared writable mmap fails with EINVAL (`v9fs_file_mmap_prepare`
     allows it only with CACHE_WRITEBACK), so sqlite in WAL mode and LMDB

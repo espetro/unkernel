@@ -1940,6 +1940,48 @@ console.log(stdout.trim());
 			rw.rm("/moved.txt");
 		});
 
+		test("Mount.notifyChange(): host changes invalidate first and raise inotify events before the call resolves", async (t) => {
+			const fs = new MemoryFs({ "f.txt": "one\n" });
+			const m = await k.vm.mount("/notify", fs);
+			t.after(async () => { if (m.mounted) await m.unmount().catch(() => {}); });
+			assert.equal((await sh("cat /notify/f.txt")).out, "one", "the guest has the old contents cached");
+			const held = await hold("rm -f /tmp/notify-events; inotifyd - /notify:cendmy >/tmp/notify-events 2>/tmp/notify-error & usleep 100000; echo ready; read _; kill $! 2>/dev/null; cat /tmp/notify-events");
+			assert.equal(held.first, "ready");
+
+			fs.writeFile("/f.txt", "two, longer\n");
+			await m.notifyChange({ type: "write", path: "/f.txt" });
+			assert.equal((await sh("cat /notify/f.txt; stat -c %s /notify/f.txt")).out, "two, longer\n12", "the read after confirmation does not wait for metatimeout");
+
+			fs.setattr("/f.txt", { mode: 0o600 });
+			await m.notifyChange({ type: "attrib", path: "/f.txt" });
+			assert.equal((await sh("stat -c %a /notify/f.txt")).out, "600");
+
+			fs.writeFile("/new.txt", "new\n");
+			await m.notifyChange({ type: "create", path: "/new.txt" });
+			assert.equal((await sh("cat /notify/new.txt")).out, "new", "an uncached new file is visible and reported");
+
+			fs.move("/new.txt", "/renamed.txt");
+			await m.notifyChange({ type: "rename", path: "/new.txt", to: "/renamed.txt" });
+			assert.equal((await sh("[ ! -e /notify/new.txt ] && cat /notify/renamed.txt")).out, "new");
+
+			fs.rm("/renamed.txt");
+			await m.notifyChange({ type: "delete", path: "/renamed.txt" });
+			assert.equal((await sh("[ ! -e /notify/renamed.txt ] && echo gone")).out, "gone");
+
+			fs.mkdirp("/dir");
+			await m.notifyChange({ type: "create", path: "/dir", directory: true });
+			assert.equal((await sh("[ -d /notify/dir ] && echo dir")).out, "dir");
+			fs.move("/dir", "/dir2");
+			await m.notifyChange({ type: "rename", path: "/dir", to: "/dir2", directory: true });
+			assert.equal((await sh("[ ! -e /notify/dir ] && [ -d /notify/dir2 ] && echo dir-renamed")).out, "dir-renamed");
+			fs.rm("/dir2");
+			await m.notifyChange({ type: "delete", path: "/dir2", directory: true });
+			assert.equal((await sh("[ ! -e /notify/dir2 ] && echo dir-gone")).out, "dir-gone");
+
+			const events = (await held.release()).trim().split("\n").filter(Boolean).map((line) => line.split("\t"));
+			assert.deepEqual(events.map((x) => [x[0], x[2]]), [["c", "f.txt"], ["e", "f.txt"], ["n", "new.txt"], ["m", "new.txt"], ["y", "renamed.txt"], ["d", "renamed.txt"], ["n", "dir"], ["m", "dir"], ["y", "dir2"], ["d", "dir2"]], `inotify events in order\n${events.map((x) => x.join(" ")).join("\n")}`);
+		});
+
 		test("within metatimeout's 1 s a repeated stat costs no round trip; the guest's own writes show at once on both sides", async () => {
 			const fs = new MemoryFs({ "f.txt": "one\n" });
 			const m = await k.vm.mount("/meta", fs);
