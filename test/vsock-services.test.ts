@@ -32,6 +32,7 @@ class EchoService implements VsockSnapshotService {
 	conns = new Set<VsockConnection>();
 	writers = new Map<VsockConnection, WritableStreamDefaultWriter<Uint8Array | string>>();
 	inFlight = 0;
+	count = 0;
 	adopted = 0;
 	forceBusy = "";
 	pauses = 0;
@@ -46,7 +47,11 @@ class EchoService implements VsockSnapshotService {
 	async start(ctx: VsockSnapshotServiceContext, state?: unknown): Promise<void> {
 		this.ctx = ctx;
 		this.listener = ctx.vsock.listen(this.port, (conn) => this.serve(conn));
-		const saved = state as { connections?: VsockConnSnapshot[] } | undefined;
+		const saved = state as { connections?: VsockConnSnapshot[]; count?: unknown } | undefined;
+		if (saved?.count !== undefined) {
+			if (!Number.isInteger(saved.count) || (saved.count as number) < 0) throw new Error("count state must be a non-negative integer");
+			this.count = saved.count as number;
+		}
 		for (const connState of saved?.connections ?? []) {
 			const conn = ctx.adoptConnection(connState);
 			this.adopted++;
@@ -67,7 +72,12 @@ class EchoService implements VsockSnapshotService {
 					if (next.done) break;
 					this.inFlight++;
 					try {
-						await writer.write(next.value);
+						if (new TextDecoder().decode(next.value).trim() === "inc") {
+							this.count++;
+							await writer.write(`count=${this.count}\n`);
+						} else {
+							await writer.write(next.value);
+						}
 					} finally {
 						this.inFlight--;
 					}
@@ -109,7 +119,7 @@ class EchoService implements VsockSnapshotService {
 			if (typeof saved === "string") throw new Error(`connection ${conn.remotePort}: ${saved}`);
 			connections.push(saved);
 		}
-		return { connections };
+		return { connections, count: this.count };
 	}
 
 	close(): void {
@@ -243,6 +253,35 @@ test("snapshot-aware vsock service: worker mode rejects a late packet on a kept 
 	await out.wait(/ALIVE/);
 	assert.equal(service.pauses, service.resumes);
 });
+
+for (const worker of [false, true]) {
+	test(`snapshot-aware vsock service: JSON control state survives restore (${worker ? "worker" : "inline"})`, {
+		skip: !kernelHasVsock && "the kernel under test has no kwvsock",
+	}, async (t) => {
+		const service = new EchoService(6106);
+		const vm = await sdk.createKernel({ kernel, memoryMiB: 128, worker, vsockServices: [service], log: () => {} });
+		t.after(() => { void vm.stop({ code: 0, reason: "test done" }).catch(() => {}); });
+		const out = watch(vm);
+		vm.write(connectScript.replace("connect 6100", "connect 6106"));
+		await out.wait(/GOT:ping/);
+		vm.write("echo inc >&3; i=0; while ! grep -q '^count=1$' /tmp/vout 2>/dev/null && [ $i -lt 1000 ]; do usleep 10000; i=$((i+1)); done; echo COUNT1:$(cat /tmp/vout 2>/dev/null | tail -1)\n");
+		await out.wait(/COUNT1:count=1/);
+
+		const packed = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
+		const state = packed.devices.vsock?.services?.[0]?.state as { count?: unknown } | undefined;
+		assert.equal(state?.count, 1);
+
+		const restoredService = new EchoService(6106);
+		const restored = await sdk.createKernel({ kernel, memoryMiB: 128, worker, restore: packed, vsockServices: [restoredService], log: () => {} });
+		t.after(() => { void restored.stop({ code: 0, reason: "test done" }).catch(() => {}); });
+		const out2 = watch(restored);
+		restored.write("echo inc >&3; i=0; while ! grep -q '^count=2$' /tmp/vout 2>/dev/null && [ $i -lt 1000 ]; do usleep 10000; i=$((i+1)); done; echo COUNT2:$(cat /tmp/vout 2>/dev/null | tail -1)\n");
+		await out2.wait(/COUNT2:count=2/);
+		assert.equal(restoredService.count, 2);
+		assert.equal(restoredService.adopted, 1);
+	});
+}
+
 
 test("snapshot-aware vsock service: two restores keep independent echo sessions", {
 	skip: !kernelHasVsock && "the kernel under test has no kwvsock",
