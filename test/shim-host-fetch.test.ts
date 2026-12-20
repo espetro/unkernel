@@ -83,11 +83,29 @@ test("first-use shim keeps compressed wget as the default", () => {
 	assert.ok(fs.existsSync(path.join(fx.home, ".local", "bin", "fx")));
 });
 
-test("first-use shim treats host gzip artifact failure as authoritative", () => {
+test("first-use shim falls back to the guest download after host artifact failure", () => {
 	const fx = fixture("failure", ["kwshimfetchgz", "wget"], "kwshimfetchgz");
 	const result = run(fx);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(count(fx.counts.kwshimfetchgz), 1);
+	assert.equal(count(fx.counts.wget), 1);
+	assert.ok(fs.existsSync(path.join(fx.home, ".local", "bin", "fx")));
+	assert.match(result.stderr, /host artifact fetch failed; trying the guest download/);
+});
+
+test("first-use shim reports download failure when host and guest fetches fail", () => {
+	const fx = fixture("both-fail", ["kwshimfetchgz", "wget"], "kwshimfetchgz");
+	fs.writeFileSync(path.join(fx.bin, "wget"), `#!/bin/sh
+n=0
+[ -f "${fx.counts.wget}" ] && n=$(cat "${fx.counts.wget}")
+n=$((n + 1))
+echo "$n" > "${fx.counts.wget}"
+exit 1
+`);
+	fs.chmodSync(path.join(fx.bin, "wget"), 0o755);
+	const result = run(fx);
 	assert.equal(result.status, 127);
-	assert.ok(count(fx.counts.kwshimfetchgz) >= 1);
-	assert.equal(count(fx.counts.wget), 0);
+	assert.equal(count(fx.counts.kwshimfetchgz), 1);
+	assert.equal(count(fx.counts.wget), 1);
 	assert.match(result.stderr, /download failed: https:\/\/releases\.fx\.sh\//);
 });

@@ -55,7 +55,9 @@
 # The shell is the base's busybox (pipefail on any distro); the other
 # commands are the distro's: wget, else curl, for the downloads (Alpine has
 # busybox wget, Debian curl). A host can explicitly register kwshimfetchgz
-# to fetch and gzip-decompress the large gzip artifacts instead. The download
+# to fetch and gzip-decompress the large gzip artifacts instead; if that
+# accelerated fetch fails, the staged output is discarded and the normal
+# guest download is tried instead. The download
 # streams straight into its final directory (no copy in /tmp); free space is
 # checked first. One install at a time per tool (flock); an interrupted one
 # leaves nothing behind. Exit 127
@@ -338,14 +340,37 @@ trap 'exit 143' TERM
 fetch() {
 	if [ "$compression" = gz ] && command -v kwshimfetchgz >/dev/null 2>&1; then
 		# Explicit host acceleration: the host fetches and gzip-decompresses;
-		# unpack() reads the uncompressed tar stream. This is authoritative
-		# because partial output cannot be restarted.
+		# unpack() reads the uncompressed tar stream.
 		if [ -n "$top" ]; then
-			(kwshimfetchgz "$1" 2>/dev/null | unpack) &
+			(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null) &
 		else
-			(kwshimfetchgz "$1" 2>/dev/null | unpack > "$part") &
+			(kwshimfetchgz "$1" 2>/dev/null | unpack 2>/dev/null > "$part") &
 		fi
-	elif [ -n "$top" ]; then
+		pp=$!
+		wait $pp
+		rc=$?
+		pp=
+		if [ $rc != 0 ]; then
+			# A host can be offline, CORS-limited or unable to reach a mirror
+			# that the guest network reaches. The output is staged, so start
+			# the ordinary guest download from nothing rather than resuming
+			# partial output.
+			say "host artifact fetch failed; trying the guest download"
+			rm -rf "$part"
+			[ -z "$top" ] || mkdir "$part" || die "cannot create $part"
+			if [ -n "$top" ]; then
+				(get "$1" | unpack_compressed) &
+			else
+				(get "$1" | unpack_compressed > "$part") &
+			fi
+			pp=$!
+			wait $pp
+			rc=$?
+			pp=
+		fi
+		return
+	fi
+	if [ -n "$top" ]; then
 		(get "$1" | unpack_compressed) &
 	else
 		(get "$1" | unpack_compressed > "$part") &
