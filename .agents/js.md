@@ -258,7 +258,7 @@ parts that are easy to get wrong.
   synced before the first write of each generation); the image's size and
   mtime are the stamp. A CowDisk without a store can be in a snapshot only
   over a base with an identity (FileBase: path, size, mtime; HttpBase: URL,
-  size, ETag) and while unwritten unless `forkDisks` is set. A disk without these methods (a
+  size, ETag; HttpPartsBase: those of every part) and while unwritten unless `forkDisks` is set. A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
   content (`DistroDisk`), with the underlying disk's stamp, or the
@@ -612,8 +612,11 @@ parts that are easy to get wrong.
   `serveKernel()` too): `coreDevices` has the universal kinds,
   `js/node/devices.ts` and `js/web/devices.ts` add the platform ones. A
   `data` store the page cannot use gives a fresh in-memory disk with a
-  `notice`; nothing is cleared. An `http` spec with `readOnly` has no
-  overlay (`BaseDisk` over a strict `HttpBase`). The `distro` option
+  `notice`; nothing is cleared. An `http` spec names one `url`, or one
+  image split as ordered `parts` with their fixed `partSize` (the last
+  part may be shorter; `HttpPartsBase` concatenates them, fanning the
+  whole image's prefetch/background out over the parts). With `readOnly`
+  it has no overlay (`BaseDisk` over the strict base). The `distro` option
   crosses as one more spec (`WorkerBootSpec.distro`), made on the owner
   (`Platform.distroSpec`, so a relative URL resolves against the page);
   the worker's disk indices skip it. Inline `createKernel` builds specs the
@@ -2145,7 +2148,10 @@ parts that are easy to get wrong.
   Persistence in the browser, has its layout and rules;
   `test/opfs-disk.test.ts` tests it over an in-memory directory, `HttpBase` (read-only HTTP Range base in
   256 KiB chunks, kept in memory; `open()` fetches the first chunk, then
-  the `prefetch` below), `CowDisk` (a 4 KiB copy-on-write overlay
+  the `prefetch` below) or `HttpPartsBase` (one logical image in ordered
+  part files, each an `HttpBase`; every part is probed in parallel and
+  reads crossing a boundary become ranges inside the adjacent files),
+  `CowDisk` (a 4 KiB copy-on-write overlay
   over a base, in memory or in IndexedDB through `IdbStore` in
   `js/web/disk.ts`), `ZeroBase`, `SparseBase` and `BaseDisk` (a base read
   directly, read-only). `HttpBase` with `strict` refuses a range whose

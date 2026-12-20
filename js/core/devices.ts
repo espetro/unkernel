@@ -14,8 +14,9 @@
 // Only kinds somebody uses exist:
 //   disks  "file"  a disk image file (Node: FileDisk, or with snapshot an
 //                  in-memory overlay over it; the CLI's --disk, --data)
-//          "http"  an image served with HTTP Range support under an
-//                  overlay (in memory; in browsers saved in IndexedDB
+//          "http"  an image (one URL, or ordered fixed-size part files)
+//                  served with HTTP Range support under an overlay
+//                  (in memory; in browsers saved in IndexedDB
 //                  under `persist`; the CLI's --disk URL, openHttpDisk()),
 //                  or with readOnly read straight from the server (a
 //                  distro image)
@@ -31,7 +32,7 @@
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
-import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
+import { BaseDisk, CowDisk, F_RO, HttpBase, HttpPartsBase, type BlockDevice, type CowDiskStats, type DiskBase, type HttpBaseOptions } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
@@ -63,11 +64,9 @@ export interface FileDiskSpec extends SpecCommon {
 	sha256?: string;
 }
 
-/** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
-export interface HttpDiskSpec extends SpecCommon {
+/** Shared HTTP disk fields. */
+interface HttpDiskSpecCommon extends SpecCommon {
 	kind: "http";
-	/** An absolute URL (a relative one is resolved against the page before it crosses to a worker). */
-	url: string;
 	chunkSize?: number;
 	/** Browsers: keep the overlay in IndexedDB under this name (openHttpDisk's `name`); else it is in memory. */
 	persist?: string;
@@ -81,6 +80,38 @@ export interface HttpDiskSpec extends SpecCommon {
 	cacheTurns?: boolean;
 	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
 	sha256?: string;
+}
+
+/** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
+export type HttpDiskSpec = HttpDiskSpecCommon & (
+	| {
+		/** One image URL (a relative one is resolved against the page before it crosses to a worker). */
+		url: string;
+		parts?: never;
+		partSize?: never;
+	}
+	| {
+		url?: never;
+		/** One image split into ordered fixed-size files. */
+		parts: string[];
+		/** Bytes in every part but the last (which may be shorter). */
+		partSize: number;
+	}
+);
+
+/** Open the base image of an `{ kind: "http" }` spec, validating its one-file/split-file shape. */
+export function openHttpSpecBase(spec: HttpDiskSpec, opts: HttpBaseOptions = {}): Promise<DiskBase> {
+	if (spec.parts !== undefined) {
+		if (spec.url !== undefined) throw new Error('an "http" disk takes either url or parts + partSize, not both');
+		if (!Array.isArray(spec.parts) || !spec.parts.length || spec.parts.some((u) => typeof u !== "string" || !u.length))
+			throw new Error('an "http" disk parts list must be a non-empty array of URLs');
+		if (!Number.isSafeInteger(spec.partSize) || spec.partSize <= 0)
+			throw new Error(`an "http" disk with parts needs a positive integer partSize (${spec.partSize})`);
+		return HttpPartsBase.open(spec.parts, spec.partSize, opts);
+	}
+	if (spec.partSize !== undefined) throw new Error('an "http" disk partSize needs parts');
+	if (typeof spec.url !== "string" || !spec.url.length) throw new Error('an "http" disk needs url or parts + partSize');
+	return HttpBase.open(spec.url, opts);
 }
 
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
@@ -187,8 +218,8 @@ export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
 			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
-			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
-			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
+			if (spec.readOnly) return new BaseDisk(await openHttpSpecBase(spec, { ...opts, strict: true }));
+			return new CowDisk(await openHttpSpecBase(spec, opts), { log: ctx.log });
 		},
 	},
 	backends: {

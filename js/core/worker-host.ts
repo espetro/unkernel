@@ -65,7 +65,7 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 		throw new BootError("support", `createKernel({ worker: true }): disks[${objects.join("], disks[")}] ${objects.length > 1 ? "are BlockDevice objects, which" : "is a BlockDevice object, which"} cannot cross to the worker; ${SPEC_HINT}`);
 	const d = opts.distro;
 	if (d !== undefined && typeof d !== "string" && !(d instanceof URL) && !isDiskSpec(d))
-		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url })`);
+		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url } or a parts spec)`);
 	if (opts.net && !isNetSpec(opts.net))
 		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
@@ -81,10 +81,21 @@ function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], Arra
 			transfer.push(copy.buffer);
 			return { ...s, template: copy };
 		}
-		if (s.kind === "http" && !hasScheme(s.url)) {
-			const url = platform.absoluteUrl?.(s.url);
-			if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${s.url} for the worker`);
-			return { ...s, url };
+		if (s.kind === "http") {
+			if (s.parts) {
+				const parts = s.parts.map((part) => {
+					if (hasScheme(part)) return part;
+					const url = platform.absoluteUrl?.(part);
+					if (!url) throw new BootError("download", `cannot resolve the relative disk part URL ${part} for the worker`);
+					return url;
+				});
+				return { ...s, parts };
+			}
+			if (typeof s.url === "string" && !hasScheme(s.url)) {
+				const url = platform.absoluteUrl?.(s.url);
+				if (!url) throw new BootError("download", `cannot resolve the relative disk URL ${s.url} for the worker`);
+				return { ...s, url };
+			}
 		}
 		return { ...s };
 	});

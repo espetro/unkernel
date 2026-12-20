@@ -941,9 +941,10 @@ const vm = await createKernel({
 
 The kernel runs in a worker thread or Web Worker, with the same API. Disks
 and the network are given as specs, which the worker builds: `{ kind:
-"file", path }` on Node, `{ kind: "http", url }` and `{ kind: "data",
-template: "bundled" }` in browsers. Input and frames go through shared
-memory when it is available (`vm.transport` says). This mode is
+"file", path }` on Node, `{ kind: "http", url }` (or one image as `parts` +
+`partSize`) and `{ kind: "data", template: "bundled" }` in browsers. Input
+and frames go through shared memory when it is available (`vm.transport`
+says). This mode is
 experimental. An inline kernel runs on your thread, so a busy guest and
 your code take turns; a kernel in a worker runs in parallel with them. On
 Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later

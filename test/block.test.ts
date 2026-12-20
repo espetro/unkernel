@@ -14,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
+import { CowDisk, DirectBlocks, HttpBase, HttpPartsBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
 import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
@@ -1544,6 +1544,136 @@ test("HttpBase cacheTurns: a folded request that fails fails the read's own chun
 		await b.read(19 * CS, 4096);
 		await assert.rejects(async () => b.read(20 * CS, 2 * CS), /short range read|terminated|fetch failed/);
 		assert.deepEqual(s.ranges.at(-1), [20 * CS, 26 * CS]);
+	} finally {
+		await s.close();
+	}
+});
+
+// One logical HTTP image split into ordered files (#228): ranges crossing a
+// boundary read from the part files at their own offsets, never at the
+// logical image offset.
+async function partsServer(parts: Uint8Array[]) {
+	const ranges: Array<[number, number, number]> = [];   // part, start, end exclusive (local part offsets)
+	const server = http.createServer((req, res) => {
+		const u = new URL(req.url ?? "/", "http://x");
+		const part = Number(/^\/p(\d+)$/.exec(u.pathname)?.[1]);
+		const img = parts[part];
+		const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+		if (!img) { res.writeHead(404); res.end(); return; }
+		if (!m) {
+			res.writeHead(200, { "content-length": img.length, etag: `"p${part}"` });
+			res.end(img);
+			return;
+		}
+		const start = Number(m[1]), end = Math.min(img.length - 1, Number(m[2]));
+		ranges.push([part, start, end + 1]);
+		res.writeHead(206, { "content-range": `bytes ${start}-${end}/${img.length}`, "content-length": end - start + 1, etag: `"p${part}"` });
+		res.end(img.subarray(start, end + 1));
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+	return {
+		ranges,
+		urls: parts.map((_, i) => `${base}/p${i}`),
+		close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
+	};
+}
+
+function byteImage(size: number): Uint8Array {
+	const out = new Uint8Array(size);
+	for (let i = 0; i < size; i++) out[i] = (i * 31 + 7) & 0xff;
+	return out;
+}
+
+test("HttpPartsBase: ordered files read as one image across part boundaries", async () => {
+	const partSize = 100003;   // deliberately not a multiple of the 16 KiB HTTP chunk size
+	const lens = [partSize, partSize, 17001];
+	const img = byteImage(lens.reduce((a, b) => a + b, 0));
+	const parts = lens.map((len, i) => img.subarray(i * partSize, i * partSize + len));
+	const s = await partsServer(parts);
+	try {
+		const b = await HttpPartsBase.open(s.urls, partSize, { chunkSize: 16 * KiB, prefetch: false, readAhead: false, strict: true });
+		assert.equal(b.size, img.length);
+		for (const url of s.urls) assert.ok(b.identity.includes(url), b.identity);
+		assert.equal(b.stats.requests, 3, "one probe per part");
+		for (const [off, len] of [
+			[0, 1000],
+			[partSize - 1000, 3000],       // parts 0 and 1
+			[2 * partSize - 17, 5000],     // parts 1 and 2
+			[partSize + 17000, 3000],
+			[img.length - 1000, 1000],
+		] as const) {
+			assert.deepEqual(await b.read(off, len), img.subarray(off, off + len), `bytes at ${off}`);
+		}
+		assert.ok(s.ranges.some(([part, start]) => part === 0 && start === 6 * 16 * KiB), `part-local ranges: ${JSON.stringify(s.ranges)}`);
+		assert.ok(s.ranges.every(([part, start, end]) => start >= 0 && end <= parts[part]!.length), "no logical image offset is sent to a part");
+		await assert.rejects(async () => b.read(img.length - 1, 2), RangeError);
+		await assert.rejects(HttpPartsBase.open(s.urls, partSize + 1, { prefetch: false }), /not partSize/);
+	} finally {
+		await s.close();
+	}
+});
+
+function writeDistroHeader(img: Uint8Array, size: number, prefetch: number, background: number): void {
+	img.fill(0, 0, 136);
+	for (let i = 0; i < 8; i++) img[i] = "KWDISTRO".charCodeAt(i);
+	const dv = new DataView(img.buffer, img.byteOffset);
+	dv.setUint32(8, 1, true);
+	dv.setUint32(12, 136, true);
+	dv.setBigUint64(16, BigInt(size), true);
+	dv.setBigUint64(24, BigInt(prefetch), true);
+	dv.setBigUint64(128, BigInt(background), true);
+}
+
+test("HttpPartsBase: the whole image's distro prefetch and background fan out over the parts", async () => {
+	const cs = 4096, partSize = 10 * cs, tail = 5 * cs;
+	const size = 2 * partSize + tail, prefetch = partSize + cs, background = 2 * partSize + cs;
+	const img = byteImage(size);
+	writeDistroHeader(img, size, prefetch, background);
+	const parts = [img.subarray(0, partSize), img.subarray(partSize, 2 * partSize), img.subarray(2 * partSize)];
+	const s = await partsServer(parts);
+	try {
+		const b = await HttpPartsBase.open(s.urls, partSize, { chunkSize: cs, readAhead: false });
+		assert.equal(b.header?.prefetch, prefetch);
+		assert.equal(b.header?.background, background);
+		const settle = async (state: () => string) => {
+			for (let i = 0; i < 200 && !["done", "failed", "skipped"].includes(state()); i++) await new Promise((r) => setTimeout(r, 5));
+		};
+		await settle(() => b.stats.prefetchState);
+		assert.equal(b.stats.prefetchState, "done");
+		assert.equal(b.stats.prefetch, prefetch);
+		assert.equal(b.stats.backgroundState, "waiting");
+		// A read inside the warm set starts the background tier.
+		assert.deepEqual(await b.read(prefetch + cs, cs), img.subarray(prefetch + cs, prefetch + 2 * cs));
+		await settle(() => b.stats.backgroundState);
+		assert.equal(b.stats.backgroundState, "done");
+		assert.equal(b.stats.background, background);
+		const lazy = b.stats.lazyRequests;
+		for (let off = 0; off < background; off += cs) assert.deepEqual(await b.read(off, cs), img.subarray(off, off + cs));
+		assert.equal(b.stats.lazyRequests, lazy, "the whole warm set is already present");
+	} finally {
+		await s.close();
+	}
+});
+
+test("http disk specs reject ambiguous or incomplete parts shapes", async () => {
+	const spec = (extra: object) => ({ kind: "http", ...extra }) as DiskSpec;
+	await assert.rejects(buildDisks([spec({ url: "http://x/img", parts: ["http://x/p0"], partSize: 1 })], coreDevices, diskCtx()), /either url or parts/);
+	await assert.rejects(buildDisks([spec({ parts: [], partSize: 1 })], coreDevices, diskCtx()), /non-empty array/);
+	await assert.rejects(buildDisks([spec({ parts: ["http://x/p0"] })], coreDevices, diskCtx()), /partSize/);
+	await assert.rejects(buildDisks([spec({ partSize: 1 })], coreDevices, diskCtx()), /partSize needs parts/);
+});
+
+test("openDisks: a split http image can be the distro", async () => {
+	const partSize = 32768;
+	const img = diskImage(2 * partSize, 0, true);
+	const s = await partsServer([img.subarray(0, partSize), img.subarray(partSize)]);
+	try {
+		const spec = { kind: "http", parts: s.urls, partSize, readOnly: true, chunkSize: 4096, prefetch: false } as DiskSpec;
+		const { distro } = await openDisks(spec, [], coreDevices, diskCtx());
+		assert.equal(distro?.owned, true);
+		assert.equal(distro?.disk.info.fs, "ext4");
+		assert.equal(distro?.disk.info.size, img.length);
 	} finally {
 		await s.close();
 	}

@@ -1434,22 +1434,37 @@ export class HttpBase implements DiskBase {
 		// A body of another length than its Content-Range is not kept (read again lazily).
 		if (head.length === Math.min(chunkSize, b.size)) b.#put(0, head);
 		b.header = readDistroHeader(head, b.size);
-		const n = prefetch === false ? 0 : Math.min(b.size, Math.max(0, prefetch ?? b.header?.prefetch ?? 0));
-		const boot = n > 0 ? b.#prefetch(n, validator) : Promise.resolve();
-		const bg = background === false || (prefetch === false && background === undefined) ? 0
-			: Math.min(b.size, Math.max(0, background ?? b.header?.background ?? 0));
-		if (bg > n) void b.#background(n, bg, validator, boot);
+		b.startPrefetch(prefetch, background);
 		return b;
+	}
+
+	/**
+	 * Start the boot prefetch and background tier. open() calls this once
+	 * after the distro header is known; HttpPartsBase calls it on each part
+	 * with that part's piece of the whole image's intervals.
+	 */
+	startPrefetch(prefetch?: number | false, background?: number | false): void {
+		const validator = this.validator ?? this.#seen;
+		const n = prefetch === false ? 0 : Math.min(this.size, Math.max(0, prefetch ?? this.header?.prefetch ?? 0));
+		const boot = n > 0 ? this.#prefetch(n, validator) : Promise.resolve();
+		const bg = background === false || (prefetch === false && background === undefined) ? 0
+			: Math.min(this.size, Math.max(0, background ?? this.header?.background ?? 0));
+		if (bg > n) void this.#background(n, bg, validator, boot);
+	}
+
+	/** A read in the background tier started it (HttpPartsBase starts it across every part). */
+	startBackground(): void {
+		const w = this.#warm;
+		if (!w) return;
+		this.#warm = null;
+		w.go();
 	}
 
 	read(off: number, len: number): MaybePromise<Uint8Array> {
 		const cs = this.chunkSize;
 		const c0 = Math.floor(off / cs), c1 = Math.floor((off + len - 1) / cs);
 		const w = this.#warm;
-		if (w && c1 >= w.c0 && c0 < w.c1) {
-			this.#warm = null;
-			w.go();
-		}
+		if (w && c1 >= w.c0 && c0 < w.c1) this.startBackground();
 		const waits: Promise<void>[] = [];
 		const runs: [number, number][] = [];
 		let runStart = -1, miss = -1;
@@ -1840,6 +1855,122 @@ export class HttpBase implements DiskBase {
 			release();
 			for (const c of [...settle.keys()]) done(c);
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// One logical HTTP image split into ordered files.
+
+/** Merge per-part prefetch/background states. */
+const mergeState = <T extends string>(states: T[], priority: readonly T[]): T => {
+	for (const state of priority) if (states.includes(state)) return state;
+	return priority.at(-1)!;
+};
+
+/**
+ * One logical read-only image split into ordered fixed-size files
+ * (`HttpDiskSpec.parts`). Each part is an independent `HttpBase` opened at
+ * once, so its lazy ranges, cache turns, read-ahead and validators are the
+ * single-URL implementation's; this class only concatenates logical byte
+ * ranges and starts each part's piece of the whole image prefetch. Opening
+ * probes every part in parallel: their sizes and validators are then known
+ * before an overlay or snapshot trusts the identity.
+ */
+export class HttpPartsBase implements DiskBase {
+	readonly urls: readonly string[];
+	readonly partSize: number;
+	readonly size: number;
+	readonly identity: string;
+	/** The distro header of the whole image, read from the first part. */
+	readonly header: DistroHeader | null;
+	#parts: readonly HttpBase[];
+	#warmFrom = 0;
+	#warmTo = 0;
+	#backgroundTarget = 0;
+
+	private constructor(urls: readonly string[], partSize: number, parts: readonly HttpBase[]) {
+		this.urls = [...urls];
+		this.partSize = partSize;
+		this.#parts = [...parts];
+		this.size = partSize * (parts.length - 1) + parts.at(-1)!.size;
+		this.identity = parts.map((p) => p.identity).join(" ");
+		this.header = readDistroHeader(parts[0]!.chunks.get(0) ?? new Uint8Array(), this.size);
+	}
+
+	/** Open and validate every part. All but the last must be exactly `partSize`; the last is shorter or exactly that size. */
+	static async open(urls: readonly string[], partSize: number, opts: HttpBaseOptions = {}): Promise<HttpPartsBase> {
+		if (!urls.length || urls.some((u) => typeof u !== "string" || !u.length)) throw new Error("http parts: need a non-empty ordered list of URLs");
+		if (!Number.isSafeInteger(partSize) || partSize <= 0) throw new Error(`http parts: partSize must be a positive integer (${partSize})`);
+		// Warmth is started below, when the whole image's size and distro header are known.
+		const partOpts = { ...opts, prefetch: false as const, background: false as const };
+		const parts = await Promise.all(urls.map((url) => HttpBase.open(url, partOpts)));
+		for (let i = 0; i < parts.length - 1; i++) {
+			if (parts[i]!.size !== partSize) throw new Error(`${urls[i]}: part ${i} is ${parts[i]!.size} bytes, not partSize ${partSize}`);
+		}
+		const last = parts.at(-1)!;
+		if (!last.size || last.size > partSize) throw new Error(`${urls.at(-1)}: the last part is ${last.size} bytes, outside 1..partSize ${partSize}`);
+		const total = partSize * (parts.length - 1) + last.size;
+		if (!Number.isSafeInteger(total)) throw new Error(`http parts: the image size is not a safe integer (${total})`);
+		const out = new HttpPartsBase(urls, partSize, parts);
+
+		// Fan the whole image's prefetch/background intervals out over the parts.
+		// Both start at byte zero, so each part's piece starts at its own byte zero.
+		const header = out.header;
+		const prefetchN = opts.prefetch === false ? 0 : Math.min(out.size, Math.max(0, opts.prefetch ?? header?.prefetch ?? 0));
+		const backgroundN = opts.background === false || (opts.prefetch === false && opts.background === undefined) ? 0
+			: Math.min(out.size, Math.max(0, opts.background ?? header?.background ?? 0));
+		out.#warmFrom = prefetchN;
+		out.#warmTo = backgroundN;
+		out.#backgroundTarget = backgroundN;
+		for (let i = 0; i < parts.length; i++) {
+			const base = i * partSize, size = parts[i]!.size;
+			const pre = Math.max(0, Math.min(size, prefetchN - base));
+			const bg = Math.max(0, Math.min(size, backgroundN - base));
+			if (pre || bg) parts[i]!.startPrefetch(pre, bg);
+		}
+		return out;
+	}
+
+	/** Aggregate part counters. The prefetch target sums because it starts at byte zero; background remains the whole image's end. */
+	get stats(): HttpBaseStats {
+		const all = this.#parts.map((p) => p.stats);
+		const sum = (k: "requests" | "bytes" | "lazyRequests" | "prefetch" | "prefetchBytes" | "backgroundBytes" | "aheadRequests" | "aheadBytes") => all.reduce((n, s) => n + s[k], 0);
+		return {
+			requests: sum("requests"), bytes: sum("bytes"), lazyRequests: sum("lazyRequests"),
+			prefetch: sum("prefetch"), prefetchBytes: sum("prefetchBytes"),
+			prefetchState: mergeState(all.map((s) => s.prefetchState), ["running", "failed", "done", "none"]),
+			background: this.#backgroundTarget, backgroundBytes: sum("backgroundBytes"),
+			backgroundState: mergeState(all.map((s) => s.backgroundState), ["running", "waiting", "failed", "done", "skipped", "none"]),
+			aheadRequests: sum("aheadRequests"), aheadBytes: sum("aheadBytes"),
+		};
+	}
+
+	read(off: number, len: number): MaybePromise<Uint8Array> {
+		if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0 || off + len > this.size)
+			throw new RangeError(`read ${off}..${off + len} outside the ${this.size}-byte image`);
+		if (this.#warmTo > this.#warmFrom && off < this.#warmTo && off + len > this.#warmFrom) {
+			this.#warmTo = 0;
+			for (const part of this.#parts) part.startBackground();
+		}
+		const out = new Uint8Array(len);
+		const waits: Promise<void>[] = [];
+		for (let pos = off, end = off + len, at = 0; pos < end;) {
+			const i = Math.min(Math.floor(pos / this.partSize), this.#parts.length - 1);
+			const local = pos - i * this.partSize;
+			const n = Math.min(end - pos, this.#parts[i]!.size - local);
+			const r = this.#parts[i]!.read(local, n);
+			const target = at;
+			const put = (buf: Uint8Array) => {
+				if (buf.length !== n) throw new Error(`${this.urls[i]}: read ${buf.length} bytes, expected ${n}`);
+				out.set(buf, target);
+			};
+			if (r instanceof Promise) waits.push(r.then(put));
+			else put(r);
+			pos += n;
+			at += n;
+		}
+		if (!waits.length) return out;
+		return Promise.all(waits).then(() => out);
 	}
 }
 
