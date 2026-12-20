@@ -31,6 +31,8 @@ Audit at live `develop` `17048a65` (2026-12-20): every commit subject unique to 
 
 Rows that still use the older generic wording "later branch follow-ups may still be fork-only" should be read against this audit before assuming work is missing.
 
+Architectural sequencing note for the remaining overlay gap (2026-12-20): do not cherry-pick upstream #128 blindly into `develop`. A scratch application of `00fc8eba` conflicts in `README.md`, `js/core/kernel.ts`, `js/core/snapshot.ts`, `js/node/devices.ts` and `test/block.test.ts`; the trivial conflicts hide the real design work. The ordered integration should be: (1) merge upstream #128's CowDisk overlay capture/seal/load and boot-time all-or-nothing restore semantics while preserving `develop`'s detachable pipe/session, snapshot-aware vsock-service and file-generation disk behavior; (2) port PR #14's `151d3cff` overlay streaming so version-2 overlays encode/decode as bounded ordered parts rather than contiguous copies; (3) port the overlay-aware structural digest already present in PR #21 (`b2d60f28`) so header/input/memory **and** ordered overlay logical bytes are integrity-bound; (4) port PR #62's `8f9aecf2` forked-overlay chunk-store representation, then revalidate compression, parallel chunk I/O, checkpoint/GC, worker transfer, malformed input and exact multi-restore independence. Integration is incomplete if chunk snapshots or provenance verification silently drop overlay state.
+
 ## 2. Fork PRs ready for owner review
 
 Recommended first upstream submission order, balancing exact upstream-issue fit, review size, business/ecosystem ROI, and regression risk:
