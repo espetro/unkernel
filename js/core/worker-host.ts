@@ -30,7 +30,7 @@ import { SerialHost, serialPorts, type SerialOption } from "./serial.ts";
 import { BluetoothHost, type BluetoothOption } from "./bluetooth.ts";
 import { UsbRemote, usbPorts, usbTransfer, type UsbOption } from "./usb.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
-import { fetchOver } from "./http.ts";
+import { fetchOver, type FetchOverResponse } from "./http.ts";
 import { CommandTable, type HostCommand, type parseCommands } from "./commands.ts";
 import { MountTable, type FsSource, type Mount, type MountOptions, type parseMounts } from "./mounts.ts";
 import type { GlHost } from "./gl.ts";
@@ -946,7 +946,7 @@ export class WorkerKernel implements KernelHandle {
 	}
 
 	/** HTTP/1.1 to a server on the guest's loopback, as inline (http.ts over connect()). */
-	fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	fetch(input: string | URL | Request, init?: RequestInit): Promise<FetchOverResponse> {
 		return fetchOver((port, o) => this.connect(port, o), input, init);
 	}
 

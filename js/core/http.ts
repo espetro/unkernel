@@ -125,7 +125,16 @@ export class Input {
 export interface Head {
 	status: number;
 	statusText: string;
+	/** Header names lowercased, values without outer whitespace. */
 	headers: Array<[string, string]>;
+	/** The same header lines with their received name casing. */
+	rawHeaders: Array<[string, string]>;
+}
+
+/** A guest fetch Response. Browser Response objects filter forbidden response headers such as Set-Cookie, so the parsed header pairs are exposed beside it. */
+export interface FetchOverResponse extends Response {
+	/** Response header name/value pairs as received (after the last interim response), including headers the platform Response filtered. */
+	readonly rawHeaders: readonly [string, string][];
 }
 
 /** One response head: status line and header lines. */
@@ -139,7 +148,7 @@ export async function readHead(input: Input): Promise<Head> {
 	if (!m) throw malformed(`status line ${JSON.stringify(line.slice(0, 80))}`);
 	const status = Number(m[1]);
 	const reason = m[2] ?? "";
-	const head: Head = { status, statusText: REASON.test(reason) ? reason : "", headers: [] };
+	const head: Head = { status, statusText: REASON.test(reason) ? reason : "", headers: [], rawHeaders: [] };
 	for (;;) {
 		line = await input.readLine(left());
 		if (line === null) throw new TypeError("fetchOver: the connection closed inside the response headers");
@@ -147,7 +156,9 @@ export async function readHead(input: Input): Promise<Head> {
 		const colon = line.indexOf(":");
 		const name = colon > 0 ? line.slice(0, colon) : "";
 		if (!TOKEN.test(name)) throw malformed(`header line ${JSON.stringify(line.slice(0, 80))}`);
-		head.headers.push([name.toLowerCase(), line.slice(colon + 1).replace(/^[\t ]+|[\t ]+$/g, "")]);
+		const value = line.slice(colon + 1).replace(/^[\t ]+|[\t ]+$/g, "");
+		head.rawHeaders.push([name, value]);
+		head.headers.push([name.toLowerCase(), value]);
 	}
 }
 
@@ -179,6 +190,14 @@ function signalReason(signal: AbortSignal): unknown {
 	return signal.reason ?? new DOMException("This operation was aborted", "AbortError");
 }
 
+function rawResponse(response: Response, head: Head): FetchOverResponse {
+	Object.defineProperty(response, "rawHeaders", {
+		value: head.rawHeaders.map(([name, value]) => [name, value] as [string, string]),
+		enumerable: true,
+	});
+	return response as FetchOverResponse;
+}
+
 /**
  * Fetch from a server in the guest: always connects to the guest's
  * 127.0.0.1:<port>, the URL's port (default 80). Only http: URLs. The
@@ -186,10 +205,16 @@ function signalReason(signal: AbortSignal): unknown {
  * Request's own body is read in full first and sent with Content-Length,
  * a ReadableStream (or other streaming) `init.body` is sent chunked.
  * Redirects are returned, not followed. Rejects 101 Switching Protocols.
+ * Headers passed as `init.headers` are sent as given, apart from the
+ * framing/hop-by-hop headers this client owns, even when a browser Request
+ * would filter them; the returned rawHeaders preserve response headers a
+ * browser Response filters. A pre-constructed Request's already filtered
+ * headers cannot be recovered.
  */
-export async function fetchOver(connect: GuestConnect, input: string | URL | Request, init?: RequestInit): Promise<Response> {
+export async function fetchOver(connect: GuestConnect, input: string | URL | Request, init?: RequestInit): Promise<FetchOverResponse> {
 	const streaming = init?.body != null && !knownLength(init.body);
 	const req = new Request(input, streaming && !("duplex" in init!) ? ({ ...init, duplex: "half" } as RequestInit) : init);
+	const initHeaders = init?.headers == null ? null : new Headers(init.headers);
 	const url = new URL(req.url);
 	if (url.protocol !== "http:") throw new TypeError(`fetchOver: only http: URLs are supported, not ${url.protocol}`);
 	const port = url.port ? Number(url.port) : 80;
@@ -211,12 +236,18 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
 		if (bytes.length || init?.body != null || req.body) bodyBytes = bytes;
 	}
 
-	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${req.headers.get("host") ?? url.host}\r\n`;
-	for (const [name, value] of req.headers) {
+	const requestHeaders = new Map<string, string>();
+	for (const [name, value] of req.headers) requestHeaders.set(name, value);
+	// Browsers filter forbidden request headers out of Request, but this
+	// request goes to the guest rather than the network. init.headers are
+	// the caller's own input, so recover them before writing the wire head.
+	if (initHeaders) for (const [name, value] of initHeaders) requestHeaders.set(name, value);
+	let head = `${method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${requestHeaders.get("host") ?? url.host}\r\n`;
+	for (const [name, value] of requestHeaders) {
 		if (name === "host" || SKIP_REQUEST.has(name)) continue;
 		head += `${name}: ${value}\r\n`;
 	}
-	if (!req.headers.has("accept-encoding")) head += "Accept-Encoding: identity\r\n";
+	if (!requestHeaders.has("accept-encoding")) head += "Accept-Encoding: identity\r\n";
 	if (bodyStream) head += "Transfer-Encoding: chunked\r\n";
 	else if (bodyBytes) head += `Content-Length: ${bodyBytes.length}\r\n`;
 	else if (method === "POST" || method === "PUT" || method === "PATCH") head += "Content-Length: 0\r\n";
@@ -337,7 +368,7 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
 
 	if (body.kind === "none") {
 		finish();
-		return new Response(null, { status: res.status, statusText: res.statusText, headers });
+		return rawResponse(new Response(null, { status: res.status, statusText: res.statusText, headers }), res);
 	}
 
 	let left = body.kind === "length" ? body.length : 0;
@@ -418,5 +449,5 @@ export async function fetchOver(connect: GuestConnect, input: string | URL | Req
 		},
 	}, { highWaterMark: 0 });
 
-	return new Response(stream, { status: res.status, statusText: res.statusText, headers });
+	return rawResponse(new Response(stream, { status: res.status, statusText: res.statusText, headers }), res);
 }

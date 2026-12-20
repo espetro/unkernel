@@ -226,6 +226,7 @@ test("no body for HEAD, 204 and 304; 205 too", async () => {
 		assert.equal(res.status, status);
 		assert.equal(res.body, null);
 		assert.equal(res.headers.get("etag"), '"x"');
+		assert.ok(res.rawHeaders.some(([name, value]) => name === "ETag" && value === '"x"'));
 		assert.equal(await res.text(), "");
 		await tick();
 		assert.notEqual(f.conns[0]!.hostEnd, undefined);
@@ -253,6 +254,66 @@ test("repeated headers are kept", async () => {
 	const res = await fetchOver(f.connect, "http://localhost:8000/");
 	assert.deepEqual(res.headers.getSetCookie(), ["a=1", "b=2; Path=/"]);
 	assert.equal(res.headers.get("vary"), "Accept, Origin");
+});
+
+test("browser-filtered init headers are sent from the caller's input", async () => {
+	const NativeRequest = Request;
+	class FilteredRequest extends NativeRequest {
+		constructor(input: RequestInfo | URL, init?: RequestInit) {
+			if (!init?.headers) super(input, init);
+			else {
+				const headers = new Headers(init.headers);
+				headers.delete("cookie");
+				super(input, { ...init, headers });
+			}
+		}
+	}
+	globalThis.Request = FilteredRequest as unknown as typeof Request;
+	try {
+		assert.equal(new Request("http://localhost:8000/", { headers: { cookie: "a=1" } }).headers.get("cookie"), null, "the browser-filter simulation");
+		const forms: HeadersInit[] = [
+			{ cookie: "a=1", "x-plain": "yes" },
+			[["cookie", "a=1"], ["x-plain", "yes"]],
+			new Headers({ cookie: "a=1", "x-plain": "yes" }),
+		];
+		for (const headers of forms) {
+			const f = fake(respond("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+			const res = await fetchOver(f.connect, "http://localhost:8000/", { headers });
+			assert.equal(await res.text(), "");
+			assert.match(f.conns[0]!.text, /\r\ncookie: a=1\r\n/i);
+			assert.match(f.conns[0]!.text, /\r\nx-plain: yes\r\n/i);
+		}
+	} finally {
+		globalThis.Request = NativeRequest;
+	}
+});
+
+test("rawHeaders preserves response headers a browser Response filters", async () => {
+	const NativeResponse = Response;
+	class FilteredResponse extends NativeResponse {
+		constructor(body?: BodyInit | null, init?: ResponseInit) {
+			const headers = new Headers(init?.headers);
+			headers.delete("set-cookie");
+			super(body, { ...init, headers });
+		}
+	}
+	globalThis.Response = FilteredResponse as unknown as typeof Response;
+	try {
+		const f = fake(respond("HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nset-cookie: pref=dark\r\nX-Other: kept\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"));
+		const res = await fetchOver(f.connect, "http://localhost:8000/");
+		assert.equal(res.headers.get("set-cookie"), null, "the browser-filter simulation");
+		assert.equal(res.headers.get("x-other"), "kept");
+		assert.deepEqual(res.rawHeaders, [
+			["Set-Cookie", "sid=abc; Path=/"],
+			["set-cookie", "pref=dark"],
+			["X-Other", "kept"],
+			["Connection", "close"],
+			["Content-Length", "2"],
+		]);
+		assert.equal(await res.text(), "ok");
+	} finally {
+		globalThis.Response = NativeResponse;
+	}
 });
 
 test("hop-by-hop headers are dropped, content-encoding kept", async () => {

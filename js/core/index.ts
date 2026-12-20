@@ -100,7 +100,7 @@ export type { AttachOptions, ConnectOptions, ExecOptions, ExecResult, GuestSocke
 export { GuestFileError, readGuestFile, readGuestFileStream, writeGuestFile, writeGuestFileStream } from "./guest-files.ts";
 export type { GuestFileByteSource, GuestFileChunkSink, GuestFileExecutor, GuestFileReadOptions, GuestFileSpawner, GuestFileStreamReadOptions, GuestFileStreamWriteOptions, GuestFileWriteOptions } from "./guest-files.ts";
 export { HTTP_MAX_HEADER_BYTES, fetchOver } from "./http.ts";
-export type { ByteDuplex, GuestConnect } from "./http.ts";
+export type { ByteDuplex, FetchOverResponse, GuestConnect } from "./http.ts";
 export { GuestWebSocketCompat, guestWebSocketConstructor } from "./ws.ts";
 export type { GuestWebSocketBinaryType, GuestWebSocketCompatConstructor, GuestWebSocketSendData, WebSocketClose } from "./ws.ts";
 export { FS_DEFAULT_OWNER, FsError } from "./fs.ts";
