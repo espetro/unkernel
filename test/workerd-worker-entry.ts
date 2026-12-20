@@ -7,6 +7,7 @@
 // @ts-expect-error workerd resolves this statically declared wasm module; esbuild leaves it external.
 import kernelModule from "./unkernel.wasm";
 import { createKernelOn } from "../js/core/create-kernel.ts";
+import { decodeSnapshot, encodeSnapshot } from "../js/core/snapshot.ts";
 import type { Platform } from "../js/core/instance.ts";
 
 const platform: Platform = {
@@ -68,6 +69,39 @@ export default {
 				const commandMs = await waitFor("single-42", 15000);
 				const result = { ok: true, mode: "single", ms: Date.now() - started, commandMs, stats: stats(vm), tail: output.slice(-200) };
 				await vm.stop().catch(() => {});
+				return Response.json(result);
+			}
+			if (path === "/snapshot") {
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, log: () => {} });
+				watch(vm);
+				const started = Date.now();
+				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
+				const readyMs = await waitFor("ready-42", 15000);
+				const snapshotStarted = Date.now();
+				const encoded = encodeSnapshot(await vm.snapshot());
+				const snap = decodeSnapshot(encoded);
+				const snapshotMs = Date.now() - snapshotStarted;
+				await vm.stop().catch(() => {});
+				const restoreStarted = Date.now();
+				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: snap, log: () => {} });
+				watch(restoredVm);
+				const restoreCreateMs = Date.now() - restoreStarted;
+				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
+				const restoredCommandMs = await waitFor("restored-42", 15000);
+				const result = {
+					ok: true,
+					mode: "snapshot",
+					ms: Date.now() - started,
+					readyMs,
+					snapshotMs,
+					restoreCreateMs,
+					restoredCommandMs,
+					snapshotEncodedBytes: encoded.byteLength,
+					exactState: output.includes("snap-42"),
+					stats: stats(restoredVm),
+					tail: output.slice(-300),
+				};
+				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
 			}
 			if (!vmPromise) {
