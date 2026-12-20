@@ -265,11 +265,11 @@ try {
 	try {
 		console.error(`cross-snapshot: saving on ${crossSnapshotServer.port}`);
 		crossSnapshotSave = await getJson(crossSnapshotServer.port, "/snapshot-save", 20_000);
-		console.error(`cross-snapshot: snapshot ${crossSnapshotSave.snapshotMs} ms; restoring in a later invocation`);
+		console.error(`cross-snapshot: snapshot ${crossSnapshotSave.snapshotMs} ms, deflate ${crossSnapshotSave.compressionMs} ms to ${crossSnapshotSave.snapshotCompressedBytes}/${crossSnapshotSave.snapshotEncodedBytes} bytes; restoring in a later invocation`);
 		crossSnapshotRestore = await getJson(crossSnapshotServer.port, "/snapshot-restore", 20_000);
 		console.error(`cross-snapshot: restore command ${crossSnapshotRestore.restoredCommandMs} ms`);
 		if (crossSnapshotRestore.exactState !== true) throw new Error(`cross-invocation snapshot/restore missed exact file state: ${JSON.stringify(crossSnapshotRestore)}`);
-		if (!(crossSnapshotSave.snapshotMs > 0) || !(crossSnapshotRestore.restoredCommandMs > 0) || !(crossSnapshotSave.snapshotEncodedBytes > 0)) {
+		if (!(crossSnapshotSave.snapshotMs > 0) || !(crossSnapshotSave.compressionMs >= 0) || !(crossSnapshotRestore.decompressionMs >= 0) || !(crossSnapshotRestore.restoredCommandMs > 0) || !(crossSnapshotSave.snapshotEncodedBytes > 0) || !(crossSnapshotSave.snapshotCompressedBytes > 0) || crossSnapshotSave.snapshotCompressedBytes >= crossSnapshotSave.snapshotEncodedBytes) {
 			throw new Error(`cross-invocation snapshot/restore missed positive measurements: ${JSON.stringify({ save: crossSnapshotSave, restore: crossSnapshotRestore })}`);
 		}
 		if (crossSnapshotRestore.stats?.jit?.enabled !== false || crossSnapshotRestore.stats?.jit?.compiled !== 0 || crossSnapshotRestore.stats?.jit?.failed !== 0) {
@@ -380,6 +380,9 @@ try {
 			},
 			crossInvocationSnapshotRestore: {
 				snapshotMs: crossSnapshotSave.snapshotMs,
+				compressionMs: crossSnapshotSave.compressionMs,
+				compressedBytes: crossSnapshotSave.snapshotCompressedBytes,
+				decompressionMs: crossSnapshotRestore.decompressionMs,
 				restoreCreateMs: crossSnapshotRestore.restoreCreateMs,
 				restoredCommandMs: crossSnapshotRestore.restoredCommandMs,
 				encodedBytes: crossSnapshotSave.snapshotEncodedBytes,
@@ -405,7 +408,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only encoded snapshot bytes in the worker global as a test transport, ends the first invocation, creates a new VM from those bytes in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
