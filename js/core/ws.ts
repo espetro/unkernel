@@ -124,6 +124,14 @@ function closePayload(code: number | undefined, reason: string): Uint8Array {
 	return out;
 }
 
+/** Validate and normalize the constructor's or websocketOver()'s subprotocol list. */
+function checkProtocols(input: string | string[] | undefined, what = "websocketOver"): string[] {
+	const protocols = input === undefined ? [] : typeof input === "string" ? [input] : [...input];
+	for (const p of protocols) if (!TOKEN.test(p)) throw new SyntaxError(`${what}: invalid subprotocol ${JSON.stringify(p)}`);
+	if (new Set(protocols).size !== protocols.length) throw new SyntaxError(`${what}: a subprotocol is offered twice`);
+	return protocols;
+}
+
 /**
  * Open a WebSocket to a server in the guest: always the guest's
  * 127.0.0.1:<port>, the URL's port (default 80). ws: or http: URLs (wss:
@@ -136,9 +144,7 @@ export async function websocketOver(connect: GuestConnect, input: string | URL, 
 	if (url.protocol !== "ws:" && url.protocol !== "http:") throw new TypeError(`websocketOver: only ws: and http: URLs are supported, not ${url.protocol}`);
 	if (url.hash) url.hash = "";
 	const port = url.port ? Number(url.port) : 80;
-	const protocols = opts.protocols === undefined ? [] : typeof opts.protocols === "string" ? [opts.protocols] : [...opts.protocols];
-	for (const p of protocols) if (!TOKEN.test(p)) throw new SyntaxError(`websocketOver: invalid subprotocol ${JSON.stringify(p)}`);
-	if (new Set(protocols).size !== protocols.length) throw new SyntaxError("websocketOver: a subprotocol is offered twice");
+	const protocols = checkProtocols(opts.protocols);
 	const maxMessage = opts.maxMessage ?? 64 * 1024 * 1024;
 	const closeTimeout = opts.closeTimeout ?? 5000;
 	const signal = opts.signal;
@@ -343,4 +349,217 @@ export async function websocketOver(connect: GuestConnect, input: string | URL, 
 		},
 	};
 	return ws;
+}
+
+// ---------------------------------------------------------------------------
+// Browser-shaped facade
+
+/** Data a browser-shaped guest WebSocket sends. */
+export type GuestWebSocketSendData = string | ArrayBuffer | ArrayBufferView | Blob;
+/** binaryType, as by browsers: binary messages are Blobs unless "arraybuffer". */
+export type GuestWebSocketBinaryType = "blob" | "arraybuffer";
+
+function messageEvent(data: string | Blob | ArrayBuffer): MessageEvent {
+	if (typeof MessageEvent === "function") return new MessageEvent("message", { data });
+	const e = new Event("message") as MessageEvent;
+	Object.defineProperty(e, "data", { value: data });
+	return e;
+}
+
+function closeEvent(c: WebSocketClose): CloseEvent {
+	if (typeof CloseEvent === "function") return new CloseEvent("close", c);
+	const e = new Event("close") as CloseEvent;
+	Object.assign(e, c);
+	return e;
+}
+
+function isBlob(data: GuestWebSocketSendData): data is Blob {
+	return typeof Blob === "function" && data instanceof Blob;
+}
+
+function sendBytes(data: GuestWebSocketSendData): number {
+	if (typeof data === "string") return enc.encode(data).length;
+	if (isBlob(data)) return data.size;
+	return data.byteLength;
+}
+
+function copySend(data: GuestWebSocketSendData): string | Uint8Array | Blob {
+	if (typeof data === "string" || isBlob(data)) return data;
+	if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+	const copy = new Uint8Array(data.byteLength);
+	copy.set(new Uint8Array(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength));
+	return copy;
+}
+
+async function writeSend(ws: GuestWebSocket, data: string | Uint8Array | Blob): Promise<void> {
+	if (typeof data === "string" || data instanceof Uint8Array) await ws.send(data);
+	else await ws.send(new Uint8Array(await data.arrayBuffer()));
+}
+
+/**
+ * A browser-shaped WebSocket facade over websocketOver(): constructor +
+ * readyState, send(), close(), open/message/error/close events and
+ * addEventListener(). Use guestWebSocketConstructor() to bind it to a VM's
+ * connect(); it is not a TLS or internet WebSocket.
+ */
+export class GuestWebSocketCompat extends EventTarget {
+	static readonly CONNECTING = 0;
+	static readonly OPEN = 1;
+	static readonly CLOSING = 2;
+	static readonly CLOSED = 3;
+	readonly CONNECTING = 0;
+	readonly OPEN = 1;
+	readonly CLOSING = 2;
+	readonly CLOSED = 3;
+
+	readonly url: string;
+	readonly extensions = "";
+	binaryType: GuestWebSocketBinaryType = "blob";
+	#protocol = "";
+	#bufferedAmount = 0;
+	#readyState = 0;
+	onopen: ((this: GuestWebSocketCompat, ev: Event) => unknown) | null = null;
+	onmessage: ((this: GuestWebSocketCompat, ev: MessageEvent) => unknown) | null = null;
+	onerror: ((this: GuestWebSocketCompat, ev: Event) => unknown) | null = null;
+	onclose: ((this: GuestWebSocketCompat, ev: CloseEvent) => unknown) | null = null;
+
+	get protocol(): string { return this.#protocol; }
+	get bufferedAmount(): number { return this.#bufferedAmount; }
+	get readyState(): number { return this.#readyState; }
+
+	/** Resolves with the same close detail as the close event (a convenience beyond the browser interface). */
+	readonly closed: Promise<WebSocketClose>;
+
+	#ws: GuestWebSocket | undefined;
+	#abort = new AbortController();
+	#writeQueue: Promise<void> = Promise.resolve();
+	#resolveClosed!: (c: WebSocketClose) => void;
+	#closeRequested = false;
+	#errorEmitted = false;
+
+	constructor(connect: GuestConnect, input: string | URL, protocols?: string | string[]) {
+		super();
+		const url = new URL(input);
+		if (url.protocol !== "ws:" && url.protocol !== "http:") throw new TypeError(`guest WebSocket: only ws: and http: URLs are supported, not ${url.protocol}`);
+		url.hash = "";
+		const protocolList = checkProtocols(protocols, "guest WebSocket");
+		this.url = String(url);
+		this.closed = new Promise<WebSocketClose>((r) => { this.#resolveClosed = r; });
+		void websocketOver(connect, url, { protocols: protocolList, signal: this.#abort.signal }).then((ws) => {
+			this.#ws = ws;
+			void ws.closed.then((c) => {
+				if (!c.wasClean) this.#emitError();
+				this.#finish(c);
+			});
+			if (this.#readyState !== this.CONNECTING) {
+				ws.close();
+				return;
+			}
+			this.#protocol = ws.protocol;
+			this.#readyState = this.OPEN;
+			this.#emit("open", new Event("open"));
+			void this.#readMessages(ws);
+		}, () => {
+			if (!this.#closeRequested) this.#emitError();
+			this.#finish({ code: 1006, reason: "", wasClean: false });
+		});
+	}
+
+	#emit(type: "open" | "message" | "error" | "close", event: Event): void {
+		this.dispatchEvent(event);
+		if (type === "open") this.onopen?.call(this, event);
+		else if (type === "message") this.onmessage?.call(this, event as MessageEvent);
+		else if (type === "error") this.onerror?.call(this, event);
+		else this.onclose?.call(this, event as CloseEvent);
+	}
+
+	#emitError(): void {
+		if (this.#errorEmitted) return;
+		this.#errorEmitted = true;
+		this.#emit("error", new Event("error"));
+	}
+
+	#finish(c: WebSocketClose): void {
+		if (this.#readyState === this.CLOSED) return;
+		this.#readyState = this.CLOSED;
+		this.#emit("close", closeEvent(c));
+		this.#resolveClosed(c);
+	}
+
+	async #readMessages(ws: GuestWebSocket): Promise<void> {
+		const reader = ws.messages.getReader();
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) return;
+				if (typeof value === "string") {
+					if (this.#readyState === this.OPEN) this.#emit("message", messageEvent(value));
+					continue;
+				}
+				const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+				copy.set(value);
+				const data: Blob | ArrayBuffer = this.binaryType === "blob" && typeof Blob === "function" ? new Blob([copy]) : copy.buffer;
+				if (this.#readyState === this.OPEN) this.#emit("message", messageEvent(data));
+			}
+		} catch {
+			// websocketOver reports the close itself.
+		} finally {
+			reader.releaseLock();
+		}
+	}
+
+	/** Queue one message, as by browsers. Data before open is an InvalidStateError; after close it is ignored. */
+	send(data: GuestWebSocketSendData): void {
+		if (this.#readyState === this.CONNECTING) throw new DOMException("guest WebSocket is still CONNECTING", "InvalidStateError");
+		if (this.#readyState !== this.OPEN) return;
+		const n = sendBytes(data);
+		const copy = copySend(data);
+		this.#bufferedAmount += n;
+		this.#writeQueue = this.#writeQueue.then(async () => {
+			try {
+				if (this.#ws) await writeSend(this.#ws, copy);
+			} finally {
+				this.#bufferedAmount = Math.max(0, this.#bufferedAmount - n);
+			}
+		}).catch(noop);
+	}
+
+	/** Start the closing handshake (code 1000 or 3000-4999; reason up to 123 UTF-8 bytes). */
+	close(code?: number, reason = ""): void {
+		if (code !== undefined && !sendableCloseCode(code)) throw new RangeError(`guest WebSocket: close code ${code} is not 1000 or 3000-4999`);
+		if (enc.encode(reason).length > 123) throw new SyntaxError("guest WebSocket: close reason over 123 bytes");
+		if (this.#readyState === this.CONNECTING) {
+			this.#closeRequested = true;
+			this.#readyState = this.CLOSING;
+			this.#abort.abort();
+		} else if (this.#readyState === this.OPEN) {
+			this.#readyState = this.CLOSING;
+			this.#writeQueue = this.#writeQueue.then(() => {
+				this.#ws?.close(code, reason);
+			}).catch(noop);
+		}
+	}
+}
+
+/** The constructor returned by guestWebSocketConstructor(). */
+export interface GuestWebSocketCompatConstructor {
+	new (url: string | URL, protocols?: string | string[]): GuestWebSocketCompat;
+	readonly CONNECTING: 0;
+	readonly OPEN: 1;
+	readonly CLOSING: 2;
+	readonly CLOSED: 3;
+}
+
+/**
+ * Bind the browser-shaped facade to a VM (or directly to its connect
+ * function): `const WS = guestWebSocketConstructor(vm); new WS(url)`.
+ */
+export function guestWebSocketConstructor(from: GuestConnect | { connect: GuestConnect }): GuestWebSocketCompatConstructor {
+	const connect: GuestConnect = typeof from === "function" ? from : (port, opts) => from.connect(port, opts);
+	class BoundGuestWebSocket extends GuestWebSocketCompat {
+		constructor(url: string | URL, protocols?: string | string[]) {
+			super(connect, url, protocols);
+		}
+	}
+	return BoundGuestWebSocket;
 }
