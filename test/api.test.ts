@@ -39,6 +39,7 @@ const { createKernel, ConsoleRouter, NetStack, directBackend, wispBackend, FileD
 type Instance = Awaited<ReturnType<typeof createKernel>>;
 type CameraPixelFormat = import("../js/node.ts").CameraPixelFormat;
 type CameraFormat = import("../js/node.ts").CameraFormat;
+type Pty = import("../js/node.ts").Pty;
 /** The kernel under test: UNKERNEL_TEST_KERNEL (a bundle, e.g. from a build of your own), else the bundled one. */
 const testKernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : undefined;
 const kernelFile = testKernel ?? fileURLToPath(bundledKernelUrl);
@@ -2943,7 +2944,7 @@ console.log(stdout.trim());
 
 		const vm2 = await boot(t, { worker, restore: snap, log: () => {} });
 		// The same shell: its pid, variable and background job; the replay first; the size of the attach.
-		const p = await vm2.attach(d.sessionId, { cols: 100, rows: 30 });
+		const p = await vm2.attach(d.sessionId, { cols: 100, rows: 30 }) as Pty;
 		assert.equal(p.pid, d.pid);
 		assert.equal(p.pts, d.pts);
 		assert.equal(p.sessionId, d.sessionId);
@@ -2959,7 +2960,7 @@ console.log(stdout.trim());
 		await sp.waitFor(/\n20 90\r?\nr-8/);
 
 		// The full-screen program: the replay starts with its modes (the alternate screen) at a line start, then it redraws (SIGWINCH).
-		const q = await vm2.attach(snap.ttys!.find((s) => s.id === alt.sessionId)!);
+		const q = await vm2.attach(snap.ttys!.find((s) => s.id === alt.sessionId)!) as Pty;
 		q.resize(80, 24); // the same size again (the page does this): the redraw's second step still comes
 		const sq = termScreen(q);
 		await sq.waitFor(/winch-24 80/);
@@ -2974,7 +2975,7 @@ console.log(stdout.trim());
 		await assert.rejects(vm2.attach("no-such-session"), isNoEnt());
 
 		// A second attach takes the session over; the first connection ends.
-		const p2 = await vm2.attach(d.sessionId, { cols: 90, rows: 20, replay: false });
+		const p2 = await vm2.attach(d.sessionId, { cols: 90, rows: 20, replay: false }) as Pty;
 		assert.deepEqual(await p.ended, { type: "lost" });
 		const sp2 = termScreen(p2);
 		await p2.write("exit 7\n");
@@ -2984,13 +2985,87 @@ console.log(stdout.trim());
 
 		// The same snapshot restored again: its sessions are there to attach again.
 		const vm3 = await boot(t, { worker, restore: snap, log: () => {} });
-		const r = await vm3.attach(d.sessionId, { replay: false });
+		const r = await vm3.attach(d.sessionId, { replay: false }) as Pty;
 		const sr = termScreen(r);
 		await r.write("echo again-$X-$$\n");
 		await sr.waitFor(new RegExp(`again-kept-${d.pid}`));
 		await r.close();
 		assert.deepEqual(await r.ended, { type: "closed" });
 		await until("a closed attached session's shell exits", async () => !(await alive(vm3, d.pid)));
+	});
+
+	for (const { worker, name } of MODES) test(`snapshot() with a detachable subprocess: the pipes survive the restore, output written while detached is not lost, stderr stays separate and stdin still works (${name})`,
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const vm = await boot(t, { worker, log: () => {} });
+		const quiet = async (vmx: Instance, opts: NonNullable<Parameters<Instance["snapshot"]>[0]>) => {
+			for (let i = 0; ; i++) {
+				try {
+					return await vmx.snapshot(opts);
+				} catch (e) {
+					if (i >= 40 || !/in flight/.test(String((e as Error)?.message))) throw e;
+					await new Promise((done) => setTimeout(done, 50));
+				}
+			}
+		};
+		const readText = async (stream: ReadableStream<Uint8Array>) => {
+			const dec = new TextDecoder();
+			let text = "";
+			for await (const chunk of stream) text += dec.decode(chunk, { stream: true });
+			return text;
+		};
+		const program = 'while [ ! -e /tmp/pipe-go ]; do usleep 20000; done; echo post; echo posterr >&2; echo wrote >/tmp/pipe-written; read line; echo in-$line; echo inerr-$line >&2';
+		const p = await vm.spawn("sh", ["-c", program], { pty: false, detachable: true });
+		void p.stdout.cancel().catch(() => {});
+		void p.stderr.cancel().catch(() => {});
+		const eofProgram = 'cat >/dev/null; echo eof-seen >/tmp/eof-seen; while [ ! -e /tmp/pipe-go ]; do usleep 20000; done; echo eof-out; echo eof-err >&2';
+		const eof = await vm.spawn("sh", ["-c", eofProgram], { pty: false, detachable: true });
+		const eofInput = eof.stdin.getWriter();
+		await eofInput.write("ignored before the snapshot\n");
+		await eofInput.close();
+		if (p.sessionId === undefined) {
+			assert.equal(p.features & sdk.TTY_FEATURE_DETACH, 0, "an image from before DETACH opens an ordinary session");
+			return;
+		}
+		for (let i = 0; ; i++) {
+			if ((await vm.exec("sh", ["-c", "[ -e /tmp/eof-seen ] && echo yes || echo no"])).stdout.trim() === "yes") break;
+			if (i >= 75) assert.fail("EOF sent before the snapshot did not reach cat");
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		const snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await quiet(vm, { stop: true })));
+		const saved = snap.ttys?.find((x) => x.id === p.sessionId);
+		const savedEof = snap.ttys?.find((x) => x.id === eof.sessionId);
+		assert.deepEqual(saved, { id: p.sessionId, pid: p.pid, pts: sdk.TTY_NO_PTS, cols: 0, rows: 0, pipes: true });
+		assert.deepEqual(savedEof, { id: eof.sessionId, pid: eof.pid, pts: sdk.TTY_NO_PTS, cols: 0, rows: 0, pipes: true, stdinEof: true });
+		assert.deepEqual(await p.ended, { type: "lost" }, "the old host's Subprocess ends with the kernel");
+
+		const vm2 = await boot(t, { worker, restore: snap, log: () => {} });
+		await vm2.exec("touch", ["/tmp/pipe-go"]);
+		const state = async () => (await vm2.exec("sh", ["-c", `[ -e /tmp/pipe-written ] && [ ! -d /proc/${eof.pid} ] && echo yes || echo no`])).stdout.trim();
+		for (let i = 0; (await state()) !== "yes"; i++) {
+			if (i >= 75) assert.fail("the detached subprocesses did not write and exit behind the pipes");
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		// Both subprocesses wrote while detached, and eof's process has already exited.
+		const attached = await vm2.attach(saved!);
+		assert.ok("stdin" in attached, "attach() returns a Subprocess for the pipe session");
+		assert.equal(attached.pid, p.pid);
+		assert.equal(attached.sessionId, p.sessionId);
+		const stdout = readText(attached.stdout);
+		const stderr = readText(attached.stderr);
+		const input = attached.stdin.getWriter();
+		await input.write("hello\n");
+		await input.close();
+		assert.equal(await stdout, "post\nin-hello\n", "stdout written while detached, then the answer on stdin");
+		assert.equal(await stderr, "posterr\ninerr-hello\n", "stderr stayed separate");
+		assert.deepEqual(await attached.ended, { type: "exit", code: 0 });
+
+		const attachedEof = await vm2.attach(savedEof!);
+		assert.ok("stdin" in attachedEof);
+		const eofStdout = readText(attachedEof.stdout);
+		const eofStderr = readText(attachedEof.stderr);
+		assert.equal(await eofStdout, "eof-out\n", "EOF sent before the snapshot still ended cat's stdin");
+		assert.equal(await eofStderr, "eof-err\n");
+		assert.deepEqual(await attachedEof.ended, { type: "exit", code: 0 });
 	});
 
 	test("snapshot() with host file systems: the mounts and a process's open files on them survive; a file deleted on the host meanwhile answers ESTALE; refused without the mounts",
@@ -3703,7 +3778,7 @@ console.log(stdout.trim());
 		await m.quietly({ commit: (s) => { later = sdk.encodeSnapshot(s); } });
 		assert.equal((await vm.exited).kind, "stopped");
 		const vm2 = await boot(t, { worker, kernel: m.module, disks: [m.disk()], restore: sdk.decodeSnapshot(later!), log: () => {} } as BootOptions);
-		const re = await vm2.attach(d.sessionId!);
+		const re = await vm2.attach(d.sessionId!) as Pty;
 		assert.equal(re.pid, d.pid);
 		const sr = termScreen(re);
 		await re.write("echo again-$Y-$(cat /data/two)\n");
@@ -3720,7 +3795,7 @@ console.log(stdout.trim());
 		assert.equal(snap.memory.byteLength, 2048 * 1048576);
 		assert.equal((await m.vm.exited).reason, "stopped after a snapshot");
 		const vm2 = await boot(t, { worker, kernel: m.module, disks: [m.disk()], restore: sdk.decodeSnapshot(bytes!), log: () => {} } as BootOptions);
-		const re = await vm2.attach(m.d.sessionId!);
+		const re = await vm2.attach(m.d.sessionId!) as Pty;
 		const sr = termScreen(re);
 		await re.write("echo back-$Y-$(cat /data/one)\n");
 		await sr.waitFor(/back-det-one/);
@@ -3744,7 +3819,7 @@ console.log(stdout.trim());
 		const snap2 = await snap2P;
 		assert.ok(snap2.memory.byteLength > 0 && signal.aborted, "resolved, the hold's signal aborted");
 		const vm3 = await boot(t, { worker, kernel: m.module, disks: [m.disk()], restore: sdk.decodeSnapshot(bytes2!), log: () => {} } as BootOptions);
-		const re3 = await vm3.attach(m.d.sessionId!);
+		const re3 = await vm3.attach(m.d.sessionId!) as Pty;
 		const s3 = termScreen(re3);
 		await re3.write("echo third-$Y\n");
 		await s3.waitFor(/third-det/);

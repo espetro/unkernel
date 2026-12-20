@@ -514,7 +514,9 @@ export function createTerminals(opts: TerminalsOptions): Terminals {
 			if (attach === undefined) s = await spawn();
 			else {
 				try {
-					s = await vm.attach(attach, size);
+					const attached = await vm.attach(attach, size);
+					if (!("output" in attached)) throw new Error("the suspended session is not a terminal");
+					s = attached;
 				} catch (e) {
 					// Gone (kwtty hung it up, or the guest cannot reattach): a tty N terminal gets a new shell.
 					if (!(e instanceof PtyError && e.code === "ENOENT") || !tty || t.gone) throw e;

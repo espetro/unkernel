@@ -878,6 +878,19 @@ test("connectGuest(): ECONNREFUSED, other guest errors EREMOTE, an old guest ERE
 // Detachable sessions (DETACH, ATTACH, REPLAY; feature bit 3).
 const FEAT_DETACH = 8;
 const tlvBytes = (tag: number, v: ArrayLike<number>) => [tag, ...le16(v.length), ...Array.from(v)];
+/** OPEN's options after its fixed fields, by tag without the critical bit. */
+const openOpts = (pl: Uint8Array) => {
+	const opts = new Map<number, Uint8Array[]>();
+	for (let at = 10; at + 3 <= pl.length;) {
+		const tag = pl[at]!;
+		const n = pl[at + 1]! | (pl[at + 2]! << 8);
+		const list = opts.get(tag & 0x7f) ?? [];
+		list.push(pl.slice(at + 3, at + 3 + n));
+		opts.set(tag & 0x7f, list);
+		at += 3 + n;
+	}
+	return opts;
+};
 
 test("detachable: a DETACH option (not critical: u32 timeout, then a random id); sessionId only when the guest has the feature; ttySessions() lists the live ones", async () => {
 	const f = fakeVsock();
@@ -921,9 +934,59 @@ test("detachable: a DETACH option (not critical: u32 timeout, then a random id);
 	assert.equal(s3.sessionId, undefined);
 	await s3.close();
 
-	assert.throws(() => encodeTtyOpen({ rows: 1, cols: 1, pipes: true, detach: { id: "a" } }), RangeError);
+	assert.doesNotThrow(() => encodeTtyOpen({ rows: 1, cols: 1, pipes: true, detach: { id: "a" } }), "PIPES can be detachable");
+	assert.throws(() => encodeTtyOpen({ rows: 1, cols: 1, connect: 80, detach: { id: "a" } }), RangeError, "CONNECT cannot");
 	for (const timeout of [-1, 1.5, 2 ** 32]) assert.throws(() => encodeTtyOpen({ rows: 1, cols: 1, detach: { id: "a", timeout } }), RangeError, String(timeout));
 	for (const bad of ["", "a/b", "x".repeat(65), "a b", "\u00e9"]) assert.throws(() => encodeTtyAttach({ rows: 1, cols: 1, id: bad }), RangeError, bad);
+});
+
+test("detachable pipes: spawn() sends PIPES and DETACH, snapshots mark the session, and attach() returns a Subprocess", async () => {
+	const f = fakeVsock();
+	const p = spawnSubprocess(f.vsock, "cat", [], { detachable: true, detachTimeout: 7000 });
+	const c = await f.next();
+	const [open] = await c.waitFrames(1);
+	const pl = open!.payload;
+	const opts = openOpts(pl);
+	assert.ok(opts.has(5), "PIPES");
+	const detach = opts.get(8)?.[0];
+	assert.ok(detach, "DETACH");
+	assert.deepEqual([...detach.slice(0, 4)], le32(7000));
+	const id = dec.decode(detach.slice(4));
+	assert.match(id, /^[0-9a-f]{32}$/);
+	c.send(OPENED(88, 0xffffffff, 1, FEAT_DETACH | 1));
+	const s = await p;
+	assert.equal(s.sessionId, id);
+	const closing = s.stdin.close();
+	assert.deepEqual(ttySessions(f.vsock), [{ id, pid: 88, pts: 0xffffffff, cols: 0, rows: 0, pipes: true, stdinEof: true }], "stdinEof is recorded when close() is requested");
+	await closing;
+	await s.close();
+
+	const g = fakeVsock();
+	const a = attachOn(g.vsock, { id, pid: 88, pts: 0xffffffff, cols: 0, rows: 0, pipes: true, stdinEof: true });
+	const ac = await g.next();
+	await ac.waitFrames(1);
+	ac.send(OPENED(88, 0xffffffff, 1, FEAT_DETACH | 1, 0));
+	const attached = await a;
+	assert.ok("stdin" in attached, "a pipe session attaches as a Subprocess");
+	assert.equal(attached.sessionId, id);
+	assert.equal(attached.pid, 88);
+	assert.deepEqual(ttySessions(g.vsock), [{ id, pid: 88, pts: 0xffffffff, cols: 0, rows: 0, pipes: true, stdinEof: true }]);
+	await attached.close();
+
+	// A guest from between ATTACH and pipe DETACH refuses the combination: retry as an ordinary session.
+	const h = fakeVsock();
+	const q = spawnSubprocess(h.vsock, "cat", [], { detachable: true });
+	const old = await h.next();
+	await old.waitFrames(1);
+	old.send(ERROR("DETACH needs a pty (not PIPES)"));
+	old.end();
+	const retry = await h.next();
+	const [open2] = await retry.waitFrames(1);
+	assert.equal(openOpts(open2!.payload).has(8), false, "the retry sends no DETACH option");
+	retry.send(OPENED(90, 0xffffffff, 1, 1));
+	const plain = await q;
+	assert.equal(plain.sessionId, undefined);
+	await plain.close();
 });
 
 test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty with the id; ENOENT for an unknown session and for a guest without ATTACH; ENODEV", async () => {
@@ -933,7 +996,7 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const [open] = await c.waitFrames(1);
 	assert.deepEqual([...open!.payload], [...le16(1), ...le16(40), ...le16(120), ...le16(960), 0, 0, ...tlvBytes(9 | 0x80, enc.encode("abc.DEF_1-2")), ...tlvBytes(10, [])]);
 	c.send(OPENED(9, 4, 1, FEAT_DETACH | 7, 8), DATA("replayed"));
-	const s = await p;
+	const s = await p as Pty;
 	assert.equal(s.sessionId, "abc.DEF_1-2");
 	assert.equal(s.replayBytes, 8);
 	assert.equal(s.pid, 9);
@@ -951,7 +1014,7 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 	const [open2] = await c2.waitFrames(1);
 	assert.deepEqual([...open2!.payload], [...le16(1), ...le16(5), ...le16(10), 0, 0, 0, 0, ...tlvBytes(9 | 0x80, enc.encode("s1"))]);
 	c2.send(OPENED(1, 2, 1, FEAT_DETACH, 0));
-	const live = await p2;
+	const live = await p2 as Pty;
 	assert.equal(live.replayBytes, 0);
 	await live.close();
 
@@ -963,7 +1026,7 @@ test("attach(): OPEN with the size, a critical ATTACH and REPLAY; a live Pty wit
 		d.send(...reply);
 		return q;
 	};
-	const legacy = await answer(OPENED(1, 2, 1, FEAT_DETACH), DATA("legacy output"), EXIT(0, 0));
+	const legacy = await answer(OPENED(1, 2, 1, FEAT_DETACH), DATA("legacy output"), EXIT(0, 0)) as Pty;
 	assert.equal(legacy.replayBytes, undefined);
 	assert.equal(await readAll(legacy), "legacy output");
 	await assert.rejects(answer(ERROR("ENOENT: no detachable session gone")), isPtyError("ENOENT", /no detachable session gone/));

@@ -111,8 +111,9 @@ export interface KernelSnapshot {
 	/** The other devices (empty in snapshots from before devices were saved). */
 	devices: DeviceSnapshots;
 	/**
-	 * The detachable terminal sessions (PtyOptions.detachable) the host had
-	 * open at the snapshot point; attach() each in the restored machine
+	 * The detachable pty and pipe sessions (PtyOptions.detachable or
+	 * PipeOptions.detachable) the host had open at the snapshot point;
+	 * attach() each in the restored machine
 	 * within its detachTimeout. Absent when there were none (and in
 	 * snapshots from before them).
 	 */

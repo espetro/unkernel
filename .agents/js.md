@@ -122,8 +122,8 @@ parts that are easy to get wrong.
   `KernelSnapshot` (the whole memory, the kernel's `linux_banner` as its
   fingerprint, the guest's monotonic time, the console size, unread
   console input, the CPU count (`cpus`), each disk's `DiskSnapshotState`,
-  the other devices' `DeviceSnapshots` and the host's detachable terminal
-  sessions, `ttys`) once the disks are durable.
+  the other devices' `DeviceSnapshots` and the host's detachable pty and
+  pipe sessions, `ttys`) once the disks are durable.
   With `dropCaches` (the default with `stop` or `commit`, so for every
   snapshot the machine stops at; false for one it runs on from) it raises
   IRQ 11 in the same write, and the kernel syncs and drops its file caches
@@ -304,7 +304,7 @@ parts that are easy to get wrong.
     host does not keep (kwvsock's park restore notifier asks
     `wasm_driver_vsock_keep`, answered from `VsockDevice.keep`, kernel/parking.md),
     so kwtty's programs, `--forward` and `connect()` relays and guest
-    clients end, and listeners stay; detachable terminal sessions are kept
+    clients end, and listeners stay; detachable pty and pipe sessions are kept
     by kwtty for `attach()` (Programs on a pty, below). The CLI's `--forward` listeners and
     the SDK's `vsock.listen()` are the new host's own.
   - serial: the port count and which ports the guest had open, which the
@@ -1426,31 +1426,41 @@ parts that are easy to get wrong.
 - Detachable sessions (DETACH, ATTACH, REPLAY; OPENED feature bit 3
   `TTY_FEATURE_DETACH`; kwtty.c and guest.md have the guest side):
   `spawn(file, args, { detachable: true, detachTimeout })` sends DETACH
-  (not critical) with a random 128-bit id; `Pty.sessionId` is that id when
-  OPENED has the feature bit, else undefined (an image from before it: an
-  ordinary session). The guest keeps such a session through the reset a
-  snapshot restore does to every vsock connection, detached for
-  `detachTimeout` (default `TTY_DETACH_TIMEOUT`, 60 s of guest monotonic
-  time, which a restore continues), and `vm.attach(idOrSaved, { cols,
-  rows, replay })` (`attachPty()`, both handles, not gated on `mounts`)
-  sends OPEN with ATTACH (critical) and gets a live Pty on the same
-  program and pty. `close()` and the host's other ways of ending a session
-  hang it up as before; only a reset detaches. Every snapshot lists the
-  host's live detachable Ptys in `KernelSnapshot.ttys` (`{ id, pid, pts,
-  cols, rows }`, `ttySessions()`; inline from `Kernel.onSnapshot` at the
-  snapshot point, in worker mode added on the owner when the snapshot
-  arrives), so the snapshot handed to `commit` has them; it is in the
-  encoded header, and a snapshot without it decodes with none. A host that
-  ignores them lets them time out. After a snapshot with `stop` the old
-  host's Pty ends `lost` with the kernel. `attach()` with an unknown id, a
-  session that ended or timed out, or a guest from before ATTACH (its
-  ERROR "unknown critical OPEN option") rejects with `PtyError` ENOENT.
-  REPLAY (default on) sends the session's last 64 KiB of output first,
-  for a fresh terminal; ATTACH's size is set (SIGWINCH if it changed), and
-  a program on the alternate screen gets a one-row-short size first so
-  that it redraws. Another `attach()` takes the session over (the first
-  Pty ends `lost`). Pipes and CONNECT have no DETACH: a restore ends them
-  as before.
+  (not critical) with a random 128-bit id, on a pty or with `pty: false`;
+  `sessionId` is that id when OPENED has the feature bit, else undefined
+  (an image from before it: an ordinary session). The guest keeps such a
+  session through the reset a snapshot restore does to every vsock
+  connection, detached for `detachTimeout` (default `TTY_DETACH_TIMEOUT`,
+  60 s of guest monotonic time, which a restore continues), and
+  `vm.attach(idOrSaved, { cols, rows, replay })` (`attachPty()`, both
+  handles, not gated on `mounts`) sends OPEN with ATTACH (critical) and
+  gets a live Pty or Subprocess on the same program and stdio. `close()`
+  and the host's other ways of ending a session hang it up as before;
+  only a reset detaches. Every snapshot lists the host's live detachable
+  sessions in `KernelSnapshot.ttys` (`{ id, pid, pts, cols, rows }`, plus
+  `pipes: true` for a pipe subprocess, whose pts is `TTY_NO_PTS` and size
+  0, `ttySessions()`; inline from `Kernel.onSnapshot` at the snapshot
+  point, in worker mode added on the owner when the snapshot arrives), so
+  the snapshot handed to `commit` has them; it is in the encoded header,
+  and a snapshot without it decodes with none. A host that ignores them
+  lets them time out. After a snapshot with `stop` the old host's session
+  ends `lost` with the kernel. `attach()` with an unknown id, a session
+  that ended or timed out, or a guest from before ATTACH (its ERROR
+  "unknown critical OPEN option") rejects with `PtyError` ENOENT. REPLAY
+  (default on) is a pty feature: it sends the session's last 64 KiB of
+  output first, for a fresh terminal; ATTACH's size is set (SIGWINCH if it
+  changed), and a program on the alternate screen gets a one-row-short
+  size first so that it redraws. Another `attach()` takes the session over
+  (the first one ends `lost`). On pipes the guest stops reading stdout and
+  stderr while detached, so output stays in the pipes and no replay is
+  needed or made. A pipe snapshot also carries `stdinEof` when the host
+  had closed stdin, and attach() sends that EOF again (idempotent on a
+  pipe), so an EOF frame lost with the reset still reaches the program.
+  The remaining restore boundary is output kwtty had already read into the
+  old connection: snapshot's in-flight rejection covers host packets not
+  yet copied to the guest, not output already accepted into the old host's
+  streams, and pipes do not replay it. CONNECT has no DETACH: a restore
+  ends it as before.
 - CLI `--forward HOSTPORT:GUESTPORT` (repeatable): listens on the host's
   127.0.0.1 before booting (a taken port exits 1), each connection is
   `vm.connect()` (node:net with `allowHalfOpen`, so half-closes pass
@@ -1483,7 +1493,8 @@ parts that are easy to get wrong.
   half-close, 1 MiB each way, ECONNREFUSED, the relay's exit after an
   idle close, `vm.fetch()` from a shell HTTP server; detachable sessions
   across a snapshot with a commit and its restore, restored twice, with
-  a program on the alternate screen, the timeout, `close()` and a plain
+  a program on the alternate screen, pipe sessions and the output they
+  write while detached, the timeout, `close()` and a plain
   session; with an older bundle as `UNKERNEL_TEST_KERNEL` it checks the
   fallback instead). Skipped when the
   kernel has no kwvsock.

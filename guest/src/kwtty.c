@@ -52,8 +52,8 @@
  *                            know it keeps its sessions), 8 DETACH (u32
  *                            timeout in ms, 0 for 60 s, then the session id:
  *                            1 to 64 of A-Z a-z 0-9 . _ -; a detachable
- *                            session, below; refused with PIPES, ignored
- *                            with CONNECT), 9 ATTACH (a session id: take
+ *                            session, below; ignored with CONNECT), 9
+ *                            ATTACH (a session id: take
  *                            over that detachable session instead of
  *                            starting one; the size is the window's now,
  *                            and every other option but REPLAY is
@@ -90,22 +90,25 @@
  * ends once both directions are done, or at the first error or reset
  * (then both sockets are closed).
  *
- * Detachable sessions (DETACH, on a pty): when the connection is reset
+ * Detachable sessions (DETACH): when the connection is reset
  * under the session (the socket's error is ECONNRESET, which only kwvsock's
  * snapshot restore notifier sets on a connected socket: a restored kernel
  * resets every connection its new host does not know), the session is
- * detached instead of hung up: its program and pty stay, kwtty goes on
- * reading the pty, and a later connection with ATTACH and the same id
- * takes it over (OPENED again, the same pid and pts). A host's own close
- * (EOF, EPIPE) still hangs it up, as does a protocol error. A session left
+ * detached instead of hung up: its program and stdio stay, and a later
+ * connection with ATTACH and the same id takes it over (OPENED again, the
+ * same pid and pts). On a pty kwtty goes on reading output into the replay
+ * ring. On pipes it stops reading stdout and stderr, so the program blocks
+ * once a pipe is full and no output is lost; REPLAY has nothing to replay
+ * and is ignored. A host's own close (EOF, EPIPE) still hangs the session
+ * up, as does a protocol error. A session left
  * detached for its timeout (DETACH's, default 60 s of the guest's monotonic
  * clock, which a restore continues) is hung up. ATTACH while another
  * connection has the session takes it over and closes that one. An unknown
  * id, or a session that ended, is an ERROR "ENOENT: ...". The program
- * exiting while detached keeps the session until an attach, which gets the
- * replay and then EXIT.
+ * exiting while detached keeps the session until an attach, which gets any
+ * replay (a pty) or the output left in the pipes, then EXIT.
  *
- * A detachable session keeps the last 64 KiB of the pty's output. REPLAY
+ * A detachable pty session keeps the last 64 KiB of output. REPLAY
  * sends it after OPENED, for a fresh terminal: it starts where no escape
  * sequence or UTF-8 character is cut (at a line start when there is one in
  * its first 4 KiB), behind the DEC private modes in force there (cursor
@@ -936,7 +939,8 @@ static void jiggle_done(void)
 {
 	if (x.jiggle_at) {
 		x.jiggle_at = 0;
-		set_size(&x.jiggle_ws);
+		if (!x.pipes)
+			set_size(&x.jiggle_ws);
 	}
 }
 
@@ -950,7 +954,9 @@ static void free_replay(void)
 /*
  * The connection was reset under a detachable session (a snapshot restore,
  * see the top): let it go and keep the program; an attach takes it again.
- * The frame in flight is dropped (its output is in the ring).
+ * The frame in flight is dropped (on a pty its output is in the ring; on
+ * pipes output already read cannot be recovered, but later output stays in
+ * the pipes).
  */
 static void detach(void)
 {
@@ -977,7 +983,7 @@ static void conn_lost(int e)
 	int err = 0;
 	socklen_t len = sizeof(err);
 
-	if (!x.detachable || x.m < 0 || x.final || x.err[0])
+	if (!x.detachable || (!x.pipes && x.m < 0) || x.final || x.err[0])
 		end_session();
 	if (e != ECONNRESET && e != ENOTCONN &&
 	    (getsockopt(x.s, SOL_SOCKET, SO_ERROR, &err, &len) || err != ECONNRESET))
@@ -1286,9 +1292,14 @@ static void attach(int fd, const unsigned char *msg)
 	x.have = x.rem = 0;
 	x.until = 0;
 	free_replay();
-	if (msg[8])
-		build_replay();
-	attach_size(ws);
+	if (!x.pipes) {
+		if (msg[8])
+			build_replay();
+		attach_size(ws);
+	} else {
+		/* Pipe output was not read while detached, so its drain timeout starts now. */
+		x.quiet_at = now_ms();
+	}
 	put16(opened, KWTTY_VERSION);
 	put32(opened + 2, FEATURES);
 	put32(opened + 6, x.pid);
@@ -1330,7 +1341,7 @@ static void take_attach(void)
 		for (ch = CMSG_FIRSTHDR(&mh); ch; ch = CMSG_NXTHDR(&mh, ch))
 			if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS && ch->cmsg_len >= CMSG_LEN(sizeof(int)))
 				memcpy(&fd, CMSG_DATA(ch), sizeof(int));
-	if (n < 9 || fd < 0 || x.m < 0 || x.final || x.err[0])
+	if (n < 9 || fd < 0 || (!x.pipes && x.m < 0) || x.final || x.err[0])
 		goto out;
 	if (send(c, "\1", 1, MSG_NOSIGNAL) != 1)
 		goto out;
@@ -1361,7 +1372,7 @@ static void __attribute__((noreturn)) session_loop(void)
 
 		for (int i = 0; i < 2; i++) {
 			open[i] = x.ofd[i] >= 0 && !x.oend[i];
-			rd[i] = open[i] && !x.olen && !x.final && !replaying && !x.out_done;
+			rd[i] = open[i] && (attached || !x.pipes) && !x.olen && !x.final && !replaying && !x.out_done;
 		}
 
 		if (x.final && !x.olen)
@@ -1402,9 +1413,11 @@ static void __attribute__((noreturn)) session_loop(void)
 		 * may still be in flight), or after DRAIN_MAX bytes: what the
 		 * program's own children left behind is far less, and a
 		 * background job that keeps printing (yes & exit) must not
-		 * keep the session open. Detached, EXIT waits for an attach.
+		 * keep the session open. Detached, EXIT waits for an attach;
+		 * pipes make no drain decision while detached, because their
+		 * unread output may still be in the pipes.
 		 */
-		if (x.reaped && !x.final && !x.olen && !replaying && (attached || !x.out_done)) {
+		if (x.reaped && !x.final && !x.olen && !replaying && (attached || (!x.pipes && !x.out_done))) {
 			int64_t left = x.quiet_at + DRAIN_MS - now;
 
 			if (x.out_done || !(open[0] || open[1]) || left <= 0 || x.drained > DRAIN_MAX) {
@@ -1483,7 +1496,7 @@ static void __attribute__((noreturn)) session_loop(void)
 				continue;
 			n = read(x.ofd[i], x.out + HDR, OUT_MAX);
 			if (n > 0) {
-				if (x.detachable)
+				if (x.detachable && !x.pipes)
 					ring_put(x.out + HDR, n);
 				if (x.reaped)
 					x.drained += n;
@@ -1825,8 +1838,6 @@ static void __attribute__((noreturn)) session(int s)
 		relay(s, t);
 	}
 
-	if (o.detach && o.pipes)
-		refuse(s, "DETACH needs a pty (not PIPES)");
 	if (find_account(o.user, &a))
 		refuse(s, "no user %s", o.user);
 	env = calloc(6 + o.nenv + 1, sizeof(*env));

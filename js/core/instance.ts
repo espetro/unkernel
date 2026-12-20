@@ -17,7 +17,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type AttachedSession, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
@@ -64,7 +64,7 @@ export interface CreateKernelOptions {
 	 * the same MAC), or createKernel rejects. vsock sessions (spawn(),
 	 * exec(), connect(), fetch(), listeners' connections) and the guest's
 	 * TCP connections do not survive: the guest's ends are reset, except
-	 * detachable terminal sessions (spawn() with `detachable`), which the
+	 * detachable pty and pipe sessions (spawn() with `detachable`), which the
 	 * guest keeps detached for attach() (the snapshot's `ttys`). Host file
 	 * systems do, inline and in worker mode: `mounts` must give one for each mount path
 	 * in the snapshot, read-only as it was, and the guest's open files on
@@ -628,14 +628,15 @@ export interface KernelHandle {
 	/**
 	 * Take over a detachable session (spawn() with `detachable`) by its
 	 * `sessionId` or as the snapshot listed it (KernelSnapshot.ttys),
-	 * typically after createKernel({ restore }): a live Pty on the same
-	 * program and pty, whose output starts with the session's recent output
-	 * unless `replay: false` (tty.ts attachPty()). Rejects with a PtyError
+	 * typically after createKernel({ restore }): a live Pty or Subprocess on
+	 * the same program and pty/pipes. A pty's output starts with the
+	 * session's recent output unless `replay: false`; pipes have no replay
+	 * (tty.ts attachPty()). Rejects with a PtyError
 	 * ENOENT when the guest has no such session (or cannot reattach: an
 	 * image from before the feature), ENODEV without vsock. Does not wait
 	 * for createKernel's `mounts` or `commands`.
 	 */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty>;
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession>;
 	/**
 	 * Run `file` with `args` on pipes, feed it `input`, and resolve with
 	 * its stdout and stderr (strings, or bytes with `encoding: "buffer"`)
@@ -926,7 +927,7 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** Take over a detachable session (see KernelHandle.attach()). */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty> {
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession> {
 		return attachOn(this.#vsock, session, opts);
 	}
 
@@ -1080,7 +1081,7 @@ export class KernelInstance implements KernelHandle {
 	 * after the copy (no clean shutdown), the usual way to suspend a machine
 	 * with disks. The devices' host state is saved (display, input, sound,
 	 * shm exports, the network's MAC); vsock sessions and TCP connections
-	 * are not (a restored guest's ends are reset), but detachable terminal
+	 * are not (a restored guest's ends are reset), but detachable pty and pipe
 	 * sessions survive in the guest and are listed in `ttys` for attach(). Host file systems are:
 	 * each mount's 9p session and the guest's open files on it (not the
 	 * files themselves; restore with the same `mounts`). Rejects while a
