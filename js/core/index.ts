@@ -61,7 +61,7 @@ export type { Vsock, VsockConnection, VsockDeviceOptions, VsockDeviceStats, Vsoc
 export { PtyError, TTY_DETACH_TIMEOUT, TTY_FEATURE_CONNECT, TTY_FEATURE_DETACH, TTY_FEATURE_PIPES, TTY_FEATURE_USER, TTY_PORT, TTY_SIGNALS, TTY_VERSION, TtyFrameParser, attachPty, connectGuest, encodeTtyAttach, encodeTtyFrame, encodeTtyOpen, encodeTtyResize, execSubprocess, spawnPty, spawnSubprocess } from "./tty.ts";
 export type { AttachOptions, ConnectOptions, ExecOptions, ExecResult, GuestSocket, PipeOptions, Pty, PtyEnd, PtyErrorCode, PtyOptions, PtySize, PtyStartStage, SpawnOptions, Subprocess, TtyFrame, TtySessionSnapshot } from "./tty.ts";
 export { HTTP_MAX_HEADER_BYTES, fetchOver } from "./http.ts";
-export type { ByteDuplex, GuestConnect } from "./http.ts";
+export type { ByteDuplex, FetchOverResponse, GuestConnect } from "./http.ts";
 export { FS_DEFAULT_OWNER, FsError } from "./fs.ts";
 export type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags, FsSetAttr, FsStatFs } from "./fs.ts";
 export { MemoryFs } from "./memfs.ts";

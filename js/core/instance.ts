@@ -18,7 +18,7 @@ import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStat
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
-import { fetchOver } from "./http.ts";
+import { fetchOver, type FetchOverResponse } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
 import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
@@ -653,9 +653,10 @@ export interface KernelHandle {
 	/**
 	 * An HTTP/1.1 request to a server on the guest's loopback (http.ts
 	 * fetchOver() over connect()): the URL's port picks the guest port
-	 * (default 80), its host only goes into the Host header.
+	 * (default 80), its host only goes into the Host header. The response's
+	 * rawHeaders preserve pairs a browser Response filters.
 	 */
-	fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+	fetch(input: string | URL | Request, init?: RequestInit): Promise<FetchOverResponse>;
 	/**
 	 * Mount a host file system at guest `path` (mounts.ts): serve `fs` over
 	 * 9p and run kw9p in the guest. Resolves with the Mount (unmount(),
@@ -942,7 +943,7 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** HTTP/1.1 to a server on the guest's loopback (see KernelHandle.fetch()). */
-	fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	fetch(input: string | URL | Request, init?: RequestInit): Promise<FetchOverResponse> {
 		return fetchOver((port, o) => this.connect(port, o), input, init);
 	}
 
