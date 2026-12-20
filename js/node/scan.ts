@@ -71,6 +71,7 @@ interface Facts {
 		typeScript: boolean;
 		nativeDependencies: string[];
 		lockfileNativeDependencies: string[];
+		lockfileNativeUnreachedDependencies: string[];
 		lifecycleScripts: string[];
 		nodeBuiltinImports: string[];
 		scriptcEvidence: boolean;
@@ -485,11 +486,113 @@ async function lockfileNativeDependencies(root: string, files: string[], facts: 
 	return [...found].sort();
 }
 
+interface NpmLockEvidence {
+	present: string[];
+	reachable: string[];
+	unreached: string[];
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function dependencyNames(entry: Record<string, unknown>, includeDev: boolean): string[] {
+	const out = new Set<string>();
+	for (const key of includeDev ? ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"] : ["dependencies", "optionalDependencies", "peerDependencies"]) {
+		for (const name of Object.keys(recordValue(entry[key]))) out.add(name);
+	}
+	return [...out];
+}
+
+function packageNameFromLockKey(key: string): string | undefined {
+	const at = key.lastIndexOf("node_modules/");
+	if (at < 0) return undefined;
+	const name = key.slice(at + "node_modules/".length);
+	return name && !name.includes("/node_modules/") ? name : undefined;
+}
+
+/** Approximate Node's upward node_modules resolution inside an npm v2/v3 package-lock packages map. */
+function resolveNpmLockPackage(packages: Record<string, unknown>, fromKey: string, name: string): string | undefined {
+	let dir = fromKey;
+	for (;;) {
+		const candidate = `${dir ? `${dir}/` : ""}node_modules/${name}`;
+		if (packages[candidate]) return candidate;
+		if (!dir) return undefined;
+		const nested = dir.lastIndexOf("/node_modules/");
+		if (nested >= 0) dir = dir.slice(0, nested);
+		else if (dir.startsWith("node_modules/")) dir = "";
+		else {
+			const slash = dir.lastIndexOf("/");
+			dir = slash >= 0 ? dir.slice(0, slash) : "";
+		}
+	}
+}
+
+/**
+ * Runtime-reachability evidence from npm package-lock v2/v3. This is still
+ * static lockfile evidence rather than npm's full arborist algorithm: peer
+ * edges are included conservatively, root devDependencies are not runtime
+ * roots, and missing edges are ignored. A parse failure returns undefined so
+ * the caller keeps its conservative exact-token fallback.
+ */
+function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): NpmLockEvidence | undefined {
+	let lock: Record<string, unknown>;
+	try {
+		lock = JSON.parse(text) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+	const packages = recordValue(lock.packages);
+	if (!packages[""] || !Object.keys(packages).some((key) => key.includes("node_modules/"))) return undefined;
+	const present = new Set<string>();
+	const keyNames = new Map<string, string>();
+	for (const key of Object.keys(packages)) {
+		const name = packageNameFromLockKey(key);
+		if (!name) continue;
+		keyNames.set(key, name);
+		if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+	}
+	const rootEntry = recordValue(packages[""]);
+	const rootDeps = [...new Set([...Object.keys(recordValue(rootEntry.dependencies)), ...Object.keys(recordValue(rootEntry.optionalDependencies))])];
+	const queue: string[] = [];
+	for (const dep of rootDeps) {
+		const key = resolveNpmLockPackage(packages, "", dep);
+		if (key) queue.push(key);
+	}
+	const reachableNames = new Set<string>();
+	const seen = new Set<string>();
+	while (queue.length) {
+		const key = queue.shift()!;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const name = keyNames.get(key);
+		if (name) reachableNames.add(name);
+		for (const dep of dependencyNames(recordValue(packages[key]), false)) {
+			const depKey = resolveNpmLockPackage(packages, key, dep);
+			if (depKey && !seen.has(depKey)) queue.push(depKey);
+		}
+	}
+	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
+	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
+	return { present: [...present].sort(), reachable, unreached };
+}
+
+async function npmLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<NpmLockEvidence | undefined> {
+	for (const lockfile of ["package-lock.json", "npm-shrinkwrap.json"]) {
+		const file = path.join(root, lockfile);
+		if (!files.includes(file)) continue;
+		const data = await readLimited(file, facts, maxBytes);
+		if (!data) continue;
+		return npmLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS);
+	}
+	return undefined;
+}
+
 async function scanNodePackage(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pkgPath = path.join(root, "package.json");
 	if (!files.includes(pkgPath)) return;
 	facts.forms.add("node-package");
-	facts.nodePackage = { typeScript: false, nativeDependencies: [], lockfileNativeDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false, compileTimeJsSpecifiers: 0 };
+	facts.nodePackage = { typeScript: false, nativeDependencies: [], lockfileNativeDependencies: [], lockfileNativeUnreachedDependencies: [], lifecycleScripts: [], nodeBuiltinImports: [], scriptcEvidence: false, compileTimeJsSpecifiers: 0 };
 	const data = await readLimited(pkgPath, facts, maxBytes);
 	if (!data) return;
 	let pkg: Record<string, unknown>;
@@ -504,9 +607,11 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp"));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp")));
-	const lockfileNative = await lockfileNativeDependencies(root, files, facts, maxBytes,
+	const npmEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes);
+	const lockfileNative = npmEvidence ? npmEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
+	const unreachedNativeDependencies = (npmEvidence?.unreached ?? []).filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const scripts = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? pkg.scripts as Record<string, unknown> : {};
 	const lifecycleScripts = ["preinstall", "install", "postinstall", "prepare"].filter((name) => typeof scripts[name] === "string");
 	const tsFiles = files.filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"));
@@ -536,11 +641,15 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 		const sourceFallback = ["src/index.ts", "src/main.ts", "source/index.ts", "source/main.ts"].some((candidate) => fileSet.has(path.join(root, candidate)));
 		if (!fileSet.has(declared) && sourceFallback) missingDeclaredEntrypoint = pkg.main;
 	}
-	facts.nodePackage = { typeScript, nativeDependencies, lockfileNativeDependencies: transitiveNativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence, missingDeclaredEntrypoint, compileTimeJsSpecifiers };
+	facts.nodePackage = { typeScript, nativeDependencies, lockfileNativeDependencies: transitiveNativeDependencies, lockfileNativeUnreachedDependencies: unreachedNativeDependencies, lifecycleScripts, nodeBuiltinImports: [...nodeImports].sort(), scriptcEvidence, missingDeclaredEntrypoint, compileTimeJsSpecifiers };
 	diag(facts, "UKSCAN101", "info", "node", "Node/JavaScript package detected", undefined, pkgPath);
 	if (nativeDependencies.length) diag(facts, "UKSCAN102", "warning", "node", `native or prebuilt runtime dependency risk: ${nativeDependencies.join(", ")}`, "Bolo/browser execution needs a wasm or pure-JS replacement; unkernel needs aarch64 Linux builds");
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
-	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
+	if (transitiveNativeDependencies.length) {
+		const hint = npmEvidence ? "npm package-lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane" : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
+		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, hint);
+	}
+	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "npm package-lock evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
 	if (missingDeclaredEntrypoint) diag(facts, "UKSCAN110", "warning", "node", `declared package entrypoint is missing while TypeScript source is present: ${missingDeclaredEntrypoint}`, "prebuild the package or treat direct source execution as an explicit migration adaptation, not as unmodified application evidence");

@@ -357,6 +357,37 @@ test("Node lockfile transitive native evidence is exact-token evidence, not a su
 	}
 });
 
+test("npm package-lock reachability separates runtime transitive native risk from audit-only packages", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		const lock = (leftpadDeps: Record<string, string>) => JSON.stringify({
+			lockfileVersion: 3,
+			packages: {
+				"": { dependencies: { leftpad: "latest" } },
+				"node_modules/leftpad": { dependencies: leftpadDeps },
+				"node_modules/sharp": {},
+			},
+		});
+
+		writeFileSync(path.join(dir, "package-lock.json"), lock({}));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN109"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN112"), JSON.stringify(unreached.diagnostics));
+		assert.equal(route(unreached, "bolo").fit, "feasible");
+		assert.equal(route(unreached, "remote-native").fit, "fallback");
+
+		writeFileSync(path.join(dir, "package-lock.json"), lock({ sharp: "latest" }));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "bolo").fit, "fallback");
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("FastAPI and Pydantic do not become a false pyscriptc native-compile promise", async () => {
 	const dir = tempdir();
 	try {
