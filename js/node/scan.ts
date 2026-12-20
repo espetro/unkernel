@@ -440,9 +440,19 @@ interface WalkResult {
 	truncated: boolean;
 }
 
+const ROOT_SCAN_METADATA_FILE = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.yarnrc\.yml|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|requirements.*\.(?:txt|in)|Dockerfile|Containerfile|tsconfig\.json|scriptc\.config\.ts)$/;
+
 async function walk(root: string, maxFiles: number): Promise<WalkResult> {
 	const files: string[] = [];
+	const rootMetadata = new Set<string>();
 	let truncated = false;
+	for (const entry of await readdir(root, { withFileTypes: true })) {
+		if (!entry.isFile() || !ROOT_SCAN_METADATA_FILE.test(entry.name)) continue;
+		const full = path.join(root, entry.name);
+		rootMetadata.add(full);
+		if (files.length < maxFiles) files.push(full);
+		else truncated = true;
+	}
 	async function visit(dir: string, depth: number): Promise<void> {
 		if (files.length >= maxFiles || depth > 8) {
 			truncated = truncated || depth > 8;
@@ -457,7 +467,7 @@ async function walk(root: string, maxFiles: number): Promise<WalkResult> {
 			if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "dist" || entry.name === "__pycache__") continue;
 			const full = path.join(dir, entry.name);
 			if (entry.isDirectory()) await visit(full, depth + 1);
-			else if (entry.isFile()) files.push(full);
+			else if (entry.isFile() && !rootMetadata.has(full)) files.push(full);
 		}
 	}
 	await visit(root, 0);
