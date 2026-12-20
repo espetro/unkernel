@@ -611,6 +611,13 @@ it is killed. What the function returns ends it: nothing or a number is
 its exit status, a string or bytes go to its stdout, `{ signal: "TERM" }`
 kills it, and a throw prints the message and exits 1.
 
+For serverless or UI embeddings whose vsock handler cannot own long-running
+host I/O, `HostJobPump` can wrap the command table. `pump.needed()` observes
+queued work, `pump.pump()` starts or arranges it, and `pump.run(token)`
+executes it in a live host turn. Jobs and closures stay in the isolate that
+created the pump; ordinary applications do not need this lifecycle split.
+See [host commands](docs/1.sdk/3.commands.md#host-jobs) for the exact flow.
+
 ### Mount host files
 
 ```js
