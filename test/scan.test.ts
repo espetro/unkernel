@@ -1337,6 +1337,17 @@ test("the CLI emits schema-versioned JSON, markdown and strict failures", async 
 		const markdown = spawnSync(process.execPath, ["js/cli.ts", "scan", "--markdown", dir], { encoding: "utf8" });
 		assert.equal(markdown.status, 0);
 		assert.match(markdown.stdout, /unkernel migration scan/);
+		mkdirSync(path.join(dir, "aaa"));
+		writeFileSync(path.join(dir, "aaa", "noise.txt"), "noise\n");
+		const bounded = spawnSync(process.execPath, ["js/cli.ts", "scan", "--max-files", "1", "--max-bytes", "64", dir], { encoding: "utf8" });
+		assert.equal(bounded.status, 0, bounded.stderr);
+		const boundedReport = JSON.parse(bounded.stdout) as ScanReport;
+		assert.equal(boundedReport.stats.filesScanned, 1);
+		assert.equal(boundedReport.stats.truncated, true);
+		assert.ok(boundedReport.diagnostics.some((diagnostic) => diagnostic.code === "UKSCAN402"));
+		const invalidLimit = spawnSync(process.execPath, ["js/cli.ts", "scan", "--max-files", "many", dir], { encoding: "utf8" });
+		assert.equal(invalidLimit.status, 2);
+		assert.match(invalidLimit.stderr, /positive integer/);
 		const missing = spawnSync(process.execPath, ["js/cli.ts", "scan", path.join(dir, "missing")], { encoding: "utf8" });
 		assert.equal(missing.status, 2);
 	} finally {

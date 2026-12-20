@@ -44,7 +44,7 @@ const {
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
-const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] PATH
+const USAGE = `Usage: unkernel scan [--json|--markdown] [--strict] [--max-files N] [--max-bytes N] PATH
    or: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
@@ -314,6 +314,9 @@ root or Python project root: architecture, dependency and routing risks for
 unkernel, host-side WASI, Bolo, scriptc/pyscriptc or remote-native fallback.
 It does not execute or rewrite the workload. JSON is the default output;
 --markdown writes a report and --strict exits 1 on a blocker diagnostic.
+--max-files and --max-bytes raise or lower the bounded scan input limits
+(2000 files and 16 MiB by default); truncated scans report partial evidence
+explicitly.
 
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
@@ -331,10 +334,22 @@ if (args[0] === "scan") {
 	let markdown = false, strict = false;
 	const paths: string[] = [];
 	let bad: string | undefined;
-	for (const arg of scanArgs) {
+	let maxFiles: number | undefined, maxBytes: number | undefined;
+	const limit = (name: string, value: string | undefined): number | undefined => {
+		const n = value && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+		if (!Number.isSafeInteger(n) || n < 1) {
+			bad ??= `unkernel scan ${name} expects a positive integer`;
+			return undefined;
+		}
+		return n;
+	};
+	for (let i = 0; i < scanArgs.length; i++) {
+		const arg = scanArgs[i]!;
 		if (arg === "--json") markdown = false;
 		else if (arg === "--markdown") markdown = true;
 		else if (arg === "--strict") strict = true;
+		else if (arg === "--max-files") maxFiles = limit(arg, scanArgs[++i]);
+		else if (arg === "--max-bytes") maxBytes = limit(arg, scanArgs[++i]);
 		else if (arg.startsWith("-")) bad = `unknown scan option: ${arg}`;
 		else paths.push(arg);
 	}
@@ -345,7 +360,7 @@ if (args[0] === "scan") {
 	}
 	try {
 		const { scanReportMarkdown, scanWorkload } = await import("./node/scan.ts");
-		const report = await scanWorkload(paths[0]!);
+		const report = await scanWorkload(paths[0]!, { ...(maxFiles === undefined ? {} : { maxFiles }), ...(maxBytes === undefined ? {} : { maxBytes }) });
 		process.stdout.write(markdown ? scanReportMarkdown(report) : `${JSON.stringify(report, null, 2)}\n`);
 		process.exit(strict && report.diagnostics.some((d) => d.severity === "blocker") ? 1 : 0);
 	} catch (e) {
