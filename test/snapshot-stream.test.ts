@@ -207,12 +207,41 @@ test("legacy headers without cpus or devices decode with their defaults", async 
 	assert.deepEqual(got.devices, {});
 });
 
+test("fork disk overlays stream after memory chunks and round trip through irregular parts", async () => {
+	const snap = fixture();
+	const block = new Uint8Array(4096);
+	block[13] = 99;
+	snap.disks = [{ ...snap.disks[0]!, overlay: new Map([[3, block]]) }];
+	const contiguous = encodeSnapshot(snap);
+	const hlen = new DataView(contiguous.buffer, contiguous.byteOffset, contiguous.byteLength).getUint32(8, true);
+	const header = JSON.parse(new TextDecoder().decode(contiguous.subarray(12, 12 + hlen))) as { version: number; disks: Array<{ overlayBytes?: number }> };
+	assert.equal(header.version, 2);
+	assert.ok(header.disks[0]?.overlayBytes);
+	const encodedParts = [...encodeSnapshotParts(snap)];
+	const streamed = concat(encodedParts);
+	assert.deepEqual(streamed, contiguous);
+	assert.ok(encodedParts.some((part) => part.buffer === snap.memory.buffer), "memory chunks are zero-copy views");
+	assert.ok(encodedParts.some((part) => part === block), "overlay blocks are zero-copy views");
+	const got = await decodeSnapshotParts(split(contiguous, [1, 17, 4093, 8191]));
+	assertRoundTrip(snap, got);
+	assert.deepEqual(got.disks[0]?.overlay?.get(3), block);
+	assert.throws(() => decodeSnapshot(contiguous.subarray(0, contiguous.length - 1)), /invalid disk overlay|truncated/);
+	await assert.rejects(decodeSnapshotParts([contiguous.subarray(0, contiguous.length - 1)]), /invalid disk overlay|truncated/);
+	for (const delta of [-1, 1]) {
+		const bad = withHeader(contiguous, (h) => {
+			(h.disks as Array<{ overlayBytes: number }>)[0]!.overlayBytes += delta;
+		});
+		assert.throws(() => decodeSnapshot(bad), /invalid .*disk overlay/);
+		await assert.rejects(decodeSnapshotParts(split(bad, [5, 4093, 8191])), /invalid .*disk overlay/);
+	}
+});
+
 test("strict decoding rejects a bad magic, version and malformed sizes", async () => {
 	const bytes = encodeSnapshot(fixture());
 	assert.throws(() => decodeSnapshot(new Uint8Array(bytes.length)), /not an unkernel snapshot/);
 	await assert.rejects(decodeSnapshotParts([new Uint8Array(bytes.length)]), /not an unkernel snapshot/);
 	for (const [edit, pattern] of [
-		[(h: Record<string, unknown>) => { h.version = 2; }, /unsupported snapshot version 2/],
+		[(h: Record<string, unknown>) => { h.version = 3; }, /unsupported snapshot version 3/],
 		[(h: Record<string, unknown>) => { h.memoryBytes = 4096; }, /memoryBytes/],
 		[(h: Record<string, unknown>) => { h.inputBytes = -1; }, /inputBytes/],
 		[(h: Record<string, unknown>) => { h.chunks = 99; }, /chunks/],

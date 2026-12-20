@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Snapshot structural digests and provenance manifests: verification binds
-// the header, input, memory chunk indexes and memory bytes; manifests are
-// strict trusted-input metadata.
+// the header, input, memory chunk indexes and bytes, and fork disk overlays;
+// manifests are strict trusted-input metadata.
 //
 //   node --test test/snapshot-provenance.test.ts
 import test from "node:test";
@@ -64,6 +64,23 @@ function firstChunkContentOffset(bytes: Uint8Array): number {
 	const h = headerRange(bytes);
 	return h.at + h.bytes + h.inputBytes + 4;
 }
+
+test("a fork disk overlay is bound into streaming and contiguous verification", async () => {
+	const snap = fixture();
+	const block = new Uint8Array(4096);
+	block[13] = 99;
+	snap.disks = [{ ...snap.disks[0]!, overlay: new Map([[3, block]]) }];
+	const digest = await snapshotDigest(snap);
+	const bytes = encodeSnapshot(snap);
+	const streamed = await decodeSnapshotParts(split(bytes, [1, 23, 4093, 8191]), { digest });
+	assert.deepEqual(streamed.disks[0]?.overlay?.get(3), block);
+	const contiguous = await decodeSnapshotVerified(bytes, { digest });
+	assert.deepEqual(contiguous.disks[0]?.overlay?.get(3), block);
+	const bad = bytes.slice();
+	bad[bad.length - 1]! ^= 1;
+	await assert.rejects(decodeSnapshotParts([bad], { digest }), SnapshotIntegrityError);
+	await assert.rejects(decodeSnapshotVerified(bad, { digest }), SnapshotIntegrityError);
+});
 
 test("a snapshot digest verifies through streaming and contiguous restore", async () => {
 	const snap = fixture();
