@@ -399,6 +399,8 @@ Add immutable overlay generation semantics to the `CowDisk`/store abstraction. K
 
 Status: alpha implemented in fork PRs #19 and #20. PR #19 covers universal immutable chain semantics; PR #20 adds file-backed atomic batch persistence, catalogs, rewind-by-branch, chain-wide chunk deduplication and measurements. Generation deletion/GC is implemented in PR #28, per-generation batch compaction in PR #29, random-I/O reference coverage in PR #31, chain-depth flattening in PR #32, the opt-in Node data-disk/CLI path in PR #34, advisory host-local writer locking/concurrency lifecycle in PR #39, fail-closed external chunk-backend binding in PR #41, and worker/CLI-serializable HTTP object-backend configuration in PR #42, and rotating credential-file/unauthorized-refresh support in PR #43. Direct S3/R2-style SigV4 signing is implemented in PR #44, with rotating SigV4 credential files in PR #45. Remaining work: broader platform/filesystem power-loss validation, OPFS adapters, authenticating proxies or a fuller AWS credential-provider chain for object stores, list-capable external GC or catalog-owned reference indexing, snapshot-path composition, and disk growth/custom sizing.
 
+Do not add a generation-management CLI yet. The SDK already exposes list/fork/rewind/flatten/delete/GC, while a CLI would either duplicate the external chunk-store credential/spec parsing or be local-only and incomplete. It would also lengthen an already large unreviewed chain before maintainers accept the underlying catalog model. Reassess after PR #34/#39 land or a concrete integrator asks for operator tooling.
+
 ### 4.4 Streaming snapshot encode/decode
 
 Title: `streaming chunked snapshot encode/decode`
