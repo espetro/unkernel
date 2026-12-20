@@ -99,7 +99,24 @@ static int selfpipewide(unsigned long n, volatile unsigned long *out)
 /* One byte down and one byte back per iteration. The parent and child block
  * alternately, so each round trip forces parent->child and child->parent
  * address-space switches when they share a CPU. */
-static int pingpong(unsigned long n, int pin, int wide, volatile unsigned long *out)
+static int child_loop(unsigned long n, int downfd, int upfd, int wide, int pin)
+{
+	char c = 'x', r = 0;
+	unsigned long x = 0;
+	if (pin && pin_cpu0())
+		return 1;
+	for (unsigned long i = 0; i < n; i++) {
+		if (read_all(downfd, &r, 1) || write_all(upfd, &c, 1))
+			return 1;
+		if (wide)
+			x += wide_scan(i);
+		x += (unsigned char)r;
+	}
+	(void)x;
+	return 0;
+}
+
+static int pingpong(unsigned long n, int pin, int wide, const char *alt, volatile unsigned long *out)
 {
 	int down[2], up[2];
 	char c = 'x', r = 0;
@@ -113,16 +130,17 @@ static int pingpong(unsigned long n, int pin, int wide, volatile unsigned long *
 	if (!pid) {
 		close(down[1]);
 		close(up[0]);
-		if (pin && pin_cpu0())
-			_exit(1);
-		for (unsigned long i = 0; i < n; i++) {
-			if (read_all(down[0], &r, 1) || write_all(up[1], &c, 1))
-				_exit(1);
-			if (wide)
-				*out += wide_scan(i);
-			*out += (unsigned char)r;
+		if (alt) {
+			char iter[32], ifd[32], ofd[32], iswide[2], ispin[2];
+			snprintf(iter, sizeof(iter), "%lu", n);
+			snprintf(ifd, sizeof(ifd), "%d", down[0]);
+			snprintf(ofd, sizeof(ofd), "%d", up[1]);
+			snprintf(iswide, sizeof(iswide), "%d", wide != 0);
+			snprintf(ispin, sizeof(ispin), "%d", pin != 0);
+			execl(alt, alt, "child", iter, ifd, ofd, iswide, ispin, (char *)0);
+			_exit(127);
 		}
-		_exit(0);
+		_exit(child_loop(n, down[0], up[1], wide, pin));
 	}
 	close(down[0]);
 	close(up[1]);
@@ -144,8 +162,13 @@ static int pingpong(unsigned long n, int pin, int wide, volatile unsigned long *
 
 int main(int argc, char **argv)
 {
-	if (argc != 3) {
-		fprintf(stderr, "usage: %s noop|selfpipe|selfpipewide|pingpong|pingpongpin|pingpongwide|pingpongwidepin|getpid|spin ITERATIONS\n", argv[0]);
+	if (argc > 1 && !strcmp(argv[1], "child")) {
+		if (argc != 7)
+			return 2;
+		return child_loop(strtoul(argv[2], 0, 10), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]));
+	}
+	if (argc != 3 && argc != 4) {
+		fprintf(stderr, "usage: %s noop|selfpipe|selfpipewide|pingpong|pingpongpin|pingpongwide|pingpongwidepin|pingpongexecwide|pingpongexecwidepin ITERATIONS [ALT-BINARY]\n", argv[0]);
 		return 2;
 	}
 	unsigned long n = strtoul(argv[2], NULL, 10);
@@ -159,13 +182,21 @@ int main(int argc, char **argv)
 	} else if (!strcmp(argv[1], "selfpipewide")) {
 		rc = selfpipewide(n, &x);
 	} else if (!strcmp(argv[1], "pingpong")) {
-		rc = pingpong(n, 0, 0, &x);
+		rc = pingpong(n, 0, 0, 0, &x);
 	} else if (!strcmp(argv[1], "pingpongpin")) {
-		rc = pingpong(n, 1, 0, &x);
+		rc = pingpong(n, 1, 0, 0, &x);
 	} else if (!strcmp(argv[1], "pingpongwide")) {
-		rc = pingpong(n, 0, 1, &x);
+		rc = pingpong(n, 0, 1, 0, &x);
 	} else if (!strcmp(argv[1], "pingpongwidepin")) {
-		rc = pingpong(n, 1, 1, &x);
+		rc = pingpong(n, 1, 1, 0, &x);
+	} else if (!strcmp(argv[1], "pingpongexecwide")) {
+		if (argc != 4)
+			return 2;
+		rc = pingpong(n, 0, 1, argv[3], &x);
+	} else if (!strcmp(argv[1], "pingpongexecwidepin")) {
+		if (argc != 4)
+			return 2;
+		rc = pingpong(n, 1, 1, argv[3], &x);
 	} else if (!strcmp(argv[1], "getpid")) {
 		for (unsigned long i = 0; i < n; i++)
 			x += (unsigned long)getpid();
