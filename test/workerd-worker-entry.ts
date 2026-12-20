@@ -20,6 +20,7 @@ type VM = Awaited<ReturnType<typeof createKernelOn>>;
 let vmPromise: Promise<VM> | undefined;
 let output = "";
 let bootWait: Promise<number> | undefined;
+let invocationSnapshot: Uint8Array | undefined;
 const decoder = new TextDecoder();
 
 function watch(vm: VM): void {
@@ -97,6 +98,40 @@ export default {
 					restoreCreateMs,
 					restoredCommandMs,
 					snapshotEncodedBytes: encoded.byteLength,
+					exactState: output.includes("snap-42"),
+					stats: stats(restoredVm),
+					tail: output.slice(-300),
+				};
+				await restoredVm.stop().catch(() => {});
+				return Response.json(result);
+			}
+			if (path === "/snapshot-save") {
+				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, log: () => {} });
+				watch(vm);
+				const started = Date.now();
+				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
+				const readyMs = await waitFor("ready-42", 15000);
+				const snapshotStarted = Date.now();
+				invocationSnapshot = encodeSnapshot(await vm.snapshot());
+				const snapshotMs = Date.now() - snapshotStarted;
+				await vm.stop().catch(() => {});
+				return Response.json({ ok: true, mode: "snapshot-save", ms: Date.now() - started, readyMs, snapshotMs, snapshotEncodedBytes: invocationSnapshot.byteLength, stats: stats(vm), tail: output.slice(-200) });
+			}
+			if (path === "/snapshot-restore") {
+				if (!invocationSnapshot) return Response.json({ ok: false, error: "no invocation snapshot", tail: output.slice(-300) }, { status: 500 });
+				const started = Date.now();
+				const restoreStarted = Date.now();
+				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: 128, vsock: false, restore: decodeSnapshot(invocationSnapshot), log: () => {} });
+				watch(restoredVm);
+				const restoreCreateMs = Date.now() - restoreStarted;
+				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
+				const restoredCommandMs = await waitFor("restored-42", 15000);
+				const result = {
+					ok: true,
+					mode: "snapshot-restore",
+					ms: Date.now() - started,
+					restoreCreateMs,
+					restoredCommandMs,
 					exactState: output.includes("snap-42"),
 					stats: stats(restoredVm),
 					tail: output.slice(-300),
