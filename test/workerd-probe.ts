@@ -22,7 +22,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workerdVersion = "1.20261207.1";
 const esbuildVersion = "0.28.2";
 const compatibilityDate = "2026-12-20";
-const memoryMiB = 128;
+const memoryMiB = 45;
 
 interface Options {
 	kernel: string;
@@ -233,7 +233,7 @@ try {
 		const server = await serve();
 		try {
 			console.error(`single round ${round + 1}: requesting on ${server.port}`);
-			const result = await getJson(server.port, "/single", 20_000);
+			const result = await getJson(server.port, `/single?memory=${memoryMiB}`, 20_000);
 			console.error(`single round ${round + 1}: ${result.ms} ms`);
 			if (!result.tail?.includes("single-42")) throw new Error(`single round ${round + 1} missed exact output`);
 			if (result.stats?.jit?.enabled !== false || result.stats?.jit?.compiled !== 0 || result.stats?.jit?.failed !== 0) {
@@ -266,7 +266,7 @@ try {
 	let snapshotRestore: any;
 	try {
 		console.error(`snapshot: requesting on ${snapshotServer.port}`);
-		snapshotRestore = await getJson(snapshotServer.port, "/snapshot", 20_000);
+		snapshotRestore = await getJson(snapshotServer.port, `/snapshot?memory=${memoryMiB}`, 20_000);
 		console.error(`snapshot: snapshot ${snapshotRestore.snapshotMs} ms, restore command ${snapshotRestore.restoredCommandMs} ms`);
 		if (snapshotRestore.exactState !== true) throw new Error(`snapshot/restore missed exact file state: ${JSON.stringify(snapshotRestore)}`);
 		if (!(snapshotRestore.snapshotMs > 0) || !(snapshotRestore.restoredCommandMs > 0) || !(snapshotRestore.snapshotEncodedBytes > 0)) {
@@ -307,7 +307,7 @@ try {
 	let cpuProbe: any;
 	try {
 		console.error(`cpu-probe: requesting on ${cpuServer.port}`);
-		cpuProbe = await getJson(cpuServer.port, "/cpu", 30_000);
+		cpuProbe = await getJson(cpuServer.port, `/cpu?memory=${memoryMiB}`, 30_000);
 		if (!(cpuProbe.shellLoopMs > 0) || !(cpuProbe.sha25620MiBMs > 0) || cpuProbe.exactHash !== true) throw new Error(`cpu probe missed positive measurements or exact hash: ${JSON.stringify(cpuProbe)}`);
 		if (cpuProbe.stats?.jit?.enabled !== false || cpuProbe.stats?.jit?.compiled !== 0 || cpuProbe.stats?.jit?.failed !== 0) {
 			throw new Error(`cpu probe did not keep the JIT disabled cleanly: ${JSON.stringify(cpuProbe.stats?.jit)}`);
@@ -373,9 +373,9 @@ try {
 	let crossSnapshotRestore: any;
 	try {
 		console.error(`cross-snapshot: saving on ${crossSnapshotServer.port}`);
-		crossSnapshotSave = await getJson(crossSnapshotServer.port, "/snapshot-save", 20_000);
+		crossSnapshotSave = await getJson(crossSnapshotServer.port, `/snapshot-save?memory=${memoryMiB}`, 20_000);
 		console.error(`cross-snapshot: snapshot ${crossSnapshotSave.snapshotMs} ms, deflate ${crossSnapshotSave.compressionMs} ms to ${crossSnapshotSave.snapshotCompressedBytes}/${crossSnapshotSave.snapshotEncodedBytes} bytes; restoring in a later invocation`);
-		crossSnapshotRestore = await getJson(crossSnapshotServer.port, "/snapshot-restore", 20_000);
+		crossSnapshotRestore = await getJson(crossSnapshotServer.port, `/snapshot-restore?memory=${memoryMiB}`, 20_000);
 		console.error(`cross-snapshot: restore command ${crossSnapshotRestore.restoredCommandMs} ms`);
 		if (crossSnapshotRestore.exactState !== true) throw new Error(`cross-invocation snapshot/restore missed exact file state: ${JSON.stringify(crossSnapshotRestore)}`);
 		if (!(crossSnapshotSave.snapshotMs > 0) || !(crossSnapshotSave.compressionMs >= 0) || !(crossSnapshotRestore.decompressionMs >= 0) || !(crossSnapshotRestore.restoredCommandMs > 0) || !(crossSnapshotSave.snapshotEncodedBytes > 0) || !(crossSnapshotSave.snapshotCompressedBytes > 0) || crossSnapshotSave.snapshotCompressedBytes >= crossSnapshotSave.snapshotEncodedBytes) {
@@ -392,7 +392,7 @@ try {
 	let nowait: any;
 	try {
 		console.error(`nowait: requesting on ${nowaitServer.port}`);
-		await getJson(nowaitServer.port, "/boot-nowait", 5000);
+		await getJson(nowaitServer.port, `/boot-nowait?memory=${memoryMiB}`, 5000);
 		console.error("nowait: probing");
 		nowait = await probeUntil(nowaitServer.port, true, 2000);
 		console.error(`nowait: booted=${nowait.booted} after ${nowait.harnessMs} ms`);
@@ -406,7 +406,7 @@ try {
 	let finiteWarmRun: any;
 	try {
 		console.error(`waituntil: requesting on ${waitServer.port}`);
-		await getJson(waitServer.port, "/boot-waituntil", 5000);
+		await getJson(waitServer.port, `/boot-waituntil?memory=${memoryMiB}`, 5000);
 		// Give the waitUntil invocation room to finish CPU work before the later
 		// probe invocation. Probing immediately can serialize behind that work in
 		// the same isolate and measures probe contention rather than lifetime.
@@ -433,7 +433,7 @@ try {
 	let warmRun: any;
 	try {
 		console.error(`keepalive: requesting on ${keepServer.port}`);
-		await getJson(keepServer.port, "/boot-keepalive", 5000);
+		await getJson(keepServer.port, `/boot-keepalive?memory=${memoryMiB}`, 5000);
 		console.error("keepalive: probing");
 		keepalive = await probeUntil(keepServer.port, true, 10000);
 		console.error(`keepalive: booted=${keepalive.booted} after ${keepalive.harnessMs} ms`);
@@ -531,7 +531,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. cpuProbe measures post-boot wall-clock cost for a 20,000-iteration BusyBox shell arithmetic loop and a 20 MiB sha256sum pipeline under the blocked-codegen fallback, then compares them with the same kernel and commands in Node with the JIT enabled; those microbenchmarks compare CPU fallback cost, not boot time. memoryProbe scans single-boot success/refusal at every whole MiB size from 32 through 46, then snapshots/restores at the lowest bootable size plus 48 and 64 MiB, while the main scenarios use 128 MiB. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. cpuProbe measures post-boot wall-clock cost for a 20,000-iteration BusyBox shell arithmetic loop and a 20 MiB sha256sum pipeline under the blocked-codegen fallback, then compares them with the same kernel and commands in Node with the JIT enabled; those microbenchmarks compare CPU fallback cost, not boot time. memoryProbe scans single-boot success/refusal at every whole MiB size from 32 through 46, then snapshots/restores at the lowest bootable size plus 48 and 64 MiB, while the main scenarios use the measured 45 MiB floor. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
