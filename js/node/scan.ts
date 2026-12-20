@@ -111,6 +111,11 @@ interface Facts {
 
 const ROUTE_ORDER: ScanRoute[] = ["unkernel", "host-wasi", "bolo", "scriptc", "pyscriptc", "remote-native"];
 const NATIVE_NODE_DEPS = new Set(["sharp", "sqlite3", "better-sqlite3", "bcrypt", "canvas", "node-gyp", "node-gyp-build", "node-sass", "grpc", "sqlite", "lmdb", "level", "re2"]);
+const NATIVE_NODE_PLATFORM_PACKAGE = /^@(?:img|esbuild|rollup|oxc-transform|swc|biomejs|parcel|resvg|lmdb|node-rs|napi-rs)\/.*(?:linux|darwin|win32|android|freebsd|openbsd|openharmony)(?:[-_.]|$)/;
+
+function isNativeNodePackage(name: string, nativeNames: ReadonlySet<string> = NATIVE_NODE_DEPS): boolean {
+	return nativeNames.has(name) || name.includes("node-gyp") || NATIVE_NODE_PLATFORM_PACKAGE.test(name);
+}
 const NATIVE_PYTHON_DEPS = new Set(["numpy", "scipy", "pandas", "cryptography", "psycopg", "psycopg2", "psycopg2-binary", "pillow", "lxml", "uvloop", "orjson", "pydantic-core", "pyarrow", "torch", "tensorflow"]);
 const FASTAPI_REVIEW_FEATURES: Array<[string, RegExp]> = [
 	["dependency injection", /\b(?:Depends|Security)\s*\(/],
@@ -570,7 +575,7 @@ function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): 
 		if (name && !keyNames.has(target)) keyNames.set(target, name);
 	}
 	const present = new Set<string>();
-	for (const name of keyNames.values()) if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+	for (const name of keyNames.values()) if (isNativeNodePackage(name, nativeNames)) present.add(name);
 	const rootEntry = recordValue(packages[""]);
 	const rootDeps = [...new Set([...Object.keys(recordValue(rootEntry.dependencies)), ...Object.keys(recordValue(rootEntry.optionalDependencies))])];
 	const queue: string[] = [];
@@ -725,7 +730,7 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 	const rootDeps = importerDeps.get(".") ?? [];
 	if (!rootDeps.length || !snapshotDeps.size) return undefined;
 	const present = new Set<string>();
-	for (const name of snapshotNames.values()) if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+	for (const name of snapshotNames.values()) if (isNativeNodePackage(name, nativeNames)) present.add(name);
 	const resolve = (dep: PnpmDependency, fromKey: string): string | undefined => {
 		if (!dep.version) {
 			precisionFailure = true;
@@ -911,7 +916,7 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 			const list = byName.get(name) ?? [];
 			list.push(entry);
 			byName.set(name, list);
-			if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+			if (isNativeNodePackage(name, nativeNames)) present.add(name);
 		}
 	}
 	if (!entries.length || !byName.size) return undefined;
@@ -964,8 +969,8 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	facts.target.runtime = "node";
 	const runtimeDeps = depsOf({ dependencies: pkg.dependencies, optionalDependencies: pkg.optionalDependencies });
 	const allDeps = depsOf(pkg);
-	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp"));
-	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp")));
+	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => isNativeNodePackage(name));
+	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (isNativeNodePackage(name)));
 	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
 	const lockfileNative = structuredEvidence ? structuredEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);

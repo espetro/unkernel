@@ -415,6 +415,28 @@ snapshots:
 	}
 });
 
+test("scoped platform packages are native evidence without flagging wasm bindings", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({
+			packages: {
+				"": { dependencies: { leftpad: "latest" } },
+				"node_modules/leftpad": { dependencies: { "@esbuild/linux-arm64": "latest" } },
+				"node_modules/@esbuild/linux-arm64": {},
+				"node_modules/@oxc-transform/binding-wasm32-wasi": {},
+			},
+		}));
+		const report = await scanWorkload(dir);
+		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
+		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
+		assert.match(diagnostic.message, /@esbuild\/linux-arm64/);
+		assert.doesNotMatch(diagnostic.message, /binding-wasm32-wasi/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("npm workspace links reach workspace dependency edges", async () => {
 	const dir = tempdir();
 	try {
