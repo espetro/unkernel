@@ -109,6 +109,27 @@ export interface MountStats {
 	bytesWritten: number;
 }
 
+/**
+ * A change the host made in a mounted file system behind the guest. `path`
+ * (and `to`) is inside the mount, in absolute form (`/src/index.ts`), not a
+ * guest path and not the mount root itself. `directory` marks the target a
+ * directory; it matters for a delete whose inode the guest never cached.
+ */
+export type MountFsChange =
+	| {
+		/** data written or truncated, metadata changed, a path created, or a path deleted */
+		type: "write" | "attrib" | "create" | "delete";
+		path: string;
+		directory?: boolean;
+	}
+	| {
+		/** `path` was renamed to `to`, inside the same mount */
+		type: "rename";
+		path: string;
+		to: string;
+		directory?: boolean;
+	};
+
 /** A host file system mounted in the guest (vm.mount(), createKernel({ mounts })). */
 export interface Mount {
 	/** The guest path. */
@@ -119,6 +140,16 @@ export interface Mount {
 	readonly stats: MountStats;
 	/** Unmount it in the guest and stop serving it. Rejects with a MountError EBUSY while a guest process uses it. */
 	unmount(opts?: { timeout?: number }): Promise<void>;
+	/**
+	 * Tell the guest that the host changed `change` behind its back, and resolve only after the guest
+	 * has revalidated the names and attributes involved, dropped cached file data for a write, and
+	 * raised the matching fsnotify event (inotify included). A program started after it resolves
+	 * therefore sees the change without waiting out the mount's 1 s attribute cache. The guest
+	 * verifies the state (a delete's path is gone, a rename's target exists) and rejects instead of
+	 * reporting a change it cannot confirm. Needs a kernel and base with `kw9pnotify`; on an older
+	 * one it rejects with a MountError ENODEV or ENOENT.
+	 */
+	notifyChange(change: MountFsChange, opts?: { timeout?: number }): Promise<void>;
 }
 
 /** @internal Host file systems as a snapshot keeps them (in VsockSnapshot.mounts). */
@@ -144,6 +175,7 @@ export function snapshotMountMismatch(saved: MountsSnapshot | undefined, given: 
 	return null;
 }
 
+const pathBytes = new TextEncoder();
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
 const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout", "inodes"]);
@@ -173,6 +205,14 @@ export function normalizeMountPath(path: string): string {
 	return `/${parts.join("/")}`;
 }
 
+/** A path inside a mount for notifyChange: absolute form, no root, dot parts or NUL. */
+function normalizeNotifyPath(path: string, what: string): string {
+	if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0")) throw new MountError("EINVAL", `${what} ${JSON.stringify(path)}: an absolute path inside the mount`);
+	const parts = path.split("/").filter((p) => p && p !== ".");
+	if (!parts.length || parts.includes("..")) throw new MountError("EINVAL", `${what} ${JSON.stringify(path)}: a path below the mount root, not the root itself`);
+	return `/${parts.join("/")}`;
+}
+
 /** @internal */
 export type Parsed = { path: string; fs: FsSource; opts: MountOptions };
 
@@ -194,6 +234,7 @@ class MountHandle implements Mount {
 	readonly readOnly: boolean;
 	state: "mounting" | "mounted" | "unmounting" | "gone" = "mounting";
 	#table: MountTable;
+	#notifyQueue: Promise<void> = Promise.resolve();
 
 	constructor(table: MountTable, exp: P9Export, path: string, readOnly: boolean) {
 		this.#table = table;
@@ -219,6 +260,13 @@ class MountHandle implements Mount {
 
 	unmount(opts: { timeout?: number } = {}): Promise<void> {
 		return this.#table.unmount(this, opts);
+	}
+
+	notifyChange(change: MountFsChange, opts: { timeout?: number } = {}): Promise<void> {
+		// Events and their cache invalidations stay in call order for one mount.
+		const run = this.#notifyQueue.then(() => this.#table.notifyChange(this, change, opts), () => this.#table.notifyChange(this, change, opts));
+		this.#notifyQueue = run;
+		return run;
 	}
 }
 
@@ -405,6 +453,44 @@ export class MountTable {
 	/** @internal A handle is gone: free its path. */
 	release(h: MountHandle): void {
 		if (this.#mounts.get(h.path) === h) this.#mounts.delete(h.path);
+	}
+
+	async notifyChange(h: MountHandle, change: MountFsChange, opts: { timeout?: number }): Promise<void> {
+		const vsock = this.#vsock;
+		if (!vsock) throw new MountError("ENODEV", "host file-system notifications need the vsock device");
+		if (this.#down) throw new MountError("ECONNABORTED", "the kernel exited");
+		if (!h.mounted) throw new MountError("ENOENT", `${h.path}: not mounted`);
+		if (!change || typeof change !== "object") throw new MountError("EINVAL", "a mount change is an object");
+		if (change.type !== "rename" && "to" in change) throw new MountError("EINVAL", `${change.type} takes no to path`);
+		if (!["write", "attrib", "create", "delete", "rename"].includes(change.type)) throw new MountError("EINVAL", `unknown mount change type ${JSON.stringify((change as { type: string }).type)}`);
+		const rel = normalizeNotifyPath(change.path, "change path");
+		const to = change.type === "rename" ? normalizeNotifyPath(change.to, "rename target") : undefined;
+		const full = `${h.path}${rel}`;
+		const fullTo = to ? `${h.path}${to}` : undefined;
+		if (pathBytes.encode(full).length >= 4096 || (fullTo && pathBytes.encode(fullTo).length >= 4096)) throw new MountError("EINVAL", `notify ${h.path}: the guest path is too long`);
+		const args = ["9pnotify", ...(change.directory ? ["-d"] : []), change.type, full, ...(fullTo ? [fullTo] : [])];
+		let r: ExecResult<string>;
+		try {
+			r = await guestRun(vsock, KWBOX, args, opts.timeout ?? DEFAULT_TIMEOUT_MS);
+		} catch (e) {
+			const code = e instanceof PtyError ? e.code : "";
+			const msg = (e as Error)?.message ?? String(e);
+			if (this.#down || code === "ECONNABORTED" || code === "ECONNRESET") throw new MountError("ECONNABORTED", `notify ${h.path}: the kernel exited`, e);
+			if (code === "ETIMEDOUT") throw new MountError("ETIMEDOUT", `notify ${h.path}: ${msg}`, e);
+			if (code === "EREMOTE" && noKwbox(msg)) throw new MountError("ENOENT", `notify ${h.path}: the guest has no ${KWBOX} (a base from before kwbox)`, e);
+			throw new MountError("EREMOTE", `notify ${h.path}: ${msg}`, e);
+		}
+		if (r.exitCode !== 0) {
+			const text = (r.stderr || r.stdout).trim().split("\n").pop() ?? "";
+			const errno = Number(/\(errno (\d+)\)\s*$/.exec(text)?.[1] ?? 0);
+			const why = `notify ${h.path}: ${text.replace(/^kw9pnotify: /, "").replace(/\s*\(errno \d+\)\s*$/, "") || `kw9pnotify exited with ${r.exitCode ?? `signal ${r.signal}`}`}`;
+			if (errno === 2 && /open \/dev\/kw9pnotify/.test(text)) throw new MountError("ENOENT", `${why} (a base or kernel without host file-system notifications)`);
+			if (errno === 2) throw new MountError("ENOENT", why);
+			if (!errno && /TOOL one of/.test(text)) throw new MountError("ENOENT", `${why} (a base from before kw9pnotify)`);
+			if (errno === 16) throw new MountError("EBUSY", why);
+			if (errno === 19 || errno === 25 || errno === 38) throw new MountError("ENODEV", `${why} (the guest's kernel has no host file-system notifications)`);
+			throw new MountError("EREMOTE", why);
+		}
 	}
 
 	async unmount(h: MountHandle, opts: { timeout?: number }): Promise<void> {

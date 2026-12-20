@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Quim T." <26749475+espetro@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:53:11 +0000
+Subject: [PATCH] 9p: add host change notifications
+
+The 9p protocol gives a server no way to report a change made behind the
+client. Add /dev/kw9pnotify as a confirmation channel for a host which
+has already changed a path: the ioctl looks the path up with LOOKUP_REVAL
+before raising the matching fsnotify event, so cached names, attributes
+and file data are dropped first. A write also invalidates the page cache
+explicitly; a delete or rename is refused when the state visible to the
+client does not match the event, letting the host use the ioctl as
+confirmation that a program started next sees the change.
+
+Make LOOKUP_REVAL mean what namei.h documents for the metatimeout cache:
+positive attributes are refreshed even inside the timeout and negative
+dentries are not trusted.
+---
+ fs/9p/Makefile                  |   1 +
+ fs/9p/v9fs.c                    |   8 +
+ fs/9p/v9fs_vfs.h                |   2 +
+ fs/9p/vfs_dentry.c              |   4 +-
+ fs/9p/vfs_notify.c              | 337 ++++++++++++++++++++++++++++++++
+ include/uapi/linux/kw9pnotify.h |  45 +++++
+ 6 files changed, 395 insertions(+), 2 deletions(-)
+ create mode 100644 fs/9p/vfs_notify.c
+ create mode 100644 include/uapi/linux/kw9pnotify.h
+
+diff --git a/fs/9p/Makefile b/fs/9p/Makefile
+--- a/fs/9p/Makefile
++++ b/fs/9p/Makefile
+@@ -9,6 +9,7 @@ obj-$(CONFIG_9P_FS) := 9p.o
+ 	vfs_file.o \
+ 	vfs_dir.o \
+ 	vfs_dentry.o \
++	vfs_notify.o \
+ 	v9fs.o \
+ 	fid.o  \
+ 	xattr.o
+diff --git a/fs/9p/v9fs.c b/fs/9p/v9fs.c
+--- a/fs/9p/v9fs.c
++++ b/fs/9p/v9fs.c
+@@ -765,9 +765,16 @@ static int __init init_v9fs(void)
+ 		pr_err("Failed to register filesystem\n");
+ 		goto out_sysfs_cleanup;
+ 	}
++	err = v9fs_notify_init();
++	if (err < 0) {
++		pr_err("Failed to register kw9pnotify\n");
++		goto out_unregister;
++	}
+ 
+ 	return 0;
+ 
++out_unregister:
++	unregister_filesystem(&v9fs_fs_type);
+ out_sysfs_cleanup:
+ 	v9fs_sysfs_cleanup();
+ 
+@@ -784,6 +791,7 @@ static int __init init_v9fs(void)
+ 
+ static void __exit exit_v9fs(void)
+ {
++	v9fs_notify_exit();
+ 	v9fs_sysfs_cleanup();
+ 	v9fs_destroy_inode_cache();
+ 	unregister_filesystem(&v9fs_fs_type);
+diff --git a/fs/9p/v9fs_vfs.h b/fs/9p/v9fs_vfs.h
+--- a/fs/9p/v9fs_vfs.h
++++ b/fs/9p/v9fs_vfs.h
+@@ -98,5 +98,7 @@ static inline bool v9fs_attr_expired(struct inode *inode)
+ }
+ 
+ int v9fs_open_to_dotl_flags(int flags);
++int v9fs_notify_init(void);
++void v9fs_notify_exit(void);
+ 
+ #endif
+diff --git a/fs/9p/vfs_dentry.c b/fs/9p/vfs_dentry.c
+--- a/fs/9p/vfs_dentry.c
++++ b/fs/9p/vfs_dentry.c
+@@ -147,10 +147,10 @@ static int __v9fs_lookup_revalidate(struct dentry *dentry, unsigned int flags)
+ 
+ 	inode = d_inode(dentry);
+ 	if (!inode)
+-		return !v9fs_ndentry_is_expired(dentry);
++		return !(flags & LOOKUP_REVAL) && !v9fs_ndentry_is_expired(dentry);
+ 
+ 	v9inode = V9FS_I(inode);
+-	if (v9fs_attr_expired(inode))
++	if ((flags & LOOKUP_REVAL) || v9fs_attr_expired(inode))
+ 		v9inode->cache_validity |= V9FS_INO_INVALID_ATTR;
+ 	if (v9inode->cache_validity & V9FS_INO_INVALID_ATTR) {
+ 		int retval;
+diff --git a/fs/9p/vfs_notify.c b/fs/9p/vfs_notify.c
+new file mode 100644
+--- /dev/null
++++ b/fs/9p/vfs_notify.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2026 Quim T. <26749475+espetro@users.noreply.github.com>
++ *
++ * Host-change notification for 9p mounts (/dev/kw9pnotify). The stock 9p
++ * protocol cannot report a change made behind the client. This ioctl is the
++ * guest's confirmation channel for a host that already made the change: the
++ * path is looked up with LOOKUP_REVAL before the event is raised, so cached
++ * names, attributes and file data cannot survive it.
++ */
++
++#include <linux/capability.h>
++#include <linux/dcache.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/fsnotify.h>
++#include <linux/kw9pnotify.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/namei.h>
++#include <linux/pagemap.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <net/9p/9p.h>
++#include <net/9p/client.h>
++
++#include "v9fs.h"
++#include "v9fs_vfs.h"
++
++/* Split an absolute path in place into parent and final name. */
++static int kw9pnotify_split(char *path, char *name)
++{
++	char *slash;
++	size_t len;
++
++	if (path[0] != '/')
++		return -EINVAL;
++	slash = strrchr(path, '/');
++	len = strlen(slash + 1);
++	if (!len || len > NAME_MAX || !strcmp(slash + 1, ".") || !strcmp(slash + 1, ".."))
++		return -EINVAL;
++	strscpy(name, slash + 1, NAME_MAX + 1);
++	if (slash == path)
++		slash[1] = '\0';
++	else
++		*slash = '\0';
++	return 0;
++}
++
++static int kw9pnotify_parent(const char *name, struct path *path)
++{
++	struct inode *inode;
++	int err;
++
++	err = kern_path(name, LOOKUP_FOLLOW | LOOKUP_REVAL, path);
++	if (err)
++		return err;
++	inode = d_inode(path->dentry);
++	if (!inode || !S_ISDIR(inode->i_mode)) {
++		err = -ENOTDIR;
++		goto out;
++	}
++	if (path->mnt->mnt_sb->s_type != &v9fs_fs_type) {
++		err = -EINVAL;
++		goto out;
++	}
++	return 0;
++out:
++	path_put(path);
++	return err;
++}
++
++/* Look up a path whose state the host has already changed, trusting no cache. */
++static int kw9pnotify_lookup(const char *name, struct path *parent, struct path *target)
++{
++	int err;
++
++	err = kern_path(name, LOOKUP_REVAL, target);
++	if (err)
++		return err;
++	if (target->mnt != parent->mnt || target->dentry->d_parent != parent->dentry ||
++	    target->mnt->mnt_sb->s_type != &v9fs_fs_type) {
++		path_put(target);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/* The dentry of a child if one is in the dcache now; no server round trip. */
++static struct dentry *kw9pnotify_cached(struct dentry *parent, const char *name)
++{
++	struct qstr q = { .name = (const unsigned char *)name, .len = strlen(name) };
++	struct dentry *dentry = try_lookup_noperm(&q, parent);
++
++	return IS_ERR(dentry) ? NULL : dentry;
++}
++
++static void kw9pnotify_emit(struct path *parent, struct dentry *dentry,
++			    struct inode *inode, const char *name, u32 mask, u32 cookie)
++{
++	struct qstr q = { .name = (const unsigned char *)name, .len = strlen(name) };
++
++	if (!inode && dentry)
++		inode = d_inode(dentry);
++	if (inode && S_ISDIR(inode->i_mode))
++		mask |= FS_ISDIR;
++	if (dentry)
++		fsnotify(mask, dentry, FSNOTIFY_EVENT_DENTRY, d_inode(parent->dentry),
++			 &q, NULL, cookie);
++	else
++		fsnotify(mask, inode, FSNOTIFY_EVENT_INODE, d_inode(parent->dentry),
++			 &q, NULL, cookie);
++}
++
++/* Revalidate and invalidate first; queue the fsnotify event only after that. */
++static int kw9pnotify_write(struct path *parent, const char *full, const char *name, u32 type)
++{
++	struct inode *inode;
++	struct dentry *dentry;
++	struct path target;
++	u32 mask;
++	int err;
++
++	err = kw9pnotify_lookup(full, parent, &target);
++	if (err)
++		return err;
++	dentry = target.dentry;
++	inode = d_inode(dentry);
++	if (!inode) {
++		path_put(&target);
++		return -ENOENT;
++	}
++	if (type == KW9PNOTIFY_CREATE) {
++		kw9pnotify_emit(parent, dentry, inode, name, FS_CREATE, 0);
++	} else {
++		if (type == KW9PNOTIFY_WRITE) {
++			err = invalidate_inode_pages2(inode->i_mapping);
++			if (err) {
++				path_put(&target);
++				return err;
++			}
++			mask = FS_MODIFY;
++		} else {
++			mask = FS_ATTRIB;
++		}
++		/* File events notify both the child and a parent watching it. */
++		fsnotify_dentry(dentry, mask);
++	}
++	path_put(&target);
++	return 0;
++}
++
++static int kw9pnotify_delete(struct path *parent, const char *full, const char *name, bool isdir)
++{
++	struct dentry *cached, *dentry = NULL;
++	struct inode *inode = NULL;
++	struct path target;
++	u32 mask;
++	int err;
++
++	/* Use the cached inode as the event object when the name was ever looked up. */
++	cached = kw9pnotify_cached(parent->dentry, name);
++	if (cached) {
++		if (d_inode(cached))
++			inode = igrab(d_inode(cached));
++		dput(cached);
++	}
++	err = kern_path(full, LOOKUP_REVAL, &target);
++	if (!err) {
++		path_put(&target);
++		err = -EEXIST;
++		goto out;
++	}
++	if (err != -ENOENT)
++		goto out;
++	err = 0;
++	dentry = kw9pnotify_cached(parent->dentry, name);
++	mask = FS_DELETE | (isdir ? FS_ISDIR : 0);
++	kw9pnotify_emit(parent, inode ? NULL : dentry, inode, name, mask, 0);
++out:
++	if (dentry)
++		dput(dentry);
++	if (inode)
++		iput(inode);
++	return err;
++}
++
++static int kw9pnotify_rename(struct path *old_parent, const char *old_full, const char *old_name,
++			     const char *new_full, struct kw9pnotify_event *event)
++{
++	char new_name[NAME_MAX + 1];
++	struct path new_parent, target, old_target;
++	struct dentry *old_dentry = NULL, *new_dentry;
++	struct inode *inode;
++	u32 mask, cookie;
++	int err;
++
++	err = kw9pnotify_split(event->new_path, new_name);
++	if (err)
++		return err;
++	err = kw9pnotify_parent(event->new_path, &new_parent);
++	if (err)
++		return err;
++	if (new_parent.mnt != old_parent->mnt) {
++		err = -EINVAL;
++		goto out_parent;
++	}
++
++	err = kern_path(old_full, LOOKUP_REVAL, &old_target);
++	if (!err) {
++		path_put(&old_target);
++		err = -EEXIST;
++		goto out_parent;
++	}
++	if (err != -ENOENT)
++		goto out_parent;
++	err = kw9pnotify_lookup(new_full, &new_parent, &target);
++	if (err)
++		goto out_parent;
++
++	inode = d_inode(target.dentry);
++	if (!inode) {
++		err = -ENOENT;
++		goto out_target;
++	}
++	mask = S_ISDIR(inode->i_mode) ? FS_ISDIR : 0;
++	cookie = fsnotify_get_cookie();
++	old_dentry = kw9pnotify_cached(old_parent->dentry, old_name);
++	new_dentry = target.dentry;
++	kw9pnotify_emit(old_parent, old_dentry, inode, old_name, FS_MOVED_FROM | mask, cookie);
++	kw9pnotify_emit(&new_parent, new_dentry, inode, new_name, FS_MOVED_TO | mask, cookie);
++	err = 0;
++out_target:
++	path_put(&target);
++out_parent:
++	if (old_dentry)
++		dput(old_dentry);
++	path_put(&new_parent);
++	return err;
++}
++
++static int kw9pnotify_event(struct kw9pnotify_event *event)
++{
++	char name[NAME_MAX + 1];
++	struct path parent;
++	char *full, *new_full = NULL;
++	int err;
++
++	if (event->type < KW9PNOTIFY_WRITE || event->type > KW9PNOTIFY_RENAME ||
++	    (event->flags & ~KW9PNOTIFY_DIRECTORY) || event->reserved[0] || event->reserved[1])
++		return -EINVAL;
++	if (!strnlen(event->path, sizeof(event->path)) ||
++	    strnlen(event->path, sizeof(event->path)) == sizeof(event->path))
++		return -EINVAL;
++	if (event->type == KW9PNOTIFY_RENAME &&
++	    (!strnlen(event->new_path, sizeof(event->new_path)) ||
++	     strnlen(event->new_path, sizeof(event->new_path)) == sizeof(event->new_path)))
++		return -EINVAL;
++
++	full = kstrdup(event->path, GFP_KERNEL);
++	if (!full)
++		return -ENOMEM;
++	if (event->type == KW9PNOTIFY_RENAME) {
++		new_full = kstrdup(event->new_path, GFP_KERNEL);
++		if (!new_full) {
++			err = -ENOMEM;
++			goto out_full;
++		}
++	}
++	err = kw9pnotify_split(event->path, name);
++	if (err)
++		goto out_new;
++	err = kw9pnotify_parent(event->path, &parent);
++	if (err)
++		goto out_new;
++
++	switch (event->type) {
++	case KW9PNOTIFY_WRITE:
++	case KW9PNOTIFY_ATTRIB:
++	case KW9PNOTIFY_CREATE:
++		err = kw9pnotify_write(&parent, full, name, event->type);
++		break;
++	case KW9PNOTIFY_DELETE:
++		err = kw9pnotify_delete(&parent, full, name, event->flags & KW9PNOTIFY_DIRECTORY);
++		break;
++	case KW9PNOTIFY_RENAME:
++		err = kw9pnotify_rename(&parent, full, name, new_full, event);
++		break;
++	}
++	path_put(&parent);
++out_new:
++	kfree(new_full);
++out_full:
++	kfree(full);
++	return err;
++}
++
++static long kw9pnotify_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct kw9pnotify_event *event;
++	long err;
++
++	if (cmd != KW9PNOTIFY_IOC)
++		return -ENOTTY;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EACCES;
++	event = memdup_user((void __user *)arg, sizeof(*event));
++	if (IS_ERR(event))
++		return PTR_ERR(event);
++	err = kw9pnotify_event(event);
++	kfree(event);
++	return err;
++}
++
++static const struct file_operations kw9pnotify_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = kw9pnotify_ioctl,
++	.compat_ioctl = kw9pnotify_ioctl,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice kw9pnotify_miscdev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "kw9pnotify",
++	.fops = &kw9pnotify_fops,
++	.mode = 0600,
++};
++
++int __init v9fs_notify_init(void)
++{
++	return misc_register(&kw9pnotify_miscdev);
++}
++
++void v9fs_notify_exit(void)
++{
++	misc_deregister(&kw9pnotify_miscdev);
++}
+diff --git a/include/uapi/linux/kw9pnotify.h b/include/uapi/linux/kw9pnotify.h
+new file mode 100644
+--- /dev/null
++++ b/include/uapi/linux/kw9pnotify.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * kw9pnotify: tell a 9p mount that its host changed a path behind the
++ * guest, so the client drops what it cached and raises the fsnotify event.
++ *
++ * Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
++ *
++ * /dev/kw9pnotify, ioctl KW9PNOTIFY_IOC: one change, with absolute guest
++ * paths. The ioctl returns only after the client has revalidated the names
++ * and attributes involved, dropped cached file data for a write, and queued
++ * the fsnotify event. It fails instead of reporting a change whose state the
++ * server does not have (for example a delete whose path still exists), so a
++ * caller can use it as confirmation that a program started next sees the
++ * change. The caller needs CAP_SYS_ADMIN.
++ */
++#ifndef _UAPI_LINUX_KW9PNOTIFY_H
++#define _UAPI_LINUX_KW9PNOTIFY_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define KW9PNOTIFY_PATH_MAX	4096
++
++/* struct kw9pnotify_event type. */
++#define KW9PNOTIFY_WRITE	1	/* data written or truncated */
++#define KW9PNOTIFY_ATTRIB	2	/* metadata changed */
++#define KW9PNOTIFY_CREATE	3	/* path created */
++#define KW9PNOTIFY_DELETE	4	/* path deleted */
++#define KW9PNOTIFY_RENAME	5	/* path renamed to new_path */
++
++/* struct kw9pnotify_event flags. */
++#define KW9PNOTIFY_DIRECTORY	(1U << 0)	/* the changed path is a directory */
++
++struct kw9pnotify_event {
++	__u32 type;	/* in: KW9PNOTIFY_* */
++	__u32 flags;	/* in: KW9PNOTIFY_* */
++	__u32 reserved[2];
++	__u8 path[KW9PNOTIFY_PATH_MAX];		/* in: absolute guest path */
++	__u8 new_path[KW9PNOTIFY_PATH_MAX];	/* in: with RENAME */
++};
++
++#define KW9PNOTIFY_IOC_MAGIC	0xBC
++#define KW9PNOTIFY_IOC	_IOW(KW9PNOTIFY_IOC_MAGIC, 0x00, struct kw9pnotify_event)
++
++#endif /* _UAPI_LINUX_KW9PNOTIFY_H */

@@ -774,6 +774,21 @@ bit): the CACHE_META getattr path skips the flush of dirty pages and a
 refresh rewrites the inode from the server, which could truncate pending
 writes.
 
+The patch `9p: add host change notifications` adds the misc device
+`/dev/kw9pnotify` for the host-change case the protocol cannot represent.
+`kwbox 9pnotify` (the SDK's `Mount.notifyChange()`) issues one ioctl with
+an absolute path after the host has already changed it. The kernel resolves
+parent and child with LOOKUP_REVAL, which the same patch makes bypass the
+metatimeout cache, verifies the state the event asserts, drops a written
+inode's pages, and only then queues the fsnotify event: create, delete and
+rename as directory events (a rename paired by one cookie), write and
+attribute changes through the normal dentry notification. The ioctl is the
+confirmation: it returns EEXIST when a deleted or renamed-away path still
+exists, ENOENT when a created or written target does not, and EBUSY when a
+cached page cannot be invalidated. It needs CAP_SYS_ADMIN and is a guest
+control mechanism, not a protocol extension; snapshots carry no extra state
+because the operation is an ordinary guest process.
+
 kw_defconfig: NETWORK_FILESYSTEMS (the menu that holds 9P_FS; nothing else
 in it is on), NET_9P (selects NETFS_SUPPORT), NET_9P_FD, 9P_FS; not
 9P_FS_POSIX_ACL, 9P_FSCACHE or the virtio, Xen, RDMA and USB transports.
