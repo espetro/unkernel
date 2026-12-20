@@ -953,7 +953,9 @@ test("detachable pipes: DETACH with PIPES, snapshot metadata, and attach() retur
 	c.send(OPENED(66, 0xffffffff, 1, FEAT_DETACH | FEAT_DETACH_PIPES | 7));
 	const s = await p;
 	assert.equal(s.sessionId, detachId);
-	assert.deepEqual(ttySessions(f.vsock), [{ id: detachId, pid: 66, pts: 0xffffffff, cols: 0, rows: 0, pipes: true }]);
+	const closing = s.stdin.close();
+	assert.deepEqual(ttySessions(f.vsock), [{ id: detachId, pid: 66, pts: 0xffffffff, cols: 0, rows: 0, pipes: true, stdinEof: true }], "stdinEof is recorded when close() is requested");
+	await closing;
 
 	const g = fakeVsock();
 	const aP = attachPty(g.vsock, ttySessions(f.vsock)[0]!);
@@ -965,7 +967,7 @@ test("detachable pipes: DETACH with PIPES, snapshot metadata, and attach() retur
 	assert.ok("stdin" in a, "NO_PTS makes the attached object a Subprocess");
 	assert.equal(a.sessionId, detachId);
 	assert.equal(a.pid, 66);
-	await (a as Subprocess).stdin.close();
+	assert.deepEqual(ttySessions(g.vsock), [{ id: detachId, pid: 66, pts: 0xffffffff, cols: 0, rows: 0, pipes: true, stdinEof: true }], "the saved EOF is applied to the attach");
 	ac.send(DATA("out"), STDERR("err"), EXIT(0, 4));
 	assert.equal(await text(a.stdout), "out");
 	assert.equal(await text((a as Subprocess).stderr), "err");

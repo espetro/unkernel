@@ -17,7 +17,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type AttachedSession, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
@@ -635,7 +635,7 @@ export interface KernelHandle {
 	 * cannot reattach: an image from before the feature), ENODEV without
 	 * vsock. Does not wait for createKernel's `mounts` or `commands`.
 	 */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess>;
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession>;
 	/**
 	 * Run `file` with `args` on pipes, feed it `input`, and resolve with
 	 * its stdout and stderr (strings, or bytes with `encoding: "buffer"`)
@@ -926,7 +926,7 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** Take over a detachable session (see KernelHandle.attach()). */
-	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<Pty | Subprocess> {
+	attach(session: string | TtySessionSnapshot, opts?: AttachOptions): Promise<AttachedSession> {
 		return attachOn(this.#vsock, session, opts);
 	}
 

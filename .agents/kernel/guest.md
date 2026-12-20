@@ -687,13 +687,16 @@ base shell, Node, 2026-11-22).
   With CONNECT there is no program: kwtty connects to a TCP port on
   127.0.0.1 and relays bytes, passing half-closes on (`vm.connect()`,
   `vm.fetch()`, the CLI's `--forward`). A session opened with DETACH (on
-  a pty) survives a snapshot restore: the restore's reset of its
+  a pty or pipes) survives a snapshot restore: the restore's reset of its
   connection (ECONNRESET as the socket error, which only kwvsock's restore
   notifier sets) detaches it instead of hanging it up; the program runs on,
-  kwtty keeps reading the pty into a 64 KiB ring, and a connection with
-  ATTACH and the session's id takes it over (REPLAY: the ring from where a
-  fresh terminal can start, behind the modes in force there; a program on
-  the alternate screen gets two SIGWINCHs to redraw). The handover goes
+  and a connection with ATTACH and the session's id takes it over. On a
+  pty kwtty keeps reading output into a 64 KiB ring (REPLAY: the ring from
+  where a fresh terminal can start, behind the modes in force there; a
+  program on the alternate screen gets two SIGWINCHs to redraw). On pipes
+  it stops reading stdout and stderr while detached, so output waits in
+  the pipes and no replay is needed; the SDK records a closed stdin in
+  the snapshot and sends EOF again after attach (idempotent on a pipe). The handover goes
   over the session's abstract unix socket `\0kwtty/<id>` (SCM_RIGHTS, root
   peers only). Hung up when nobody attaches within its timeout (60 s by
   default), and on the host's own close as any session. The protocol is described at the
