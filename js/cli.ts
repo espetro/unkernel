@@ -48,7 +48,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
        [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
-       [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
+       [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot] [--fork-disks]
        [--data FILE [--data-template FILE.kwsparse.gz]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
@@ -287,7 +287,11 @@ the console input.
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
-and --restore FILE resumes one instead of booting, with the same kernel (the
+and --restore FILE resumes one instead of booting. --fork-disks saves the overlays of
+in-memory copy-on-write disks with the snapshot, so one snapshot can restore
+independent writable VMs over the same unchanged base images; use --snapshot for
+file/data disks whose writes should stay in memory rather than reach the image.
+Restoring uses the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
 when it was saved), with or without --worker, and on as many CPUs (--cpus
@@ -329,6 +333,7 @@ const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []))
 const initrdArg = opt("initrd");
 const appendArg = opt("append");
 const restorePath = opt("restore");
+const forkDisks = flag("fork-disks");
 let restore: KernelSnapshot | undefined;
 if (restorePath) {
 	try {
@@ -510,16 +515,26 @@ process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bu
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
+const memoryDiskWrites = flag("snapshot");
+const dataPath = opt("data");
+const persistentWritableDisk = (arg: string): boolean => {
+	const ro = arg.endsWith(":ro") && !existsSync(arg);
+	const spec = ro ? arg.slice(0, -3) : arg;
+	return !ro && !/^https?:\/\//.test(spec);
+};
+if (forkDisks && !memoryDiskWrites && (dataPath || diskSpecs.some(persistentWritableDisk))) {
+	process.stderr.write("[host] --fork-disks cannot capture persistent writable --disk/--data images; use --snapshot for in-memory overlays or remove --fork-disks\n");
+	process.exit(1);
+}
 // IMG:ro is IMG read-only (unless a file of that whole name exists).
 const addDisk = async (arg: string) => {
 	const ro = arg.endsWith(":ro") && !existsSync(arg);
 	const spec = ro ? arg.slice(0, -3) : arg;
-	if (!worker) disks.push(await openDisk(spec, { snapshot: flag("snapshot"), readOnly: ro }));
-	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: flag("snapshot"), readOnly: ro });
+	if (!worker) disks.push(await openDisk(spec, { snapshot: memoryDiskWrites, readOnly: ro }));
+	else diskSpecsOut.push(/^https?:\/\//.test(spec) ? { kind: "http", url: spec, readOnly: ro } : { kind: "file", path: spec, snapshot: memoryDiskWrites, readOnly: ro });
 };
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
-const dataPath = opt("data");
 if (dataPath) {
 	if (!existsSync(dataPath)) {
 		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
@@ -794,14 +809,15 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 			rmSync(tmp, { force: true });
 			throw e;
 		}
+		const forkedBlocks = snap.disks.reduce((n, disk) => n + (disk.overlay?.size ?? 0), 0);
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
-			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
+			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out${forkedBlocks ? `, ${forkedBlocks} forked disk blocks` : ""}, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
 	};
 	try {
 		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
-		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
-		else await persist(await vm.snapshot());
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000, forkDisks });
+		else await persist(await vm.snapshot({ forkDisks }));
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}

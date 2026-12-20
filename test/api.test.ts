@@ -414,6 +414,54 @@ console.log(stdout.trim());
 		assert.match(unsaved.stderr, /reboot: Power down|kernel exited: (halt|power off)/, unsaved.stderr);
 	});
 
+	test("CLI --fork-disks refuses persistent writable disks before boot", async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-cli-fork-refusal-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const cli = fileURLToPath(new URL(process.env.UNKERNEL_DIST ? "../dist/cli.mjs" : "../js/cli.ts", import.meta.url));
+		const run = (args: string[]) => promisify(execFile)(process.execPath, args, { timeout: 10_000 }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+			(e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
+		const disk = path.join(dir, "disk.img");
+		writeFileSync(disk, new Uint8Array(4096));
+		const data = path.join(dir, "data.img");
+		for (const args of [
+			["--disk", disk],
+			["--data", data],
+		]) {
+			const result = await run([cli, "--distro", "none", "--fork-disks", ...args]);
+			assert.equal(result.code, 1, result.stderr);
+			assert.match(result.stderr, /--fork-disks cannot capture persistent writable --disk\/--data images; use --snapshot/, result.stderr);
+		}
+		assert.equal(existsSync(data), false, "the refusal happens before --data creates an image");
+	});
+
+	test("CLI --fork-disks saves reusable data-disk overlays", async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-cli-fork-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const cli = fileURLToPath(new URL(process.env.UNKERNEL_DIST ? "../dist/cli.mjs" : "../js/cli.ts", import.meta.url));
+		const data = path.join(dir, "data.img");
+		const file = path.join(dir, "vm.snap");
+		const common = [cli, "--distro", "none", "--no-net", "--mem", "128", "--timeout", "120", "--snapshot", "--data", data,
+			...(testKernel ? ["--kernel", testKernel] : [])];
+		const run = (args: string[]) => promisify(execFile)(process.execPath, args, { timeout: 150_000 }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+			(e: { code?: number; stdout?: string; stderr?: string }) => ({ code: e.code, stdout: e.stdout ?? "", stderr: e.stderr ?? "" }));
+		const input = (text: string) => ["--input", text];
+		const source = await run([...common, "--fork-disks", ...input(`echo template > /data/fork-marker; sync\n{2}{save=${file}}{1}echo source > /data/fork-marker\n{1}poweroff -f\n`)]);
+		assert.equal(source.code, 0, source.stderr);
+		assert.match(source.stderr, /snapshot: .*vm\.snap/, source.stderr);
+		assert.match(source.stderr, /forked disk blocks/, source.stderr);
+		const snapshot = sdk.decodeSnapshot(new Uint8Array(readFileSync(file)));
+		assert.ok((snapshot.disks[0]?.overlay?.size ?? 0) > 0, "the saved snapshot carries a forked data-disk overlay");
+
+		const restore = async (marker: string) => run([...common, "--restore", file, ...input(`cat /data/fork-marker | tr a-z A-Z\necho ${marker} > /data/fork-marker\ncat /data/fork-marker | tr a-z A-Z\npoweroff -f\n`)]);
+		const [first, second] = await Promise.all([restore("first"), restore("second")]);
+		assert.equal(first.code, 0, first.stderr);
+		assert.equal(second.code, 0, second.stderr);
+		assert.match(first.stdout, /TEMPLATE[\s\S]*FIRST/, first.stdout);
+		assert.doesNotMatch(first.stdout, /SECOND/);
+		assert.match(second.stdout, /TEMPLATE[\s\S]*SECOND/, second.stdout);
+		assert.doesNotMatch(second.stdout, /FIRST/);
+	});
+
 	test("worker mode: the kernel from a relative path, bytes or a Module; an initrd from bytes", async (t) => {
 		const file = kernelFile;
 		const bytes = new Uint8Array(readFileSync(file));
