@@ -733,6 +733,26 @@ test("requirements includes follow bounded runtime and non-runtime graphs", asyn
 	}
 });
 
+test("pip-tools requirements.in files scan as bounded requirement inputs", async () => {
+	const dir = tempdir();
+	try {
+		mkdirSync(path.join(dir, "requirements"), { recursive: true });
+		writeFileSync(path.join(dir, "requirements.in"), "-r requirements/base.in\nfastapi\n");
+		writeFileSync(path.join(dir, "requirements", "base.in"), "numpy\n");
+		writeFileSync(path.join(dir, "requirements-dev.in"), "pyarrow\npytest\n");
+		const report = await scanWorkload(dir);
+		const runtimeNative = report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN204");
+		assert.ok(runtimeNative, JSON.stringify(report.diagnostics));
+		assert.match(runtimeNative.message, /numpy/);
+		const audit = report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN213");
+		assert.ok(audit, JSON.stringify(report.diagnostics));
+		assert.match(audit.message, /pyarrow/);
+		assert.doesNotMatch(audit.message, /numpy/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pdm lock groups separate runtime native risk from audit-only packages", async () => {
 	const dir = tempdir();
 	try {

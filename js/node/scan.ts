@@ -1399,16 +1399,16 @@ async function poetryLockfileNativeEvidence(root: string, files: string[], facts
 }
 
 function nonRuntimeRequirementsFile(file: string): boolean {
-	return /^requirements[-_](?:dev|test|tests|docs?|ci|lint|typecheck|bench|benchmark)(?:[-_.][^-_.]*)*\.txt$/i.test(path.basename(file));
+	return /^requirements[-_](?:dev|test|tests|docs?|ci|lint|typecheck|bench|benchmark)(?:[-_.][^-_.]*)*\.(?:txt|in)$/i.test(path.basename(file));
 }
 
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pyproject = path.join(root, "pyproject.toml");
-	const pythonMetadata = files.some((file) => file === pyproject || /^requirements.*\.txt$/.test(path.basename(file)) || ["uv.lock", "poetry.lock", "pdm.lock"].includes(path.basename(file)));
+	const pythonMetadata = files.some((file) => file === pyproject || /^requirements.*\.(?:txt|in)$/.test(path.basename(file)) || ["uv.lock", "poetry.lock", "pdm.lock"].includes(path.basename(file)));
 	if (!pythonMetadata && !files.some((f) => f.endsWith(".py"))) return;
 	facts.forms.add("python-project");
 	facts.target.runtime ||= "python";
-	const requirementFiles = files.filter((file) => /^requirements.*\.txt$/.test(path.basename(file)));
+	const requirementFiles = files.filter((file) => /^requirements.*\.(?:txt|in)$/.test(path.basename(file)));
 	const runtimeRequirementFiles = requirementFiles.filter((file) => !nonRuntimeRequirementsFile(file));
 	const nonRuntimeRequirementFiles = requirementFiles.filter((file) => nonRuntimeRequirementsFile(file));
 	const requirementsParsed: PythonRequirement[] = await requirementsFileEvidence(runtimeRequirementFiles, root, facts, maxBytes);
