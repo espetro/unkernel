@@ -226,6 +226,23 @@ try {
 		}
 	};
 
+	const snapshotServer = await serve();
+	let snapshotRestore: any;
+	try {
+		console.error(`snapshot: requesting on ${snapshotServer.port}`);
+		snapshotRestore = await getJson(snapshotServer.port, "/snapshot", 20_000);
+		console.error(`snapshot: snapshot ${snapshotRestore.snapshotMs} ms, restore command ${snapshotRestore.restoredCommandMs} ms`);
+		if (snapshotRestore.exactState !== true) throw new Error(`snapshot/restore missed exact file state: ${JSON.stringify(snapshotRestore)}`);
+		if (!(snapshotRestore.snapshotMs > 0) || !(snapshotRestore.restoredCommandMs > 0) || !(snapshotRestore.snapshotEncodedBytes > 0)) {
+			throw new Error(`snapshot/restore missed positive measurements: ${JSON.stringify(snapshotRestore)}`);
+		}
+		if (snapshotRestore.stats?.jit?.enabled !== false || snapshotRestore.stats?.jit?.compiled !== 0 || snapshotRestore.stats?.jit?.failed !== 0) {
+			throw new Error(`snapshot/restore did not keep the JIT disabled cleanly: ${JSON.stringify(snapshotRestore.stats?.jit)}`);
+		}
+	} finally {
+		await snapshotServer.close();
+	}
+
 	const nowaitServer = await serve();
 	let nowait: any;
 	try {
@@ -311,6 +328,15 @@ try {
 				jitCompiled: singleRounds[0]?.stats?.jit?.compiled,
 				jitFailed: singleRounds[0]?.stats?.jit?.failed,
 			},
+			snapshotRestore: {
+				readyMs: snapshotRestore.readyMs,
+				snapshotMs: snapshotRestore.snapshotMs,
+				restoreCreateMs: snapshotRestore.restoreCreateMs,
+				restoredCommandMs: snapshotRestore.restoredCommandMs,
+				encodedBytes: snapshotRestore.snapshotEncodedBytes,
+				exactState: snapshotRestore.exactState,
+				jitEnabled: snapshotRestore.stats?.jit?.enabled,
+			},
 			crossInvocationWithoutWait: {
 				bootedWithin2000ms: nowait.booted,
 				observedMs: nowait.harnessMs,
@@ -330,7 +356,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive additionally holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive additionally holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
