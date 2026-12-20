@@ -123,9 +123,13 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   worker](#run-it-in-a-worker). [Disks](#add-disks) can be local ext4 images,
   http(s) images fetched by range, or a persistent disk in OPFS or
   IndexedDB. [Save a running machine](#save-and-restore-a-machine) and resume it
-  later, and [join a tailnet](#join-a-tailnet) from Node or a page. The SDK
-  is MIT-licensed, and there is no closed engine or license key behind it, so
-  you can ship it in your product and host it wherever you like.
+  later, and [join a tailnet](#join-a-tailnet) from Node or a page. A small
+  [sandbox placement SPI](docs/1.sdk/21.sandboxes.md) can route a stateful
+  request once to a local unkernel provider or an explicitly allowed remote
+  fallback, with capability failures and audit events rather than silent
+  migration. The SDK is MIT-licensed, and there is no closed engine or
+  license key behind it, so you can ship it in your product and host it
+  wherever you like.
 - **Talk to the guest** through [terminal sessions](#run-programs), each
   with its own pty and shell, [host directories and in-memory file
   systems](#mount-host-files) mounted in the guest, [vsock byte
