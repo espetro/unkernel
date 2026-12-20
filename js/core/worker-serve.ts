@@ -566,16 +566,18 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		});
 	};
 
-	const diskOp = async (index: number, op: "detach" | "export"): Promise<unknown> => {
+	const diskOp = async (index: number, op: "detach" | "export" | "export-stream"): Promise<unknown> => {
 		const d = byIndex.get(index);
 		if (d instanceof OpfsDisk) {
 			// Detach: the requests in flight finish, the files are flushed and closed (the lock too).
 			if (op === "export") return d.exportParts();
+			if (op === "export-stream") return d.exportStream();
 			await d.detach();
 			return undefined;
 		}
 		if (!(d instanceof CowDisk)) throw new Error(`disk ${index} is ${d ? "not a CowDisk or an OpfsDisk" : "not attached"}`);
 		if (op === "export") return d.exportParts();
+		if (op === "export-stream") return d.exportStream();
 		d.detach();
 		await d.saving?.catch(() => {});
 		await d.store?.close?.();
@@ -618,7 +620,16 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		case "disk": {
 			const { id } = msg;
 			diskOp(msg.index, msg.op).then(
-				(value) => post({ t: "disk-result", id, ok: true, value }),
+				(value) => {
+					try {
+						if (msg.op === "export-stream") {
+							const stream = (value as { stream: ReadableStream<Uint8Array<ArrayBuffer>> }).stream;
+							post({ t: "disk-result", id, ok: true, value }, [stream as unknown as ArrayBuffer]);
+						} else post({ t: "disk-result", id, ok: true, value });
+					} catch (e) {
+						post({ t: "disk-result", id, ok: false, error: (e as Error)?.message ?? String(e) });
+					}
+				},
 				(e) => post({ t: "disk-result", id, ok: false, error: (e as Error)?.message ?? String(e) }));
 			break;
 		}

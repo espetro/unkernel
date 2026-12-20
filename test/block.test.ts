@@ -16,7 +16,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { CowDisk, DirectBlocks, HttpBase, SUBMIT_DEFER, SparseBase, ZeroBase, type BlockDevice, type DiskBase, type DiskSnapshotState, type OverlayStore, type StoreIndex } from "../js/core/block.ts";
 import { decodeSnapshot, encodeSnapshot, restoreSnapshotMemory, snapshotDiskMismatch } from "../js/core/snapshot.ts";
-import { decodeKwsparse, encodeKwsparse, isZeroBlock, readKwsparse } from "../js/core/kwsparse.ts";
+import { decodeKwsparse, encodeKwsparse, gzipBlob, gzipPartsTo, gzipStreamTo, isZeroBlock, readKwsparse, streamAsyncIterable } from "../js/core/kwsparse.ts";
 import { createKernel } from "../js/node.ts";
 import { IRQ_SYNC, Kernel } from "../js/core/kernel.ts";
 import { isZeroBytes } from "../js/core/zero-scan.ts";
@@ -355,6 +355,19 @@ test("export: the disk content as kwsparse", async () => {
 	assert.deepEqual(img.block(0), fill(1));
 	assert.deepEqual(img.block(1), fill(3));
 	assert.equal(store.blocks.size, 2, "export does not save");
+	const streamed = await d.exportStream();
+	assert.equal(streamed.blocks, 2);
+	const streamImg = decodeKwsparse(new Uint8Array(await new Response(streamed.stream).arrayBuffer()));
+	assert.deepEqual(streamImg.indices, img.indices);
+	assert.deepEqual(streamImg.data, img.data);
+	const lazy = await d.exportStream();
+	const readsBeforeHead = store.log.filter(([op]) => op === "get").length;
+	const reader = lazy.stream.getReader();
+	const first = await reader.read();
+	assert.equal(first.done, false);
+	assert.equal(first.value.length, 24 + 8 * 2, "the first pull is only the kwsparse header");
+	assert.equal(store.log.filter(([op]) => op === "get").length, readsBeforeHead, "the header pull does not start the data pass");
+	await reader.cancel();
 });
 
 test("zero blocks: aligned and unaligned views only examine their own bytes", () => {
@@ -401,6 +414,22 @@ test("kwsparse round trip (zero blocks dropped, gzip, validation)", async () => 
 	const img2 = await readKwsparse(gzipSync(raw));
 	assert.deepEqual(img2.indices, img.indices);
 	assert.deepEqual(img2.data, img.data);
+	const streamed: Uint8Array<ArrayBuffer>[] = [];
+	const streamedBytes = await gzipPartsTo([raw as Uint8Array<ArrayBuffer>], (chunk) => { streamed.push(chunk.slice()); });
+	const blob = await gzipBlob([raw as Uint8Array<ArrayBuffer>]);
+	const blobBytes = new Uint8Array(await blob.arrayBuffer());
+	assert.equal(streamedBytes, blobBytes.length);
+	const streamedBytesAll = Uint8Array.from(streamed.flatMap((chunk) => [...chunk]));
+	assert.deepEqual(streamedBytesAll, blobBytes);
+	const lazy = streamAsyncIterable((async function* () {
+		for (let at = 0; at < raw.length; at += 8191) yield raw.subarray(at, at + 8191) as Uint8Array<ArrayBuffer>;
+	})());
+	const lazyCompressed: Uint8Array<ArrayBuffer>[] = [];
+	await gzipStreamTo(lazy, (chunk) => { lazyCompressed.push(chunk); });
+	const lazyBytes = Uint8Array.from(lazyCompressed.flatMap((chunk) => [...chunk]));
+	const lazyImg = await readKwsparse(lazyBytes);
+	assert.deepEqual(lazyImg.indices, img.indices);
+	assert.deepEqual(lazyImg.data, img.data);
 	const bad = raw.slice();
 	bad[0] = 0;
 	assert.throws(() => decodeKwsparse(bad), /magic/);
