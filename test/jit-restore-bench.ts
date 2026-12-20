@@ -6,13 +6,13 @@
 // static aarch64 binary instead of guessing whether persistence is worth its
 // complexity.
 //
-//   node test/jit-restore-bench.ts [--quick] [--json]
-//   zig is required once, to build test/guest/kbench.c for aarch64-linux-musl.
+//   node test/jit-restore-bench.ts [--quick] [--json] [--bench wide] [--wide-functions N]
+//   zig is required once per run, to build the fixed or generated aarch64-linux-musl benchmark.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,8 +24,11 @@ interface Args {
 	json: boolean;
 	rounds: number;
 	warmups: number;
+	postWarmups: number;
 	bench: string;
 	iterations: number;
+	wideFunctions: number;
+	wideIterations: number;
 	memoryMiB: number;
 }
 
@@ -50,11 +53,14 @@ const args: Args = {
 	json: argv.includes("--json"),
 	rounds: num("--rounds", quick ? 1 : 3),
 	warmups: num("--warmups", quick ? 2 : 4),
+	postWarmups: num("--post-warmups", quick ? 2 : 3),
 	bench: str("--bench", "fib"),
 	iterations: num("--iterations", 28),
+	wideFunctions: num("--wide-functions", quick ? 128 : 512),
+	wideIterations: num("--wide-iterations", 32768),
 	memoryMiB: num("--memory-mib", 128),
 };
-if (!["mem", "fib", "fp", "sha", "interp"].includes(args.bench)) throw new Error("--bench must be one of mem, fib, fp, sha, interp");
+if (!["mem", "fib", "fp", "sha", "interp", "wide"].includes(args.bench)) throw new Error("--bench must be one of mem, fib, fp, sha, interp, wide");
 
 interface JitDelta {
 	compiled: number;
@@ -77,6 +83,7 @@ interface RoundResult {
 	preRestoreWarm: PhaseResult;
 	postRestoreCold: PhaseResult;
 	postRestoreWarm: PhaseResult;
+	postRestoreWarmups: PhaseResult[];
 }
 
 function jitDelta(before: InstanceStats["jit"], after: InstanceStats["jit"]): JitDelta {
@@ -100,11 +107,53 @@ function round1(value: number | undefined): number | undefined {
 	return value === undefined ? undefined : Math.round(value * 10) / 10;
 }
 
+function wideBenchmarkSource(count: number, iterations: number): string {
+	const mask = (1n << 64n) - 1n;
+	const constants = (seed: bigint, step: bigint): string => `UINT64_C(0x${((seed + step) & mask).toString(16)})`;
+	const functions: string[] = [];
+	const names: string[] = [];
+	for (let index = 0; index < count; index++) {
+		const n = BigInt(index + 1);
+		const mult = (0x9e3779b97f4a7c15n + n * 0x100000001b3n) & mask;
+		const add = (0x243f6a8885a308d3n ^ (n * 0x9e3779b1n)) & mask;
+		const shift = 7 + (index % 13);
+		names.push(`wide_fn_${index}`);
+		functions.push(`static NOINLINE uint64_t wide_fn_${index}(uint64_t x) {
+	for (unsigned i = 0; i < ${iterations}; i++) {
+		x ^= x >> ${shift};
+		x *= ${constants(mult, 0n)};
+		x += ${constants(add, BigInt(index))} + i;
+		x = (x << 5) | (x >> 59);
+	}
+	return x;
+}`);
+	}
+	return `#include <stdint.h>
+#include <stdio.h>
+#define NOINLINE __attribute__((noinline))
+${functions.join("\n\n")}
+static uint64_t (*const wide_functions[])(uint64_t) = {
+	${names.join(",\n\t")}
+};
+int main(void) {
+	uint64_t x = UINT64_C(0x6a09e667f3bcc909);
+	for (unsigned pass = 0; pass < 2; pass++)
+		for (unsigned i = 0; i < ${count}; i++)
+			x = (x + wide_functions[i](x + i + pass)) ^ (x >> 17);
+	printf("wide: %llx\\n", (unsigned long long)x);
+	return 0;
+}
+`;
+}
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 const tmp = mkdtempSync(path.join(tmpdir(), "unkernel-jit-restore-"));
 try {
-	const guestBin = path.join(tmp, "kbench");
-	const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", guestBin, path.join(root, "test/guest/kbench.c")], { encoding: "utf8" });
+	const wide = args.bench === "wide";
+	const guestBin = path.join(tmp, wide ? "kbenchwide" : "kbench");
+	const source = path.join(root, "test/guest/kbench.c");
+	if (wide) writeFileSync(path.join(tmp, "kbenchwide.c"), wideBenchmarkSource(args.wideFunctions, args.wideIterations));
+	const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", guestBin, wide ? path.join(tmp, "kbenchwide.c") : source], { encoding: "utf8" });
 	if (cc.status !== 0) throw new Error(`zig cc failed: ${cc.stderr || cc.stdout}`);
 
 	const kernel = process.env.UNKERNEL_TEST_KERNEL ? path.resolve(process.env.UNKERNEL_TEST_KERNEL) : fileURLToPath(bundledKernelUrl);
@@ -112,7 +161,7 @@ try {
 	const execBench = async (vm: Awaited<ReturnType<typeof createKernel>>): Promise<PhaseResult> => {
 		const before = vm.stats().jit;
 		const started = performance.now();
-		const run = await vm.exec("/mnt/bench/kbench", [args.bench, String(args.iterations)], { timeout: 30000 });
+		const run = await vm.exec(`/mnt/bench/${wide ? "kbenchwide" : "kbench"}`, wide ? [] : [args.bench, String(args.iterations)], { timeout: 30000 });
 		const wallMs = performance.now() - started;
 		assert.equal(run.exitCode, 0, `guest benchmark failed: ${run.stderr}`);
 		const output = run.stdout.trim();
@@ -147,7 +196,9 @@ try {
 			try {
 				const postRestoreCold = await execBench(restored);
 				const postRestoreWarm = await execBench(restored);
-				rounds.push({ round, warmup, preRestoreWarm, postRestoreCold, postRestoreWarm });
+				const postRestoreWarmups = [postRestoreWarm];
+				for (let i = 1; i < args.postWarmups; i++) postRestoreWarmups.push(await execBench(restored));
+				rounds.push({ round, warmup, preRestoreWarm, postRestoreCold, postRestoreWarm, postRestoreWarmups });
 			} finally {
 				await restored.stop({ code: 0, reason: "benchmark done" }).catch(() => {});
 			}
@@ -166,7 +217,7 @@ try {
 	});
 	const result = {
 		date: new Date().toISOString().slice(0, 10),
-		workload: `static aarch64 kbench ${args.bench} ${args.iterations}`,
+		workload: wide ? `generated static aarch64 wide benchmark with ${args.wideFunctions} distinct functions and ${args.wideIterations} inner iterations` : `static aarch64 kbench ${args.bench} ${args.iterations}`,
 		memoryMiB: args.memoryMiB,
 		node: process.version,
 		hostCpu: os.cpus()[0]?.model ?? "unknown",
@@ -177,8 +228,9 @@ try {
 			preRestoreWarm: summarize((round) => round.preRestoreWarm),
 			postRestoreCold: summarize((round) => round.postRestoreCold),
 			postRestoreWarm: summarize((round) => round.postRestoreWarm),
+			postRestoreLater: summarize((round) => round.postRestoreWarmups[round.postRestoreWarmups.length - 1]!),
 		},
-		boundary: "one controlled static aarch64 benchmark through vm.exec in Node with JIT enabled; wallMs includes process creation and host-mount behavior, while compileMs is only host wasm compile/instantiation time and excludes decoded-block cache cost",
+		boundary: "one controlled static aarch64 benchmark (or generated diverse-function benchmark for --bench wide) through vm.exec in Node with JIT enabled; wallMs includes process creation and host-mount behavior, while compileMs is only host wasm compile/instantiation time and excludes decoded-block cache cost",
 	};
 
 	if (args.json) {
