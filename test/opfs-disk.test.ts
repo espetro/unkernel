@@ -575,6 +575,11 @@ test("export: kwsparse of the blocks that are not all zeros; import replaces the
 	assert.deepEqual(img.indices, [0, 3, E / B + 2, (2 * E) / B + 5]);
 	assert.equal(blocks, 4);
 	assert.deepEqual(img.block(2), fill(6));
+	const streamed = await d.exportStream();
+	assert.equal(streamed.blocks, blocks);
+	const streamImg = decodeKwsparse(new Uint8Array(await new Response(streamed.stream).arrayBuffer()));
+	assert.deepEqual(streamImg.indices, img.indices);
+	assert.deepEqual(streamImg.data, img.data);
 	const uid = d.uid;
 	d.close();
 	const other = encodeKwsparse({ size: 2 * t.size, blocks: [[7, fill(7)]] });

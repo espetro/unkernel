@@ -8,7 +8,7 @@
 // reset, and the jobs on the OPFS disk that need a worker of their own
 // (runDataJob(): data-worker.ts). boot.ts calls attachDataDisk() inline and
 // wires the rest to KW.*.
-import { DATA_DISK_NAME, dataDiskInfo, gzipBlob, importDataDisk, openDataDisk, resetDataDisk, type CowDisk, type DataDiskBackend, type DataDiskInfo } from "./sdk.ts";
+import { DATA_DISK_NAME, dataDiskInfo, gzipStreamTo, importDataDisk, openDataDisk, resetDataDisk, type CowDisk, type DataDiskBackend, type DataDiskInfo } from "./sdk.ts";
 import type { DataJob, DataJobMessage } from "./data-worker.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -197,22 +197,72 @@ export const resetOpfsDataDisk = (): Promise<void> => resetDataDisk({ backend: "
 
 /** Download the disk's current content as a .kwsparse.gz file. */
 export async function exportDataDisk(disk: CowDisk): Promise<{ name: string; blocks: number; bytes: number }> {
-	const { parts, blocks } = await disk.exportParts();
-	return downloadKwsparse(parts, blocks);
+	const { stream, blocks } = await disk.exportStream();
+	return downloadKwsparseStream(stream, blocks);
 }
 
-/** Download kwsparse parts (CowDisk.exportParts(), here or from the kernel worker) as a .kwsparse.gz file. */
-export async function downloadKwsparse(parts: BlobPart[], blocks: number): Promise<{ name: string; blocks: number; bytes: number }> {
-	const blob = await gzipBlob(parts);
-	const name = `kwdata-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.kwsparse.gz`;
+/** Write a lazy kwsparse stream into an OPFS file, chunk by chunk, so a large export is not one Blob in the JS heap. */
+async function gzipKwsparseOpfs(name: string, source: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<{ file: File; bytes: number; cleanup: () => Promise<void> } | null> {
+	if (!navigator.storage?.getDirectory) return null;
+	let dir: FileSystemDirectoryHandle, handle: FileSystemFileHandle;
+	try {
+		const root = await navigator.storage.getDirectory();
+		dir = await root.getDirectoryHandle("kwexport", { create: true });
+		handle = await dir.getFileHandle(name, { create: true });
+	} catch {
+		return null; // OPFS itself is unavailable/refused here: fall back to the compressed-in-memory path
+	}
+	if (typeof handle.createWritable !== "function") {
+		await dir.removeEntry(name).catch(() => {});
+		return null;
+	}
+	let writable: FileSystemWritableFileStream;
+	try {
+		writable = await handle.createWritable();
+	} catch {
+		await dir.removeEntry(name).catch(() => {});
+		return null;
+	}
+	try {
+		const bytes = await gzipStreamTo(source, async (chunk) => { await writable.write(chunk); });
+		await writable.close();
+		return {
+			file: await handle.getFile(),
+			bytes,
+			cleanup: async () => { await dir.removeEntry(name).catch(() => {}); },
+		};
+	} catch (e) {
+		await writable.abort().catch(() => {});
+		await dir.removeEntry(name).catch(() => {});
+		throw e;
+	}
+}
+
+/** Download a lazily pulled uncompressed kwsparse stream as a .kwsparse.gz file. */
+export async function downloadKwsparseStream(source: ReadableStream<Uint8Array<ArrayBuffer>>, blocks: number): Promise<{ name: string; blocks: number; bytes: number }> {
+	const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+	const name = `kwdata-${stamp}-${Math.random().toString(16).slice(2, 8)}.kwsparse.gz`;
+	const staged = await gzipKwsparseOpfs(name, source);
+	let blob: Blob | null = null;
+	if (!staged) {
+		// No OPFS stream write: only the compressed output is held, not the uncompressed disk.
+		const chunks: Uint8Array<ArrayBuffer>[] = [];
+		await gzipStreamTo(source, (chunk) => { chunks.push(chunk); });
+		blob = new Blob(chunks);
+	}
+	const file = staged?.file ?? blob!;
 	const a = document.createElement("a");
-	a.href = URL.createObjectURL(blob);
+	a.href = URL.createObjectURL(file);
 	a.download = name;
 	document.body.append(a);
 	a.click();
 	a.remove();
-	setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-	return { name, blocks, bytes: blob.size };
+	setTimeout(() => {
+		URL.revokeObjectURL(a.href);
+		// The File is the immutable snapshot handed to the download; remove its OPFS copy.
+		if (staged) void staged.cleanup();
+	}, 60000);
+	return { name, blocks, bytes: staged?.bytes ?? blob!.size };
 }
 
 /** Stop a running disk's saves (and wait for one in flight) before its store is replaced. */
