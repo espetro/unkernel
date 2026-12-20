@@ -486,7 +486,8 @@ async function lockfileNativeDependencies(root: string, files: string[], facts: 
 	return [...found].sort();
 }
 
-interface NpmLockEvidence {
+interface LockfileReachabilityEvidence {
+	manager: "npm" | "pnpm";
 	present: string[];
 	reachable: string[];
 	unreached: string[];
@@ -535,7 +536,7 @@ function resolveNpmLockPackage(packages: Record<string, unknown>, fromKey: strin
  * roots, and missing edges are ignored. A parse failure returns undefined so
  * the caller keeps its conservative exact-token fallback.
  */
-function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): NpmLockEvidence | undefined {
+function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): LockfileReachabilityEvidence | undefined {
 	let lock: Record<string, unknown>;
 	try {
 		lock = JSON.parse(text) as Record<string, unknown>;
@@ -574,10 +575,10 @@ function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): 
 	}
 	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
 	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
-	return { present: [...present].sort(), reachable, unreached };
+	return { manager: "npm", present: [...present].sort(), reachable, unreached };
 }
 
-async function npmLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<NpmLockEvidence | undefined> {
+async function npmLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<LockfileReachabilityEvidence | undefined> {
 	for (const lockfile of ["package-lock.json", "npm-shrinkwrap.json"]) {
 		const file = path.join(root, lockfile);
 		if (!files.includes(file)) continue;
@@ -586,6 +587,187 @@ async function npmLockfileNativeEvidence(root: string, files: string[], facts: F
 		return npmLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS);
 	}
 	return undefined;
+}
+
+
+interface PnpmDependency {
+	name: string;
+	version: string;
+}
+
+function yamlKey(input: string): string {
+	let text = input.trim();
+	if (text.endsWith(":")) text = text.slice(0, -1).trim();
+	if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) text = text.slice(1, -1);
+	return text.replace(/''/g, "'");
+}
+
+function yamlMappingKey(trimmed: string): string | undefined {
+	let text = trimmed;
+	if (text.endsWith("{}")) text = text.slice(0, -2).trim();
+	return text.endsWith(":") ? yamlKey(text) : undefined;
+}
+
+function yamlScalar(input: string): string {
+	let text = input.trim().replace(/\s+#.*$/, "");
+	if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) text = text.slice(1, -1);
+	return text.replace(/''/g, "'");
+}
+
+function stripPnpmVariant(version: string): string {
+	return version.replace(/\([^)]*\)/g, "");
+}
+
+function splitPnpmSnapshotKey(key: string): { name: string; version: string } | undefined {
+	const base = stripPnpmVariant(key);
+	const at = base.lastIndexOf("@");
+	if (at <= 0) return undefined;
+	return { name: base.slice(0, at), version: base.slice(at + 1) };
+}
+
+/**
+ * A deliberately small pnpm v9-lock reader for scanner evidence. It is not a
+ * YAML evaluator or pnpm resolver: it understands the machine-generated
+ * importer/snapshot dependency shape, ignores workspace links only after
+ * treating them as resolution failure, and returns undefined when the shape
+ * is not precise enough for reachability evidence.
+ */
+function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): LockfileReachabilityEvidence | undefined {
+	const lines = text.split(/\r?\n/);
+	const importerDeps: PnpmDependency[] = [];
+	const snapshotDeps = new Map<string, PnpmDependency[]>();
+	const snapshotNames = new Map<string, string>();
+	let section = "";
+	let importerKey = "";
+	let importerGroup = "";
+	let importerName = "";
+	let importerSeen = false;
+	let snapshotKey = "";
+	let snapshotGroup = "";
+	let precisionFailure = false;
+	for (const raw of lines) {
+		if (!raw.trim() || raw.trimStart().startsWith("#")) continue;
+		const indent = raw.match(/^ */)?.[0].length ?? 0;
+		const trimmed = raw.trim();
+		if (indent === 0) {
+			section = trimmed === "importers:" ? "importers" : trimmed === "snapshots:" ? "snapshots" : "";
+			importerKey = importerGroup = importerName = snapshotKey = snapshotGroup = "";
+			continue;
+		}
+		if (section === "importers") {
+			if (indent === 2) {
+				const key = yamlMappingKey(trimmed);
+				if (key === undefined) continue;
+				if (importerSeen) {
+					// The scanner scans one project root rather than choosing a workspace package.
+					// Additional importers stay precision failures only when the root importer did not exist.
+					if (importerKey !== ".") precisionFailure = true;
+				}
+				importerKey = importerSeen ? importerKey : key;
+				importerSeen = true;
+				importerGroup = importerName = "";
+				continue;
+			}
+			if (importerKey !== ".") continue;
+			if (indent === 4 && trimmed.endsWith(":")) {
+				importerGroup = yamlKey(trimmed);
+				importerName = "";
+				continue;
+			}
+			if (!["dependencies", "optionalDependencies"].includes(importerGroup)) continue;
+			if (indent === 6 && trimmed.endsWith(":")) {
+				importerName = yamlKey(trimmed);
+				continue;
+			}
+			if (indent === 8 && importerName && trimmed.startsWith("version:")) {
+				importerDeps.push({ name: importerName, version: yamlScalar(trimmed.slice("version:".length)) });
+				importerName = "";
+			}
+		} else if (section === "snapshots") {
+			if (indent === 2) {
+				const key = yamlMappingKey(trimmed);
+				if (key === undefined) continue;
+				snapshotKey = key;
+				snapshotGroup = "";
+				const split = splitPnpmSnapshotKey(snapshotKey);
+				if (split) {
+					snapshotNames.set(snapshotKey, split.name);
+					snapshotDeps.set(snapshotKey, []);
+				}
+				continue;
+			}
+			if (!snapshotKey || !snapshotDeps.has(snapshotKey)) continue;
+			if (indent === 4 && trimmed.endsWith(":")) {
+				snapshotGroup = yamlKey(trimmed);
+				continue;
+			}
+			if (indent === 6 && ["dependencies", "optionalDependencies", "peerDependencies"].includes(snapshotGroup)) {
+				const colon = trimmed.indexOf(":");
+				if (colon < 0) continue;
+				const name = yamlKey(trimmed.slice(0, colon));
+				const version = yamlScalar(trimmed.slice(colon + 1));
+				snapshotDeps.get(snapshotKey)!.push({ name, version });
+			}
+		}
+	}
+	if (!importerDeps.length || !snapshotDeps.size) return undefined;
+	const present = new Set<string>();
+	for (const name of snapshotNames.values()) if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
+	const resolve = (dep: PnpmDependency, fromKey: string): string | undefined => {
+		if (!dep.version || dep.version.startsWith("link:") || dep.version.startsWith("file:") || dep.version.startsWith("workspace:")) {
+			precisionFailure = true;
+			return undefined;
+		}
+		const versions = [dep.version, stripPnpmVariant(dep.version)];
+		for (const version of versions) {
+			const exact = `${dep.name}@${version}`;
+			if (snapshotDeps.has(exact)) return exact;
+		}
+		// Peer/patch variants can make the exact key depend on the requester. Use
+		// the base name/version only when it is unambiguous; otherwise keep this a
+		// precision failure and let the caller fall back to conservative evidence.
+		const baseVersion = stripPnpmVariant(dep.version);
+		const matches = [...snapshotDeps.keys()].filter((key) => {
+			const split = splitPnpmSnapshotKey(key);
+			return split?.name === dep.name && split.version === baseVersion;
+		});
+		if (matches.length === 1) return matches[0];
+		if (!matches.length && dep.name === splitPnpmSnapshotKey(fromKey)?.name) return undefined;
+		if (!matches.length) precisionFailure = true;
+		else if (matches.length > 1) precisionFailure = true;
+		return undefined;
+	};
+	const queue: string[] = [];
+	for (const dep of importerDeps) {
+		const key = resolve(dep, "");
+		if (key) queue.push(key);
+	}
+	if (precisionFailure) return undefined;
+	const reachableNames = new Set<string>();
+	const seen = new Set<string>();
+	while (queue.length) {
+		const key = queue.shift()!;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const name = snapshotNames.get(key);
+		if (name) reachableNames.add(name);
+		for (const dep of snapshotDeps.get(key) ?? []) {
+			const depKey = resolve(dep, key);
+			if (depKey && !seen.has(depKey)) queue.push(depKey);
+		}
+	}
+	if (precisionFailure) return undefined;
+	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
+	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
+	return { manager: "pnpm", present: [...present].sort(), reachable, unreached };
+}
+
+async function pnpmLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number): Promise<LockfileReachabilityEvidence | undefined> {
+	const file = path.join(root, "pnpm-lock.yaml");
+	if (!files.includes(file)) return undefined;
+	const data = await readLimited(file, facts, maxBytes);
+	if (!data) return undefined;
+	return pnpmLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS);
 }
 
 async function scanNodePackage(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
@@ -607,11 +789,11 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp"));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (NATIVE_NODE_DEPS.has(name) || name.includes("node-gyp")));
-	const npmEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes);
-	const lockfileNative = npmEvidence ? npmEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
+	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes);
+	const lockfileNative = structuredEvidence ? structuredEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
-	const unreachedNativeDependencies = (npmEvidence?.unreached ?? []).filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
+	const unreachedNativeDependencies = (structuredEvidence?.unreached ?? []).filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const scripts = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? pkg.scripts as Record<string, unknown> : {};
 	const lifecycleScripts = ["preinstall", "install", "postinstall", "prepare"].filter((name) => typeof scripts[name] === "string");
 	const tsFiles = files.filter((f) => f.endsWith(".ts") || f.endsWith(".tsx"));
@@ -646,10 +828,10 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	if (nativeDependencies.length) diag(facts, "UKSCAN102", "warning", "node", `native or prebuilt runtime dependency risk: ${nativeDependencies.join(", ")}`, "Bolo/browser execution needs a wasm or pure-JS replacement; unkernel needs aarch64 Linux builds");
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
 	if (transitiveNativeDependencies.length) {
-		const hint = npmEvidence ? "npm package-lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane" : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
+		const hint = structuredEvidence ? "the package-lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane" : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
 		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, hint);
 	}
-	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "npm package-lock evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
+	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
 	if (missingDeclaredEntrypoint) diag(facts, "UKSCAN110", "warning", "node", `declared package entrypoint is missing while TypeScript source is present: ${missingDeclaredEntrypoint}`, "prebuild the package or treat direct source execution as an explicit migration adaptation, not as unmodified application evidence");
