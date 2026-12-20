@@ -3,6 +3,18 @@
 Date: 2026-12-09; refreshed 2026-12-20 after fork `main` was fast-forwarded to upstream post-#371 `580e63d` and the durable-snapshot chunk stack gained forked-disk overlay storage, compression, CLI fork/restore evidence and overlay-aware GC.
 Purpose: fork-only review surface for deciding what to publish upstream. Most items remain unopened upstream; upstream issue #370 was opened as the exact target for fork PR #81.
 
+## Owner quick review pass
+
+All five first-wave branches are mergeable and Cloudflare-green as of 2026-12-20. Review in this order; each row is the decision-relevant evidence, not the full validation log.
+
+| Order | PR | What to scrutinize | Key evidence | Known caveat |
+|---:|---|---|---|---|
+| 1 | [PR #14 — streaming snapshots](https://github.com/espetro/unkernel/pull/14) | exact #284 fit, bounded malformed-input handling, snapshot format boundaries | 64 MiB memory-only encode: 73.4 ms/64.0 MiB retained contiguous versus 1.2 ms/0.1 MiB max part streaming; 64 MiB memory + 16 MiB overlay: 122.0 ms/80.1 MiB versus 12.2 ms/0.1 MiB | live `develop` cannot integrate final fork-overlay streaming until the upstream/fork CowDisk overlay-state architecture is reconciled; the upstream branch itself is reviewable independently |
+| 2 | [PR #16 — migration scanner](https://github.com/espetro/unkernel/pull/16) | scanner taxonomy/placement, bounded lockfile approximations, no compatibility promises | 51/51 source and dist tests; real pyscriptc scan median 144 ms for the truncated 2,000-file/10.4 MiB input; exact npm/pnpm/Yarn/uv/Poetry/PDM and requirements-include coverage | static evidence is explicitly bounded; large repos can still truncate and package-manager semantics are approximations with conservative fallbacks |
+| 3 | [PR #12 — async file flush](https://github.com/espetro/unkernel/pull/12) | event-loop benefit, durability ordering, legacy-kernel fallback semantics | 128 MiB dirty data: sync wall/lag 3978.2/3978.5 ms versus async wall/lag 685.3/1.8 ms; focused flush tests 12/12 | full block suite has one pre-existing upstream `HttpBase` read-ahead race reproduced on clean upstream main `580e63d`; upstream #289 is the separate test-wait fix |
+| 4 | [PR #15 — MCP server](https://github.com/espetro/unkernel/pull/15) | security owner-fixed capabilities, dual-era protocol behavior, agent instructions | 11/11 lifecycle/security tests; 0.006 ms direct dispatch and 0.011 ms stdio round-trip medians over 1000 zero-cost calls; prior real-kernel read-only mount smoke exact | checkpoint/restore intentionally split into stacked PR #86; browser tests not run |
+| 5 | [PR #81 — reproducible Alpine](https://github.com/espetro/unkernel/pull/81) | tiny image-build diff and exact rebuild hashes | two controlled erofs builds byte-identical after removing host/time-dependent `/var/log/apk.log`; post-rebase `pnpm test:distro` 35 passed/0 failed/1 skipped | ext4 path consumes the same tar stream but was not locally rebuilt because host `mke2fs` rejects required options |
+
 ## 1. Scope answer
 
 The deep-research report was explored broadly, but **not all recommendations should become upstream code**. Implementation is proceeding as narrow, measurable fork PRs. Several report items remain intentionally deferred, XXL, ecosystem work, or not worth doing.
