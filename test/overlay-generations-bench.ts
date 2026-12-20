@@ -16,6 +16,7 @@ import { FileOverlayStore } from "../js/node/file-overlay-store.ts";
 import { createFileOverlayGeneration, forkFileOverlayGeneration, openFileOverlayGenerationChain } from "../js/node/file-overlay-generations.ts";
 
 const B = 4096;
+const concurrency = process.env.BENCH_CONCURRENCY === undefined ? undefined : Number(process.env.BENCH_CONCURRENCY);
 const dir = await mkdtemp(join(tmpdir(), "unkernel-generation-bench-"));
 try {
 	const ioBlocks: Array<[number, Uint8Array]> = [];
@@ -30,13 +31,13 @@ try {
 	}
 	const measureIo = async (sync: boolean): Promise<string> => {
 		const ioDir = join(dir, sync ? "io-sync" : "io-unsynced");
-		const io = new FileOverlayStore(ioDir, { sync });
+		const io = new FileOverlayStore(ioDir, { sync, ...(concurrency === undefined ? {} : { concurrency }) });
 		await io.open("bench-io");
 		const writeStarted = performance.now();
 		await io.save(ioBlocks, [], { gen: 1 });
 		const writeMs = performance.now() - writeStarted;
 		const reopenIoStarted = performance.now();
-		const reopenedIo = new FileOverlayStore(ioDir, { sync });
+		const reopenedIo = new FileOverlayStore(ioDir, { sync, ...(concurrency === undefined ? {} : { concurrency }) });
 		await reopenedIo.open("bench-io");
 		const reopenIoMs = performance.now() - reopenIoStarted;
 		const readIoStarted = performance.now();
