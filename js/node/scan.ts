@@ -761,7 +761,7 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 		if (!version.startsWith("link:")) return undefined;
 		const raw = version.slice("link:".length);
 		if (!raw || raw.startsWith("/")) return undefined;
-		const base = fromImporter === "." ? "" : path.posix.dirname(fromImporter);
+		const base = fromImporter === "." ? "" : fromImporter;
 		const target = path.posix.normalize(path.posix.join(base, raw));
 		return target === "." || target.startsWith("../") || target === ".." ? undefined : target;
 	};
