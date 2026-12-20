@@ -105,8 +105,8 @@ exit 1
 	fs.chmodSync(path.join(fx.bin, "wget"), 0o755);
 	const result = run(fx);
 	assert.equal(result.status, 127);
-	assert.equal(count(fx.counts.kwshimfetchgz), 2);
-	assert.equal(count(fx.counts.wget), 2);
-	assert.match(result.stderr, /download failed; retrying \(2\/2\)/);
+	assert.equal(count(fx.counts.kwshimfetchgz), 1);
+	assert.equal(count(fx.counts.wget), 1);
+	assert.doesNotMatch(result.stderr, /download failed; retrying/);
 	assert.match(result.stderr, /download failed: https:\/\/releases\.fx\.sh\//);
 });
