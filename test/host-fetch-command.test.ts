@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import type { HostCommandContext } from "../js/core/commands.ts";
@@ -184,6 +185,41 @@ test("hostFetchCommand enforces redirect and body byte limits", async () => {
 	assert.equal(call.stdout.text(), "ab");
 });
 
+
+test("hostFetchCommand can stream gzip-artifact-decompressed output", async () => {
+	const plain = new TextEncoder().encode("artifact-tar-stream\n".repeat(1000));
+	const compressed = gzipSync(plain);
+	const split = Math.floor(compressed.length / 2);
+	const command = hostFetchCommand({
+		allow: true,
+		decompress: "gzip",
+		fetch: (async () => streamedResponse([compressed.subarray(0, split), compressed.subarray(split)])) as typeof fetch,
+	});
+	const call = context(["https://example.com/artifact.tar.gz"]);
+	assert.equal(await command(call.ctx), 0);
+	assert.deepEqual(call.stdout.bytes(), plain);
+	assert.notDeepEqual(call.stdout.bytes(), compressed);
+});
+
+test("hostFetchCommand gzip mode rejects an uncompressed response", async () => {
+	const command = hostFetchCommand({
+		allow: true,
+		decompress: "gzip",
+		fetch: (async () => new Response("not gzip")) as typeof fetch,
+	});
+	await assert.rejects(async () => command(context(["https://example.com/plain"]).ctx));
+});
+
+test("hostFetchCommand gzip body caps count decompressed bytes", async () => {
+	const compressed = gzipSync(new TextEncoder().encode("abcdef"));
+	const command = hostFetchCommand({
+		allow: true,
+		decompress: "gzip",
+		maxBodyBytes: 3,
+		fetch: (async () => new Response(compressed)) as typeof fetch,
+	});
+	await assert.rejects(async () => command(context(["https://example.com/artifact.tgz"]).ctx), /exceeds 3 bytes/);
+});
 
 test("hostFetchCommand times out and propagates guest-process aborts", async () => {
 	const hanging = (async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
