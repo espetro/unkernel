@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 20 Dec 2026 04:08:58 +0000
+Subject: [PATCH] kallsyms: support absolute wasm symbol addresses
+
+The wasm module's System.map has final numeric pseudoaddresses but lacks
+the linker script's text-boundary symbols, so the generic range filter
+drops almost the whole table. Accept wasm text symbols directly, emit
+their u32 addresses literally and read those values back without the
+generic local-relative relocation. The wasm assembler also needs its own
+section syntax and object type annotations.
+---
+ kernel/kallsyms.c       |  4 ++++
+ scripts/kallsyms.c      | 30 +++++++++++++++++++++++++-----
+ scripts/link-vmlinux.sh |  4 ++++
+ 3 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -151,6 +151,10 @@ static unsigned int get_symbol_offset(unsigned long pos)
+ 
+ unsigned long kallsyms_sym_address(int idx)
+ {
++	/* wasm-ld cannot resolve the local-relative data relocations the
++	 * generic 64-bit form uses, and its pseudoaddresses fit in u32. */
++	if (IS_ENABLED(CONFIG_WASM))
++		return (u32)kallsyms_offsets[idx];
+ 	/* non-relocatable 32-bit kernels just embed the value directly */
+ 	if (!IS_ENABLED(CONFIG_64BIT) && !IS_ENABLED(CONFIG_RELOCATABLE))
+ 		return (u32)kallsyms_offsets[idx];
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -5,7 +5,7 @@
+  * This software may be used and distributed according to the terms
+  * of the GNU General Public License, incorporated herein by reference.
+  *
+- * Usage: kallsyms [--all-symbols] in.map > out.S
++ * Usage: kallsyms [--all-symbols] [--wasm] in.map > out.S
+  *
+  *      Table compression uses all the unused char codes on the symbols and
+  *  maps these to the most used substrings (tokens). For instance, it might
+@@ -56,6 +56,7 @@ static struct addr_range text_ranges[] = {
+ static struct sym_entry **table;
+ static unsigned int table_size, table_cnt;
+ static int all_symbols;
++static int wasm;
+ static int pc_relative;
+ 
+ static int token_profit[0x10000];
+@@ -67,7 +68,7 @@ static unsigned char best_table_len[256];
+ 
+ static void usage(void)
+ {
+-	fprintf(stderr, "Usage: kallsyms [--all-symbols] in.map > out.S\n");
++	fprintf(stderr, "Usage: kallsyms [--all-symbols] [--wasm] in.map > out.S\n");
+ 	exit(1);
+ }
+ 
+@@ -208,7 +209,14 @@ static int symbol_valid(const struct sym_entry *s)
+ 		    string_starts_with(name, "__stop_"))
+ 			return 1;
+ 
+-		if (symbol_in_range(s, text_ranges,
++		/* wasm-ld resolves the linker script's text-boundary symbols
++		 * into the instructions that use them; they do not survive into
++		 * the wasm module's symbol table. Its text symbols themselves do,
++		 * so accept them directly rather than through [_stext, _etext]. */
++		if (wasm) {
++			if (s->sym[0] != 't' && s->sym[0] != 'T')
++				return 0;
++		} else if (symbol_in_range(s, text_ranges,
+ 				    ARRAY_SIZE(text_ranges)) == 0)
+ 			return 0;
+ 		/* Corner case.  Discard any symbols with the same value as
+@@ -280,6 +288,8 @@ static void read_map(const char *in)
+ static void output_label(const char *label)
+ {
+ 	printf(".globl %s\n", label);
++	if (wasm)
++		printf(".type %s,@object\n", label);
+ 	printf("\t.balign 4\n");
+ 	printf("%s:\n", label);
+ }
+@@ -343,10 +353,14 @@ static void write_src(void)
+ 	unsigned int *markers, markers_cnt;
+ 	char buf[KSYM_NAME_LEN];
+ 
+-	printf("\t.section .rodata, \"a\"\n");
++	if (wasm)
++		printf("\t.section .rodata,\"\",@\n");
++	else
++		printf("\t.section .rodata, \"a\"\n");
+ 
+ 	output_label("kallsyms_num_syms");
+ 	printf("\t.long\t%u\n", table_cnt);
++	printf(".size kallsyms_num_syms, . - kallsyms_num_syms\n");
+ 	printf("\n");
+ 
+ 	/* table of offset markers, that give the offset in the compressed stream
+@@ -423,12 +437,16 @@ static void write_src(void)
+ 	output_label("kallsyms_token_index");
+ 	for (i = 0; i < 256; i++)
+ 		printf("\t.short\t%d\n", best_idx[i]);
++	printf(".size kallsyms_token_index, . - kallsyms_token_index\n");
+ 	printf("\n");
+ 
+ 	output_label("kallsyms_offsets");
+ 
+ 	for (i = 0; i < table_cnt; i++) {
+-		if (pc_relative) {
++		if (wasm) {
++			printf("\t.long\t%#x\t/* %s */\n",
++			       (unsigned int)table[i]->addr, table[i]->sym);
++		} else if (pc_relative) {
+ 			long long offset = table[i]->addr - _text;
+ 
+ 			if (offset < INT_MIN || offset > INT_MAX) {
+@@ -455,6 +473,7 @@ static void write_src(void)
+ 			(unsigned char)(table[i]->seq >> 8),
+ 			(unsigned char)(table[i]->seq >> 0),
+ 		       table[i]->sym);
++	printf(".size kallsyms_seqs_of_names, . - kallsyms_seqs_of_names\n");
+ 	printf("\n");
+ }
+ 
+@@ -692,6 +711,7 @@ int main(int argc, char **argv)
+ 		static const struct option long_options[] = {
+ 			{"all-symbols",     no_argument, &all_symbols,     1},
+ 			{"pc-relative",     no_argument, &pc_relative,     1},
++			{"wasm",   no_argument, &wasm,   1},
+ 			{},
+ 		};
+ 
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -131,6 +131,10 @@ kallsyms()
+ 		kallsymopt="${kallsymopt} --pc-relative"
+ 	fi
+ 
++	if [ "${SRCARCH}" = "wasm" ]; then
++		kallsymopt="${kallsymopt} --wasm"
++	fi
++
+ 	info KSYMS "${2}.S"
+ 	scripts/kallsyms ${kallsymopt} "${1}" > "${2}.S"
+ 

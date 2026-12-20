@@ -34,8 +34,8 @@ calls.
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/configs/kw_defconfig  | 289 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  47 ++++++
- 2 files changed, 336 insertions(+)
+ arch/wasm/configs/kw_smp.config |  56 +++++++
+ 2 files changed, 345 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -337,7 +337,7 @@ diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_smp.config
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,56 @@
 +# unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
 +# One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
 +CONFIG_SMP=y
@@ -377,6 +377,15 @@ new file mode 100644
 +# LOG target
 +CONFIG_NFT_LIMIT=y
 +CONFIG_NETFILTER_XT_TARGET_LOG=y
++
++# Kernel function symbols for /proc/kallsyms. Only the SMP kernel pays for
++# the table (+501,087 bytes lowered, +289,334 gzip, 464 KiB of RAM after a
++# 2 GiB boot, 2026-12-20); KALLSYMS_ALL's data symbols stay off. This does
++# not by itself give /proc/PID/wchan a wait site: a task's suspended wasm
++# stack is opaque to the kernel, so arch/wasm still needs a separate design
++# for recording one
++CONFIG_KALLSYMS=y
++# CONFIG_KALLSYMS_ALL is not set
 +
 +# 256 KiB pageblocks, not 4 MiB: alloc_contig_pages() (percpu-km's SMP
 +# chunks) checks whole pageblocks, and smaller ones keep unmovable pages
