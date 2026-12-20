@@ -8,13 +8,14 @@ An arch that holds tasks on their CPU (ARCH_TASKS_STAY_ON_CPU) runs each
 CPU in a host thread, where a wakeup across CPUs costs a host thread's
 wakeup and a moved task a fresh stack. kw_fork_local=1, the default,
 starts a child process on the parent's CPU while the parent is all that
-CPU runs (a parent that forks and waits), and leaves new threads and
-the children of a busy parent to SD_BALANCE_FORK; 2 keeps every child
-local, 0 is upstream's placement. A child the parent does not wait for
-has not run when an idle CPU's balance pulls it.
+CPU runs and no other allowed CPU has no runnable tasks (a parent that
+forks and waits behind other work), and leaves new threads, the children
+of a busy parent and children with an idle target to SD_BALANCE_FORK; 2
+keeps every child local, 0 is upstream's placement. A child the parent
+does not wait for has not run when an idle CPU's balance pulls it.
 ---
- kernel/sched/fair.c | 34 ++++++++++++++++++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ kernel/sched/fair.c | 49 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
 
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 --- a/kernel/sched/fair.c
@@ -27,7 +28,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  #include <linux/mutex_api.h>
  #include <linux/profile.h>
  #include <linux/psi.h>
-@@ -9916,6 +9917,35 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+@@ -9916,6 +9917,50 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
  	return target;
  }
  
@@ -35,10 +36,11 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +/*
 + * Where a fork child starts (kw_fork_local=, writable at run time): 0 the
 + * idlest CPU (SD_BALANCE_FORK, as upstream); 1, the default, a child
-+ * process on the parent's CPU when the parent is all it runs, so a parent
-+ * that forks and waits keeps the child and the wakeup at its exit on one
-+ * CPU, and the idlest CPU otherwise (also for new threads, which run
-+ * beside the one that made them); 2 a child always on the parent's CPU.
++ * process on the parent's CPU when the parent is all it runs and no other
++ * allowed CPU is idle, so a parent that forks and waits behind other work
++ * keeps the child and the wakeup at its exit on one CPU, and the idlest CPU
++ * otherwise (also for new threads, which run beside the one that made
++ * them); 2 a child always on the parent's CPU.
 + * On an arch whose CPUs are host threads a wakeup across CPUs costs a host
 + * thread's wakeup, and a moved task a fresh stack and its compiled code,
 + * far more than on hardware. A child that the parent does not wait for
@@ -48,6 +50,19 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +static int kw_fork_local = 1;
 +core_param(kw_fork_local, kw_fork_local, int, 0644);
 +
++static bool stay_fork_idle_cpu(struct task_struct *p, int cpu)
++{
++	int i;
++
++	for_each_cpu(i, p->cpus_ptr) {
++		/* nr_running, not available_idle_cpu(): an exiting child's CPU is
++		 * already a good fork target while its final schedule out runs. */
++		if (i != cpu && cpu_online(i) && !cpu_rq(i)->nr_running)
++			return true;
++	}
++	return false;
++}
++
 +static bool stay_fork_local(struct task_struct *p, int cpu)
 +{
 +	int mode = READ_ONCE(kw_fork_local);
@@ -56,14 +71,15 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +		return false;
 +	if (mode == 2)
 +		return true;
-+	return !same_thread_group(p, current) && this_rq()->nr_running <= 1;
++	return !same_thread_group(p, current) && this_rq()->nr_running <= 1 &&
++		!stay_fork_idle_cpu(p, cpu);
 +}
 +#endif
 +
  /*
   * select_task_rq_fair: Select target runqueue for the waking task in domains
   * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
-@@ -9941,6 +9971,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+@@ -9941,6 +9986,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
  	 * required for stable ->cpus_allowed
  	 */
  	lockdep_assert_held(&p->pi_lock);
