@@ -2398,24 +2398,28 @@ console.log(stdout.trim());
 			await srv.close();
 		});
 
-		test("fetch(): GET from a shell HTTP server in the guest: status, headers and body", async () => {
+		test("fetch(): GET from a shell HTTP server in the guest: status, headers, cookies and body", async () => {
 			const script = [
 				"#!/bin/sh",
 				"cr=$(printf '\\r')",
 				"read -r line",
-				'while IFS= read -r h; do [ "$h" = "$cr" ] || [ -z "$h" ] && break; done',
+				': > /tmp/req-headers',
+				'while IFS= read -r h; do clean=${h%$cr}; [ -z "$clean" ] && break; echo "$clean" >> /tmp/req-headers; done',
 				'body="hello from the guest: ${line%$cr}"',
-				`printf 'HTTP/1.1 201 Created\\r\\nContent-Type: text/plain\\r\\nX-Guest: yes\\r\\nContent-Length: %d\\r\\n\\r\\n%s' "\${#body}" "$body"`,
+				`printf 'HTTP/1.1 201 Created\\r\\nContent-Type: text/plain\\r\\nX-Guest: yes\\r\\nSet-Cookie: sid=abc; Path=/\\r\\nset-cookie: pref=dark\\r\\nContent-Length: %d\\r\\n\\r\\n%s' "\${#body}" "$body"`,
 				"",
 			].join("\n");
 			await k.vm.exec("sh", ["-c", "cat > /tmp/kw-http.sh && chmod +x /tmp/kw-http.sh"], { input: script });
 			const { srv, connect } = await guestServer(8000, ["/tmp/kw-http.sh"]);
 			await (await connect()).close(); // listening now
-			const res = await k.vm.fetch("http://guest.example:8000/some/path?q=1");
+			const res = await k.vm.fetch("http://guest.example:8000/some/path?q=1", { headers: { cookie: "a=1" } });
 			assert.equal(res.status, 201);
 			assert.equal(res.headers.get("x-guest"), "yes");
 			assert.equal(res.headers.get("content-type"), "text/plain");
+			assert.deepEqual(res.rawHeaders.filter(([name]) => name.toLowerCase() === "set-cookie"), [["Set-Cookie", "sid=abc; Path=/"], ["set-cookie", "pref=dark"]]);
 			assert.equal(await res.text(), "hello from the guest: GET /some/path?q=1 HTTP/1.1");
+			const sent = (await k.vm.exec("cat", ["/tmp/req-headers"])).stdout;
+			assert.match(sent, /^cookie: a=1$/m);
 			await srv.close();
 		});
 	});
