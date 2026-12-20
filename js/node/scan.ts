@@ -646,20 +646,19 @@ function splitPnpmSnapshotKey(key: string): { name: string; version: string } | 
 /**
  * A deliberately small pnpm v9-lock reader for scanner evidence. It is not a
  * YAML evaluator or pnpm resolver: it understands the machine-generated
- * importer/snapshot dependency shape, ignores workspace links only after
- * treating them as resolution failure, and returns undefined when the shape
- * is not precise enough for reachability evidence.
+ * importer/snapshot dependency shape, follows workspace importer links by
+ * package-graph shape rather than version resolution, and returns undefined
+ * when the shape is not precise enough for reachability evidence.
  */
 function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): LockfileReachabilityEvidence | undefined {
 	const lines = text.split(/\r?\n/);
-	const importerDeps: PnpmDependency[] = [];
+	const importerDeps = new Map<string, PnpmDependency[]>();
 	const snapshotDeps = new Map<string, PnpmDependency[]>();
 	const snapshotNames = new Map<string, string>();
 	let section = "";
 	let importerKey = "";
 	let importerGroup = "";
 	let importerName = "";
-	let importerSeen = false;
 	let snapshotKey = "";
 	let snapshotGroup = "";
 	let precisionFailure = false;
@@ -676,17 +675,12 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 			if (indent === 2) {
 				const key = yamlMappingKey(trimmed);
 				if (key === undefined) continue;
-				if (importerSeen) {
-					// The scanner scans one project root rather than choosing a workspace package.
-					// Additional importers stay precision failures only when the root importer did not exist.
-					if (importerKey !== ".") precisionFailure = true;
-				}
-				importerKey = importerSeen ? importerKey : key;
-				importerSeen = true;
+				importerKey = key.replace(/^\.\//, "").replace(/\/$/, "") || ".";
+				if (!importerDeps.has(importerKey)) importerDeps.set(importerKey, []);
 				importerGroup = importerName = "";
 				continue;
 			}
-			if (importerKey !== ".") continue;
+			if (!importerKey) continue;
 			if (indent === 4 && trimmed.endsWith(":")) {
 				importerGroup = yamlKey(trimmed);
 				importerName = "";
@@ -698,7 +692,7 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 				continue;
 			}
 			if (indent === 8 && importerName && trimmed.startsWith("version:")) {
-				importerDeps.push({ name: importerName, version: yamlScalar(trimmed.slice("version:".length)) });
+				importerDeps.get(importerKey)!.push({ name: importerName, version: yamlScalar(trimmed.slice("version:".length)) });
 				importerName = "";
 			}
 		} else if (section === "snapshots") {
@@ -728,14 +722,16 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 			}
 		}
 	}
-	if (!importerDeps.length || !snapshotDeps.size) return undefined;
+	const rootDeps = importerDeps.get(".") ?? [];
+	if (!rootDeps.length || !snapshotDeps.size) return undefined;
 	const present = new Set<string>();
 	for (const name of snapshotNames.values()) if (nativeNames.has(name) || name.includes("node-gyp")) present.add(name);
 	const resolve = (dep: PnpmDependency, fromKey: string): string | undefined => {
-		if (!dep.version || dep.version.startsWith("link:") || dep.version.startsWith("file:") || dep.version.startsWith("workspace:")) {
+		if (!dep.version) {
 			precisionFailure = true;
 			return undefined;
 		}
+		if (/^(?:link|file|workspace):/.test(dep.version)) return undefined;
 		const versions = [dep.version, stripPnpmVariant(dep.version)];
 		for (const version of versions) {
 			const exact = `${dep.name}@${version}`;
@@ -755,24 +751,49 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 		else if (matches.length > 1) precisionFailure = true;
 		return undefined;
 	};
-	const queue: string[] = [];
-	for (const dep of importerDeps) {
-		const key = resolve(dep, "");
-		if (key) queue.push(key);
+	interface QueueItem {
+		kind: "snapshot" | "importer";
+		key: string;
+		name: string;
 	}
+	const queue: QueueItem[] = [];
+	const importerTarget = (fromImporter: string, version: string): string | undefined => {
+		if (!version.startsWith("link:")) return undefined;
+		const raw = version.slice("link:".length);
+		if (!raw || raw.startsWith("/")) return undefined;
+		const base = fromImporter === "." ? "" : path.posix.dirname(fromImporter);
+		const target = path.posix.normalize(path.posix.join(base, raw));
+		return target === "." || target.startsWith("../") || target === ".." ? undefined : target;
+	};
+	const enqueueDep = (dep: PnpmDependency, fromKey: string, fromImporter: string): void => {
+		if (/^(?:link|file|workspace):/.test(dep.version)) {
+			const target = importerTarget(fromImporter, dep.version);
+			if (target && importerDeps.has(target)) queue.push({ kind: "importer", key: target, name: dep.name });
+			else precisionFailure = true;
+			return;
+		}
+		const key = resolve(dep, fromKey);
+		if (key) queue.push({ kind: "snapshot", key, name: dep.name });
+	};
+	for (const dep of rootDeps) enqueueDep(dep, "", ".");
 	if (precisionFailure) return undefined;
 	const reachableNames = new Set<string>();
-	const seen = new Set<string>();
+	const seenSnapshots = new Set<string>();
+	const seenImporters = new Set<string>();
 	while (queue.length) {
-		const key = queue.shift()!;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		const name = snapshotNames.get(key);
-		if (name) reachableNames.add(name);
-		for (const dep of snapshotDeps.get(key) ?? []) {
-			const depKey = resolve(dep, key);
-			if (depKey && !seen.has(depKey)) queue.push(depKey);
+		const item = queue.shift()!;
+		reachableNames.add(item.name);
+		if (item.kind === "importer") {
+			if (seenImporters.has(item.key)) continue;
+			seenImporters.add(item.key);
+			for (const dep of importerDeps.get(item.key) ?? []) enqueueDep(dep, "", item.key);
+			continue;
 		}
+		if (seenSnapshots.has(item.key)) continue;
+		seenSnapshots.add(item.key);
+		const name = snapshotNames.get(item.key);
+		if (name) reachableNames.add(name);
+		for (const dep of snapshotDeps.get(item.key) ?? []) enqueueDep(dep, item.key, "");
 	}
 	if (precisionFailure) return undefined;
 	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
