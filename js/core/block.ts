@@ -52,7 +52,7 @@
 // differs, since the restored kernel's caches would not match it.
 
 import type { Kernel } from "./kernel.ts";
-import { isZeroBlock, kwsparseHeader, type KwsparseImage } from "./kwsparse.ts";
+import { isZeroBlock, kwsparseHeader, streamAsyncIterable, type KwsparseImage } from "./kwsparse.ts";
 
 export const IRQ_BLOCK = 3;
 
@@ -1100,28 +1100,81 @@ export class CowDisk implements BlockDevice {
 
 	// --- export --------------------------------------------------------------
 
-	/**
-	 * The disk's current content as a kwsparse image (uncompressed), in
-	 * parts (Blobs, so a browser can keep large exports out of the JS heap;
-	 * gzipBlob() compresses them). Reads the store in batches. The base must
-	 * be a ZeroBase or a SparseBase.
-	 */
-	async exportParts({ batch = 256 }: { batch?: number } = {}): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
+	/** Blocks in `part` as the export sees them: memory, the store, then the zero/sparse base. */
+	async #exportBatch(part: number[]): Promise<Map<number, Uint8Array>> {
+		const vals = new Map<number, Uint8Array>();
+		const fromStore: number[] = [];
+		for (const b of part) {
+			const m = this.mem.get(b);
+			if (m) vals.set(b, m === ZERO ? m : m.slice());
+			else if (this.stored.has(b)) fromStore.push(b);
+			else vals.set(b, this.base.read(b * BLOCK, BLOCK) as Uint8Array); // zero or sparse: synchronous
+		}
+		if (fromStore.length) for (const [b, v] of await this.#load(fromStore)) vals.set(b, v);
+		return vals;
+	}
+
+	#exportKeys(): number[] {
 		if (!this.base.zero && !this.base.keys) throw new Error("export needs a zero or sparse base");
 		const keys = new Set([...(this.base.keys?.() ?? []), ...this.stored, ...this.mem.keys()]);
-		const sorted = [...keys].sort((a, b) => a - b);
+		return [...keys].sort((a, b) => a - b);
+	}
+
+	/** Scan the nonzero block indices without retaining their bytes. */
+	async #exportIndices(sorted: number[], batch: number): Promise<number[]> {
+		const indices: number[] = [];
+		for (let i = 0; i < sorted.length; i += batch) {
+			const part = sorted.slice(i, i + batch);
+			const vals = await this.#exportBatch(part);
+			for (const b of part) {
+				const v = vals.get(b);
+				if (!v || v === ZERO || !v.length || isZeroBlock(v)) continue;
+				indices.push(b);
+			}
+		}
+		return indices;
+	}
+
+	/**
+	 * The disk's current content as a lazy uncompressed kwsparse stream. The
+	 * index scan and the data pass read the store in bounded batches; unlike
+	 * exportParts(), the blocks are not all held for the gzip pass. The image is
+	 * not atomic against concurrent writes, but its header and block data stay
+	 * structurally consistent: the first scan chooses the indices, and the data
+	 * pass writes exactly those blocks (rereading their current bytes).
+	 */
+	async exportStream({ batch = 256 }: { batch?: number } = {}): Promise<{ size: number; blocks: number; stream: ReadableStream<Uint8Array<ArrayBuffer>> }> {
+		const sorted = this.#exportKeys();
+		const indices = await this.#exportIndices(sorted, batch);
+		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
+		const disk = this;
+		const zero = new Uint8Array(BLOCK) as Uint8Array<ArrayBuffer>;
+		const stream = streamAsyncIterable((async function* () {
+			yield head;
+			for (let i = 0; i < indices.length; i += batch) {
+				const part = indices.slice(i, i + batch);
+				const vals = await disk.#exportBatch(part);
+				for (const b of part) {
+					const v = vals.get(b);
+					yield v?.length ? v as Uint8Array<ArrayBuffer> : zero;
+				}
+			}
+		})());
+		return { size: this.size, blocks: indices.length, stream };
+	}
+
+	/**
+	 * The disk's current content as a kwsparse image (uncompressed), in
+	 * parts. This compatibility API materializes every nonzero block before
+	 * returning; large browser exports should use exportStream() instead.
+	 * Reads the store in batches. The base must be a ZeroBase or a SparseBase.
+	 */
+	async exportParts({ batch = 256 }: { batch?: number } = {}): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
+		const sorted = this.#exportKeys();
 		const indices: number[] = [], parts: BlobPart[] = [];
 		for (let i = 0; i < sorted.length; i += batch) {
 			const part = sorted.slice(i, i + batch);
-			const vals = new Map<number, Uint8Array>();
-			const fromStore: number[] = [];
-			for (const b of part) {
-				const m = this.mem.get(b);
-				if (m) vals.set(b, m === ZERO ? m : m.slice());
-				else if (this.stored.has(b)) fromStore.push(b);
-				else vals.set(b, this.base.read(b * BLOCK, BLOCK) as Uint8Array); // zero or sparse: synchronous
-			}
-			if (fromStore.length) for (const [b, v] of await this.#load(fromStore)) vals.set(b, v);
+			const vals = await this.#exportBatch(part);
 			const list: Uint8Array<ArrayBuffer>[] = [];
 			for (const b of part) {
 				const v = vals.get(b);
@@ -1134,6 +1187,7 @@ export class CowDisk implements BlockDevice {
 		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
 		return { size: this.size, blocks: indices.length, parts: [head, ...parts] };
 	}
+
 }
 
 // ---------------------------------------------------------------------------

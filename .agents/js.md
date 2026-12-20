@@ -628,7 +628,9 @@ parts that are easy to get wrong.
   waits for the one in flight and closes its store, so the owner may then
   write the store (an OpfsDisk: its requests in flight finish, its files are
   flushed and closed, later requests fail); `exportDisk(i)` returns
-  `exportParts()` (CowDisk or OpfsDisk).
+  `exportParts()` (CowDisk or OpfsDisk) for compatibility, while
+  `exportDiskStream(i)` transfers a lazily pulled uncompressed kwsparse
+  stream whose reads stay in bounded batches in the worker.
 - Snapshots in worker mode: the 9p servers run on the owner, which the
   worker's snapshot point cannot save, so a snapshot with anything
   mounted or a participating service goes the way of `commit`: `WorkerKernel.snapshot()` without a

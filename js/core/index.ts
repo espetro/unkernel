@@ -14,7 +14,7 @@ export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTrack
 export type { BlockDevice, BlockStats, CowDiskOptions, CowDiskStats, DiskBase, DiskSnapshotState, DistroHeader, HttpBaseOptions, HttpBaseStats, MaybePromise, OverlayStore, StoreIndex } from "./block.ts";
 export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
 export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeader, OpfsSyncFile } from "./opfs-disk.ts";
-export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, isZeroBlock, kwsparseHeader, readKwsparse } from "./kwsparse.ts";
+export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, gzipPartsTo, gzipStreamTo, isZeroBlock, kwsparseHeader, readKwsparse, streamAsyncIterable } from "./kwsparse.ts";
 export { CHUNK_STORE_SCHEMA_VERSION, ChunkManifestError, ChunkStore, ChunkStoreIntegrityError, ChunkStoreKeyError, ChunkStoreMissingError, DEFAULT_CHUNK_SIZE, MemoryChunkStoreBackend, assertChunkKey, readChunked, readChunkedParts, validChunkKey, validateChunkManifest, writeChunkedParts } from "./chunk-store.ts";
 export type { ChunkManifest, ChunkManifestChunk, ChunkStoreBackend, ChunkStoreEntry, ChunkStoreUsage, ChunkWriteStats, ChunkedWriteResult } from "./chunk-store.ts";
 export { LayeredOverlayStore, MemoryOverlayStore, OverlayGenerationError, OverlayGenerationSealedError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId } from "./overlay-generations.ts";

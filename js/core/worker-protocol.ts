@@ -182,9 +182,11 @@ export type ToWorker =
 	 * store (an OpfsDisk: lets the requests in flight finish, flushes and
 	 * closes its files; later ones fail), before the owner replaces the
 	 * store; "export" returns its content as kwsparse parts
-	 * (CowDisk.exportParts(), OpfsDisk.exportParts(): Blobs).
+	 * (CowDisk.exportParts(), OpfsDisk.exportParts(): Blobs);
+	 * "export-stream" returns it as a lazily pulled kwsparse ReadableStream
+	 * (transferred, so the pull reaches back into this worker).
 	 */
-	| { t: "disk"; id: number; index: number; op: "detach" | "export" }
+	| { t: "disk"; id: number; index: number; op: "detach" | "export" | "export-stream" }
 	/** Evdev calls, in order (EVDEV_OP triples). */
 	| { t: "evdev"; ops: number[] }
 	/** The display size wanted now (kwfb asks at the next first open); `hotplug`: virtio-gpu offers it (updateDisplaySize()). */

@@ -1279,7 +1279,7 @@ export class WorkerKernel implements KernelHandle {
 		return this.#skipped;
 	}
 
-	#diskOp(index: number, op: "detach" | "export"): Promise<unknown> {
+	#diskOp(index: number, op: "detach" | "export" | "export-stream"): Promise<unknown> {
 		if (this.#result) return Promise.reject(new Error(`the kernel has exited (${this.#result.reason})`));
 		const id = this.#nextSync++;
 		return new Promise((resolve, reject) => {
@@ -1312,6 +1312,11 @@ export class WorkerKernel implements KernelHandle {
 			this.#netPolicyOps.set(id, { resolve, reject });
 			this.#endpoint.post({ t: "net-policy-update", id, spec, opts });
 		});
+	}
+
+	/** Disk `index`'s current content as a lazily pulled uncompressed kwsparse stream. */
+	exportDiskStream(index: number): Promise<{ size: number; blocks: number; stream: ReadableStream<Uint8Array<ArrayBuffer>> }> {
+		return this.#diskOp(index, "export-stream") as Promise<{ size: number; blocks: number; stream: ReadableStream<Uint8Array<ArrayBuffer>> }>;
 	}
 
 	/** With the profile option: the samples so far (a round trip), or after the exit the worker's last report. */

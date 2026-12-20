@@ -126,11 +126,58 @@ export async function readKwsparse(bytes: Uint8Array | ArrayBuffer): Promise<Kws
 	return decodeKwsparse(await gunzipIfNeeded(bytes));
 }
 
+/** A ReadableStream backed by an async iterable: the next item is produced only on pull. */
+export function streamAsyncIterable<T>(iterable: AsyncIterable<T>): ReadableStream<T> {
+	const iterator = iterable[Symbol.asyncIterator]();
+	return new ReadableStream<T>({
+		async pull(controller) {
+			try {
+				const { done, value } = await iterator.next();
+				if (done) controller.close();
+				else controller.enqueue(value);
+			} catch (e) {
+				controller.error(e);
+			}
+		},
+		async cancel(reason) {
+			await iterator.return?.(reason);
+		},
+	});
+}
+
 /**
- * gzip parts (e.g. CowDisk.exportParts()) with CompressionStream into a
- * Blob. The output is not byte-for-byte reproducible across engines; the
- * build tool uses zlib for that.
+ * gzip parts (e.g. CowDisk.exportParts()) with CompressionStream, one output
+ * chunk at a time. Awaiting `write` applies backpressure, so a caller writing
+ * to a file need not hold the compressed image in the JS heap. The output is
+ * not byte-for-byte reproducible across engines; the build tool uses zlib for
+ * that.
  */
-export function gzipBlob(parts: BlobPart[]): Promise<Blob> {
-	return new Response(new Blob(parts).stream().pipeThrough(new CompressionStream("gzip"))).blob();
+export async function gzipPartsTo(parts: BlobPart[], write: (chunk: Uint8Array<ArrayBuffer>) => void | Promise<void>): Promise<number> {
+	return gzipStreamTo(new Blob(parts).stream() as ReadableStream<Uint8Array<ArrayBuffer>>, write);
+}
+
+/** gzip a lazy uncompressed stream, one output chunk at a time. */
+export async function gzipStreamTo(source: ReadableStream<Uint8Array<ArrayBuffer>>, write: (chunk: Uint8Array<ArrayBuffer>) => void | Promise<void>): Promise<number> {
+	const reader = source.pipeThrough(new CompressionStream("gzip")).getReader();
+	let bytes = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value?.byteLength) continue;
+			bytes += value.byteLength;
+			await write(value);
+		}
+		return bytes;
+	} catch (e) {
+		await reader.cancel().catch(() => {});
+		throw e;
+	}
+}
+
+/** gzip parts into a Blob (small outputs; large disk exports should stream with gzipPartsTo()). */
+export async function gzipBlob(parts: BlobPart[]): Promise<Blob> {
+	const chunks: Uint8Array<ArrayBuffer>[] = [];
+	await gzipPartsTo(parts, (chunk) => { chunks.push(chunk); });
+	return new Blob(chunks);
 }

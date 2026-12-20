@@ -222,7 +222,7 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
   opens neither store for use (it reads their headers for the migration
   below and fences the IndexedDB copy; a page worker copies it and removes
   its blocks).
-  Export asks the worker for the parts. Import and
+  Export asks the worker for a lazily pulled stream. Import and
   reset first ask the worker to detach the disk (stop its saves, wait for
   the one in flight, close its connection; an OpfsDisk lets its requests
   finish, flushes and closes every handle, and later requests fail), and
@@ -303,6 +303,11 @@ http); `?datastore=idb|opfs` overrides it for one load (`web/src/config.ts`).
 - Set-aside directories (`discarded-*`) are never deleted automatically.
 - There is no e2fsck in the base. After an unclean stop, the journal is
   replayed on the next mount.
-- An export or import of the data disk is held in memory as a whole.
+- An import of the data disk is held in memory as a whole. Export scans the
+  disk in bounded batches, pulls the blocks lazily and compresses into a
+  temporary OPFS file chunk by chunk before the download where the browser
+  has OPFS stream writes, so neither the uncompressed disk nor the compressed
+  image is held in the JS heap, but that copy temporarily uses browser
+  storage quota; elsewhere it falls back to one compressed in-memory Blob.
 - Without a data disk the changes are in RAM (a tmpfs upper), so `apk
   add` must fit in it.

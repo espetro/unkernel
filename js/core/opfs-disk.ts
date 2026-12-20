@@ -51,7 +51,7 @@
 // has to wait chains on the extent's tail, and later ones wait for it.
 
 import { F_DISCARD, F_FLUSH, F_WRITE_ZEROES, FlushTracker, type BlockDevice, type DiskSnapshotState, type MaybePromise } from "./block.ts";
-import { isZeroBlock, kwsparseHeader } from "./kwsparse.ts";
+import { isZeroBlock, kwsparseHeader, streamAsyncIterable } from "./kwsparse.ts";
 
 const BLOCK = 4096;
 /** The extent size of a new disk. */
@@ -764,36 +764,90 @@ export class OpfsDisk implements BlockDevice {
 		this.size = size;
 	}
 
+	/** Nonzero blocks of extent `x` as local block index -> bytes (at most one extent in memory). */
+	async #exportExtent(x: number): Promise<Map<number, Uint8Array>> {
+		const vals = new Map<number, Uint8Array>();
+		const span = Math.min(this.extent, this.size - x * this.extent);
+		if (span <= 0) return vals;
+		const run = (f: OpfsSyncFile | null) => {
+			if (!f) return;
+			const len = Math.min(span, f.getSize());
+			const buf = new Uint8Array(Math.ceil(len / BLOCK) * BLOCK);
+			readAll(f, buf.subarray(0, len), 0);
+			for (let p = 0; p < buf.length; p += BLOCK) {
+				const blk = buf.subarray(p, p + BLOCK);
+				if (!isZeroBlock(blk)) vals.set(p / BLOCK, blk);
+			}
+		};
+		const r = this.#serial(x, () => {
+			const f = this.#file(x, false);
+			return f instanceof Promise ? f.then(run) : run(f);
+		});
+		if (r instanceof Promise) await r;
+		return vals;
+	}
+
+	/** Scan nonzero export indices, grouped by extent, without retaining more than one extent. */
+	async #exportScan(): Promise<{ indices: number[]; groups: Map<number, number[]> }> {
+		const indices: number[] = [];
+		const groups = new Map<number, number[]>();
+		for (const x of [...this.#present].sort((a, b) => a - b)) {
+			const vals = await this.#exportExtent(x);
+			const locals = [...vals.keys()].sort((a, b) => a - b);
+			if (!locals.length) continue;
+			groups.set(x, locals);
+			for (const local of locals) indices.push((x * this.extent + local * BLOCK) / BLOCK);
+		}
+		return { indices, groups };
+	}
+
 	/**
-	 * The disk's content as a kwsparse image (uncompressed) in parts: a
-	 * Blob per extent of its blocks that are not all zeros, so that a browser
-	 * can keep a large export out of the JS heap (gzipBlob() compresses them).
+	 * The disk's content as a lazy uncompressed kwsparse stream. The scan and
+	 * data passes each hold at most one extent at a time; unlike exportParts(),
+	 * every nonzero block is not held for the gzip pass. The image is not atomic
+	 * against concurrent writes, but stays structurally consistent: the scan
+	 * chooses the indices, and the data pass writes exactly those blocks
+	 * (zero-filled if a concurrent write/remove made one read as zeros).
+	 */
+	async exportStream(): Promise<{ size: number; blocks: number; stream: ReadableStream<Uint8Array<ArrayBuffer>> }> {
+		this.#check();
+		await this.#idle();
+		const { indices, groups } = await this.#exportScan();
+		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
+		const zero = new Uint8Array(BLOCK) as Uint8Array<ArrayBuffer>;
+		const disk = this;
+		const stream = streamAsyncIterable((async function* () {
+			yield head;
+			for (const [x, locals] of groups) {
+				const vals = await disk.#exportExtent(x);
+				for (const local of locals) {
+					const v = vals.get(local) as Uint8Array<ArrayBuffer> | undefined;
+					yield v ?? zero;
+				}
+			}
+		})());
+		return { size: this.size, blocks: indices.length, stream };
+	}
+
+	/**
+	 * The disk's content as a kwsparse image (uncompressed) in parts. This
+	 * compatibility API materializes every nonzero block before returning;
+	 * large browser exports should use exportStream() instead.
 	 */
 	async exportParts(): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
 		this.#check();
 		await this.#idle();
 		const indices: number[] = [], parts: BlobPart[] = [];
 		for (const x of [...this.#present].sort((a, b) => a - b)) {
-			const span = Math.min(this.extent, this.size - x * this.extent);
-			if (span <= 0) continue;
-			await this.#serial(x, () => {
-				const run = (f: OpfsSyncFile | null) => {
-					if (!f) return;
-					const len = Math.min(span, f.getSize());
-					const buf = new Uint8Array(Math.ceil(len / BLOCK) * BLOCK);
-					readAll(f, buf.subarray(0, len), 0);
-					const list: Uint8Array<ArrayBuffer>[] = [];
-					for (let p = 0; p < buf.length; p += BLOCK) {
-						const blk = buf.subarray(p, p + BLOCK);
-						if (isZeroBlock(blk)) continue;
-						indices.push((x * this.extent + p) / BLOCK);
-						list.push(blk);
-					}
-					if (list.length) parts.push(new Blob(list));
-				};
-				const f = this.#file(x, false);
-				return f instanceof Promise ? f.then(run) : run(f);
-			});
+			const vals = await this.#exportExtent(x);
+			const locals = [...vals.keys()].sort((a, b) => a - b);
+			if (!locals.length) continue;
+			const list: Uint8Array<ArrayBuffer>[] = [];
+			for (const local of locals) {
+				indices.push((x * this.extent + local * BLOCK) / BLOCK);
+				list.push(vals.get(local) as Uint8Array<ArrayBuffer>);
+			}
+			parts.push(new Blob(list));
 		}
 		const head = kwsparseHeader(this.size, BLOCK, indices) as Uint8Array<ArrayBuffer>;
 		return { size: this.size, blocks: indices.length, parts: [head, ...parts] };

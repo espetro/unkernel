@@ -450,7 +450,9 @@ Open:
   about 50 MiB of growth per long WebKit session is unexplained (kwemu.md,
   Collecting freed modules).
 - The browser keeps every range-fetched root-disk chunk in memory, and data
-  disk export and import hold the whole image in memory.
+  disk import holds the whole image in memory. Export streams through a
+  temporary OPFS file where the browser has OPFS stream writes; elsewhere it
+  still holds the compressed image in memory.
 - The syscall comparison in README.md (Performance, Benchmarks) has no
   committed script and is not measured again on the aarch64 guest. It was
   measured 2026-11-14 under Node with a static riscv64 C benchmark as
