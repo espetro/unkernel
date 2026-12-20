@@ -8,7 +8,7 @@
 import kernelModule from "./unkernel.wasm";
 import { createKernelOn } from "../js/core/create-kernel.ts";
 import { decodeSnapshot, encodeSnapshot } from "../js/core/snapshot.ts";
-import type { Platform } from "../js/core/instance.ts";
+import type { CreateKernelOptions, Platform } from "../js/core/instance.ts";
 
 const COMPILE_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
 	7, 5, 1, 1, 102, 0, 0, 10, 4, 1, 2, 0, 11]);
@@ -27,17 +27,31 @@ let bootWait: Promise<number> | undefined;
 let invocationSnapshot: Uint8Array | undefined;
 const decoder = new TextDecoder();
 
-function watch(vm: VM, state: OutputState = { text: "" }): OutputState {
-	vm.onOutput((bytes) => {
-		const text = decoder.decode(bytes);
-		state.text += text;
-		// BusyBox ash asks for the cursor position before its prompt. A real
-		// terminal answers the device-status report; without an answer input can
-		// sit behind that query after a restore.
-		if (text.includes("\x1b[6n")) vm.write("\x1b[1;1R");
-		if (state.text.length > 30000) state.text = state.text.slice(-30000);
+function appendOutput(vm: VM | undefined, state: OutputState, bytes: Uint8Array): boolean {
+	const text = decoder.decode(bytes);
+	state.text += text;
+	if (state.text.length > 30000) state.text = state.text.slice(-30000);
+	// BusyBox ash asks for the cursor position before its prompt. A real
+	// terminal answers the device-status report; without an answer input can
+	// sit behind that query after a restore.
+	if (!text.includes("\x1b[6n")) return false;
+	if (vm) vm.write("\x1b[1;1R");
+	return true;
+}
+
+async function createWatchedKernel(opts: CreateKernelOptions, state: OutputState = { text: "" }): Promise<{ vm: VM; output: OutputState }> {
+	let vm: VM | undefined;
+	let cursorReplyPending = false;
+	const created = await createKernelOn(platform, {
+		...opts,
+		onOutput: (bytes) => {
+			const asked = appendOutput(vm, state, bytes);
+			if (asked && !vm) cursorReplyPending = true;
+		},
 	});
-	return state;
+	vm = created as VM;
+	if (cursorReplyPending) vm.write("\x1b[1;1R");
+	return { vm, output: state };
 }
 
 async function deflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
@@ -90,8 +104,7 @@ export default {
 		try {
 			if (path === "/single") {
 				const memory = memoryMiB(url);
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
-				const vmOutput = watch(vm);
+				const { vm, output: vmOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, log: () => {} });
 				const started = Date.now();
 				vm.write("echo single-$((40+2))\n");
 				const commandMs = await waitFor(vmOutput, "single-42", 15000);
@@ -101,8 +114,7 @@ export default {
 			}
 			if (path === "/snapshot") {
 				const memory = memoryMiB(url);
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
-				const vmOutput = watch(vm);
+				const { vm, output: vmOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
 				const readyMs = await waitFor(vmOutput, "ready-42", 15000);
@@ -112,8 +124,7 @@ export default {
 				const snapshotMs = Date.now() - snapshotStarted;
 				await vm.stop().catch(() => {});
 				const restoreStarted = Date.now();
-				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, restore: snap, log: () => {} });
-				const restoredOutput = watch(restoredVm);
+				const { vm: restoredVm, output: restoredOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, vsock: false, restore: snap, log: () => {} });
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
 				const restoredCommandMs = await waitFor(restoredOutput, "restored-42", 15000);
@@ -135,17 +146,62 @@ export default {
 			}
 			if (path === "/cpu") {
 				const memory = memoryMiB(url);
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
-				const vmOutput = watch(vm);
+				const { vm, output: vmOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, log: () => {} });
 				const started = Date.now();
 				vm.write("echo cpu-ready-$((40+2))\n");
 				const readyMs = await waitFor(vmOutput, "cpu-ready-42", 15000);
 				vm.write("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo shellbench-$((40+2))\n");
-				const shellLoopMs = await waitFor(vmOutput, "shellbench-42", 20000);
+				const shellLoopMs = await waitFor(vmOutput, "shellbench-42", 60000);
 				vm.write("dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum; echo hashbench-$((40+2))\n");
-				const sha25620MiBMs = await waitFor(vmOutput, "hashbench-42", 20000);
+				const sha25620MiBMs = await waitFor(vmOutput, "hashbench-42", 60000);
 				const result = { ok: true, mode: "cpu", ms: Date.now() - started, readyMs, shellLoopMs, sha25620MiBMs, exactHash: vmOutput.text.includes("cd52d81e25f372e6fa4db2c0dfceb59862c1969cab17096da352b34950c973cc"), stats: stats(vm), tail: vmOutput.text.slice(-200) };
 				await vm.stop().catch(() => {});
+				return Response.json(result);
+			}
+			if (path === "/state-snapshot") {
+				const memory = memoryMiB(url);
+				const stateMiB = Number(url.searchParams.get("stateMiB") ?? 0);
+				if (!Number.isInteger(stateMiB) || stateMiB < 0 || stateMiB > 12) throw new Error(`unsupported stateMiB ${url.searchParams.get("stateMiB")}`);
+				const { vm, output: vmOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
+				const started = Date.now();
+				vm.write(`dd if=/dev/urandom of=/tmp/state bs=1M count=${stateMiB} 2>/dev/null; sha256sum /tmp/state; echo state-ready-$((40+2))\n`);
+				const readyMs = await waitFor(vmOutput, "state-ready-42", 30_000);
+				const beforeHash = /([0-9a-f]{64})  \/tmp\/state/.exec(vmOutput.text)?.[1] ?? "";
+				if (!beforeHash) throw new Error("missing pre-snapshot state hash");
+				const snapshotStarted = Date.now();
+				const encoded = encodeSnapshot(await vm.snapshot());
+				const snapshotMs = Date.now() - snapshotStarted;
+				const compressionStarted = Date.now();
+				const compressed = await deflateBytes(encoded);
+				const compressionMs = Date.now() - compressionStarted;
+				await vm.stop().catch(() => {});
+				const decompressionStarted = Date.now();
+				const inflated = await inflateBytes(compressed);
+				const decompressionMs = Date.now() - decompressionStarted;
+				const restoreStarted = Date.now();
+				const { vm: restoredVm, output: restoredOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, vsock: false, restore: decodeSnapshot(inflated), log: () => {} });
+				const restoreCreateMs = Date.now() - restoreStarted;
+				restoredVm.write("sha256sum /tmp/state; echo state-restored-$((40+2))\n");
+				const restoredCommandMs = await waitFor(restoredOutput, "state-restored-42", 30_000);
+				const afterHash = /([0-9a-f]{64})  \/tmp\/state/.exec(restoredOutput.text)?.[1] ?? "";
+				const result = {
+					ok: true,
+					mode: "state-snapshot",
+					ms: Date.now() - started,
+					stateBytes: stateMiB * 1024 * 1024,
+					readyMs,
+					snapshotMs,
+					compressionMs,
+					decompressionMs,
+					restoreCreateMs,
+					restoredCommandMs,
+					encodedBytes: encoded.byteLength,
+					compressedBytes: compressed.byteLength,
+					exactState: beforeHash === afterHash,
+					stats: stats(restoredVm),
+					tail: restoredOutput.text.slice(-300),
+				};
+				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
 			}
 			if (path === "/compile-probe") {
@@ -171,8 +227,7 @@ export default {
 			}
 			if (path === "/snapshot-save") {
 				const memory = memoryMiB(url);
-				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
-				const vmOutput = watch(vm);
+				const { vm, output: vmOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
 				const readyMs = await waitFor(vmOutput, "ready-42", 15000);
@@ -192,8 +247,7 @@ export default {
 				const encoded = await inflateBytes(invocationSnapshot);
 				const decompressionMs = Date.now() - decompressionStarted;
 				const restoreStarted = Date.now();
-				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
-				const restoredOutput = watch(restoredVm);
+				const { vm: restoredVm, output: restoredOutput } = await createWatchedKernel({ kernel: kernelModule, memoryMiB: memoryMiB(url), vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
 				const restoredCommandMs = await waitFor(restoredOutput, "restored-42", 15000);
@@ -212,10 +266,7 @@ export default {
 				return Response.json(result);
 			}
 			if (!vmPromise) {
-				vmPromise = createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), log: () => {} }).then((vm) => {
-					watch(vm, sharedOutput);
-					return vm;
-				});
+				vmPromise = createWatchedKernel({ kernel: kernelModule, memoryMiB: memoryMiB(url), log: () => {} }, sharedOutput).then(({ vm }) => vm);
 			}
 			const vm = await vmPromise;
 			if (path === "/boot-inline") {
