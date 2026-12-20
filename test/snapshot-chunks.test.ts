@@ -117,6 +117,21 @@ test("snapshot chunks round-trip forked disk overlays as content-addressed objec
 	assert.equal(again.stats.writtenOverlayBytes, 0);
 });
 
+test("compressed snapshot chunks preserve forked disk overlays exactly", async () => {
+	const snapshot = fixture();
+	const nonzero = new Uint8Array(4096);
+	nonzero.fill(7);
+	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[5, nonzero]]) };
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate" });
+	assert.equal(written.manifest.schemaVersion, 2);
+	assert.ok(written.stats.compressedMemoryChunks > 0);
+	assert.equal(written.stats.overlayObjects, 1);
+	const loaded = await readSnapshotChunks(store, written.key);
+	assert.deepEqual(loaded.disks[0]!.overlay?.get(5), nonzero);
+	assert.deepEqual(loaded.memory, snapshot.memory);
+});
+
 test("snapshot chunks fail when a forked disk overlay object is missing", async () => {
 	const snapshot = fixture();
 	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[0, new Uint8Array(4096)]]) };

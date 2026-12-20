@@ -114,8 +114,9 @@ parts that are easy to get wrong.
   says how much was left out) and seals every disk. It resolves with a
   `KernelSnapshot` (the whole memory, the kernel's `linux_banner` as its
   fingerprint, the guest's monotonic time, the console size, unread
-  console input, the CPU count (`cpus`), each disk's `DiskSnapshotState`,
-  the other devices' `DeviceSnapshots` and the host's detachable terminal
+  console input, the CPU count (`cpus`), each disk's `DiskSnapshotState`
+  (with the shared in-memory overlay blocks when `forkDisks` is set), the
+  other devices' `DeviceSnapshots` and the host's detachable terminal
   sessions, `ttys`) once the disks are durable.
   With `dropCaches` (the default with `stop` or `commit`, so for every
   snapshot the machine stops at; false for one it runs on from) it raises

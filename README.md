@@ -1133,7 +1133,8 @@ session with it.
 
 For repeated checkpoints, `writeSnapshotChunks()` stores the same snapshot
 semantically in a content-addressed `ChunkStore`: one object per nonzero
-64 KiB memory chunk, console input, and one strict JSON manifest. Unchanged memory chunks dedupe
+64 KiB memory chunk, one encoded object per forked disk overlay, console input,
+and one strict JSON manifest. Unchanged memory chunks and overlays dedupe
 across checkpoints, and every read verifies SHA-256 before use:
 
 ```js
