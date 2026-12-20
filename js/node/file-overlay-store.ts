@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Transactional file-backed OverlayStore for Node. Block bytes live in the
 // content-addressed file chunk store; every save is one small JSON batch file
-// written to a temporary name and atomically hard-linked. Readers replay whole
-// batch files in sequence order, so a multi-block save is never half-visible.
+// written to a temporary name and atomically hard-linked. Readers replay an
+// optional checkpoint plus later whole batch files in sequence order, so a
+// multi-block save is never half-visible.
 // Orphaned chunks can be left by a crash before its batch commit and need a
 // later garbage collector. With sync enabled (the default) file contents and
 // directory entries are fsynced before a save reports success. The store is
@@ -91,10 +92,40 @@ function parseBatch(input: unknown): { writeGen?: number; puts: Array<[number, R
 	return { ...(batch.writeGen === undefined ? {} : { writeGen: batch.writeGen }), puts, dels };
 }
 
+function parseCheckpoint(input: unknown): { seq: number; writeGen?: number; puts: Array<[number, RecordEntry]> } {
+	if (!input || typeof input !== "object") throw invalid("checkpoint is not an object");
+	const raw = input as Record<string, unknown>;
+	for (const key of Object.keys(raw)) if (!["schemaVersion", "checkpoint", "seq", "writeGen", "puts", "dels"].includes(key)) throw invalid(`unknown checkpoint field ${key}`);
+	if (raw.checkpoint !== true) throw invalid("checkpoint marker is not true");
+	if (!Number.isSafeInteger(raw.seq) || (raw.seq as number) < 1) throw invalid("checkpoint seq is invalid");
+	const { checkpoint: _checkpoint, seq, ...batchInput } = raw;
+	const batch = parseBatch(batchInput);
+	if (batch.dels.length) throw invalid("checkpoint contains deletes");
+	return { seq: seq as number, ...(batch.writeGen === undefined ? {} : { writeGen: batch.writeGen }), puts: batch.puts };
+}
+
+async function readCheckpoint(dir: string): Promise<{ seq: number; writeGen?: number; records: Map<number, RecordEntry> } | undefined> {
+	let text: string;
+	try {
+		text = await readFile(join(dir, "batches", "checkpoint.json"), "utf8");
+	} catch (error) {
+		if (notFound(error)) return undefined;
+		throw error;
+	}
+	const parsed = parseCheckpoint(JSON.parse(text));
+	return { seq: parsed.seq, ...(parsed.writeGen === undefined ? {} : { writeGen: parsed.writeGen }), records: new Map(parsed.puts) };
+}
+
+function batchPut(block: number, record: RecordEntry): Record<string, unknown> {
+	if (record.kind === "zero") return { block, zero: true, bytes: 0 };
+	return { block, key: record.key, offset: record.offset, bytes: record.bytes };
+}
+
 /** @internal Replay whole batch manifests into final records, applying the same strict sequence rules as open(). */
 export async function replayFileOverlayBatches(dir: string): Promise<{ records: Map<number, FileOverlayRecordEntry>; gen: number; seq: number }> {
-	const records = new Map<number, FileOverlayRecordEntry>();
-	let gen = 0, seq = 0;
+	const checkpoint = await readCheckpoint(dir);
+	const records = new Map<number, FileOverlayRecordEntry>(checkpoint?.records ?? []);
+	let gen = checkpoint?.writeGen ?? 0, seq = checkpoint?.seq ?? 0;
 	let names: string[];
 	try {
 		names = await readdir(join(dir, "batches"));
@@ -105,17 +136,18 @@ export async function replayFileOverlayBatches(dir: string): Promise<{ records: 
 	const batches: Array<[number, string]> = [];
 	for (const name of names) {
 		const match = BATCH_RE.exec(name);
-		if (match) batches.push([Number(match[1]), name]);
+		if (match && Number(match[1]) > seq) batches.push([Number(match[1]), name]);
 	}
 	batches.sort((a, b) => a[0] - b[0]);
-	for (let i = 0; i < batches.length; i++) {
-		const [batchSeq, name] = batches[i]!;
-		if (batchSeq !== i + 1) throw invalid(`batch sequence jumps from ${i} to ${batchSeq}`);
+	let expected = seq + 1;
+	for (const [batchSeq, name] of batches) {
+		if (batchSeq !== expected) throw invalid(`batch sequence jumps from ${expected - 1} to ${batchSeq}`);
 		const parsed = parseBatch(JSON.parse(await readFile(join(dir, "batches", name), "utf8")));
 		for (const [block, entry] of parsed.puts) records.set(block, entry);
 		for (const block of parsed.dels) records.delete(block);
 		if (parsed.writeGen !== undefined) gen = Math.max(gen, parsed.writeGen);
-		seq = Math.max(seq, batchSeq);
+		seq = batchSeq;
+		expected = batchSeq + 1;
 	}
 	return { records, gen, seq };
 }
@@ -126,6 +158,14 @@ export async function scanFileOverlayChunkReferences(dir: string): Promise<Set<s
 	const keys = new Set<string>();
 	for (const record of records.values()) if (record.kind === "chunk") keys.add(record.key);
 	return keys;
+}
+
+export interface FileOverlayCompactionResult {
+	seq: number;
+	records: number;
+	batchesBefore: number;
+	batchesAfter: number;
+	checkpointBytes: number;
 }
 
 /** File-backed OverlayStore using content-addressed chunks and atomic batch manifests. */
@@ -332,6 +372,67 @@ export class FileOverlayStore implements OverlayStore {
 		for (const block of batchDels) this.#records.delete(block);
 		if (meta) this.#gen = Math.max(this.#gen, meta.gen);
 		this.#seq = seq;
+	}
+
+	/**
+	 * Fold all visible records through the current sequence into one atomic
+	 * checkpoint, then remove obsolete batch files. The checkpoint rename is
+	 * the commit point: a crash before it leaves the old batches authoritative,
+	 * and a crash after it can only leave extra ignored batch files. Like save(),
+	 * this is serialized through the single-writer queue.
+	 */
+	compact(): Promise<FileOverlayCompactionResult> {
+		this.#requireWrite();
+		const run = this.#writes.catch(() => {}).then(() => this.#compactNow());
+		this.#writes = run.then(() => {});
+		return run;
+	}
+
+	async #compactNow(): Promise<FileOverlayCompactionResult> {
+		let names: string[] = [];
+		try {
+			names = await readdir(this.#batchesDir());
+		} catch (error) {
+			if (!notFound(error)) throw error;
+		}
+		const batches: Array<[number, string]> = [];
+		for (const name of names) {
+			const match = BATCH_RE.exec(name);
+			if (match) batches.push([Number(match[1]), name]);
+		}
+		const covered = batches.filter(([seq]) => seq <= this.#seq);
+		const result = { seq: this.#seq, records: this.#records.size, batchesBefore: covered.length, batchesAfter: batches.length - covered.length, checkpointBytes: 0 };
+		if (!this.#seq) return result;
+		const puts = [...this.#records.entries()]
+			.sort(([a], [b]) => a - b)
+			.map(([block, record]) => batchPut(block, record));
+		const checkpoint = {
+			schemaVersion: SCHEMA_VERSION,
+			checkpoint: true,
+			seq: this.#seq,
+			...(this.#gen ? { writeGen: this.#gen } : {}),
+			puts,
+			dels: [],
+		};
+		await mkdir(this.#batchesDir(), { recursive: true });
+		const tmp = join(this.#batchesDir(), `.checkpoint-${randomUUID()}.tmp`);
+		try {
+			await writeFileSyncing(tmp, `${JSON.stringify(checkpoint)}\n`, this.sync);
+			await rename(tmp, join(this.#batchesDir(), "checkpoint.json"));
+			if (this.sync) {
+				await syncDirectory(this.#batchesDir());
+				await syncDirectory(this.dir);
+			}
+		} finally {
+			await rm(tmp, { force: true });
+		}
+		result.checkpointBytes = (await stat(join(this.#batchesDir(), "checkpoint.json"))).size;
+		for (const [, name] of covered) await rm(join(this.#batchesDir(), name), { force: true });
+		if (covered.length && this.sync) {
+			await syncDirectory(this.#batchesDir());
+			await syncDirectory(this.dir);
+		}
+		return result;
 	}
 
 	async clear(): Promise<void> {

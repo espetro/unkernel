@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { ChunkStore } from "../core/chunk-store.ts";
 import { LayeredOverlayStore, OverlayGenerationError, OVERLAY_GENERATION_SCHEMA_VERSION, validGenerationId, type OverlayGenerationLayer } from "../core/overlay-generations.ts";
 import { FileChunkStoreBackend, scanFileChunkStoreEntries } from "./chunk-store-file.ts";
-import { FileOverlayStore, scanFileOverlayChunkReferences } from "./file-overlay-store.ts";
+import { FileOverlayStore, scanFileOverlayChunkReferences, type FileOverlayCompactionResult } from "./file-overlay-store.ts";
 import { syncDirectory, writeFileSyncing } from "./file-sync.ts";
 
 export interface FileOverlayGenerationMeta {
@@ -145,6 +145,18 @@ async function catalogGenerations(rootDir: string): Promise<FileOverlayGeneratio
 		generations.push(meta);
 	}
 	return generations;
+}
+
+/**
+ * Compact the head of an open file-backed generation chain. This folds only
+ * the head store's batch metadata; it does not flatten parent layers or
+ * change logical generation contents. Compact before fork() to keep sealed
+ * generations cheap to reopen.
+ */
+export async function compactFileOverlayGenerationHead(chain: LayeredOverlayStore): Promise<FileOverlayCompactionResult> {
+	const store = chain.head.store;
+	if (!(store instanceof FileOverlayStore)) throw new OverlayGenerationError(`overlay generation ${chain.head.id} is not file-backed`);
+	return store.compact();
 }
 
 /**
