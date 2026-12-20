@@ -12,7 +12,7 @@
 // protocol error from the server fails the connection (close code 1006 to
 // the caller, as browsers report it, after a close frame with the reason).
 
-import { Input, latin1Bytes, readHead, type GuestConnect } from "./http.ts";
+import { Input, latin1Bytes, readHead, type ByteDuplex, type GuestConnect } from "./http.ts";
 
 /** What websocketOver() takes besides the URL. */
 export interface WebSocketOverOptions {
@@ -343,4 +343,231 @@ export async function websocketOver(connect: GuestConnect, input: string | URL, 
 		},
 	};
 	return ws;
+}
+
+/** The part of a KernelHandle a KernelWebSocket uses. */
+export interface KernelWebSocketHost {
+	connect(port: number, opts?: { signal?: AbortSignal }): Promise<ByteDuplex>;
+}
+
+/** KernelWebSocket options besides the constructor's URL and protocols. */
+export interface KernelWebSocketOptions {
+	/** More request headers (Origin, User-Agent, Cookie). The handshake's own are set by websocketOver(). */
+	headers?: HeadersInit;
+	/** Aborts the connect and the handshake; close() an open connection instead. */
+	signal?: AbortSignal;
+	/** The largest message accepted, in bytes; a larger one fails the connection (1009). Default 64 MiB. */
+	maxMessage?: number;
+	/** How long close() waits for the server's close frame before it drops the connection, in ms. Default 5000. */
+	closeTimeout?: number;
+}
+
+/** Data send() accepts, as the browser interface does. */
+export type KernelWebSocketData = string | ArrayBuffer | ArrayBufferView | Blob;
+
+type KernelWebSocketHandler = ((this: KernelWebSocket, ev: never) => unknown) | null;
+
+export interface KernelWebSocket {
+	onopen: ((this: KernelWebSocket, ev: Event) => unknown) | null;
+	onmessage: ((this: KernelWebSocket, ev: MessageEvent) => unknown) | null;
+	onerror: ((this: KernelWebSocket, ev: Event) => unknown) | null;
+	onclose: ((this: KernelWebSocket, ev: CloseEvent) => unknown) | null;
+}
+
+/**
+ * A browser-WebSocket-shaped client bound to one kernel. It connects to a
+ * server on the guest's loopback through the kernel handle's connect(), with
+ * websocketOver() underneath. ws/wss and http/https URLs are accepted as the
+ * browser constructor accepts them; the connection itself is always the
+ * guest's unencrypted loopback transport, so wss/https do not add TLS.
+ *
+ * The shape is the reusable part of the browser API: constructor constants,
+ * readyState, protocol, extensions, bufferedAmount, binaryType, send(),
+ * close(), and open/message/error/close events. It is not a substitute for a
+ * real remote WebSocket: the hostname selects no host, only the URL's port
+ * selects the guest server, and no extensions or TLS are implemented.
+ */
+export class KernelWebSocket extends EventTarget {
+	static readonly CONNECTING = 0;
+	static readonly OPEN = 1;
+	static readonly CLOSING = 2;
+	static readonly CLOSED = 3;
+	readonly CONNECTING = 0;
+	readonly OPEN = 1;
+	readonly CLOSING = 2;
+	readonly CLOSED = 3;
+
+	readonly url: string;
+	#origin: string;
+	#readyState = 0;
+	#protocol = "";
+	#bufferedAmount = 0;
+	#binaryType: "blob" | "arraybuffer" = "blob";
+	#ws: GuestWebSocket | null = null;
+	#abort = new AbortController();
+	#sendChain: Promise<void> = Promise.resolve();
+
+	constructor(vm: KernelWebSocketHost, input: string | URL, protocols?: string | string[], opts: KernelWebSocketOptions = {}) {
+		super();
+		if (!vm || typeof vm.connect !== "function") throw new TypeError("KernelWebSocket: the kernel handle has no connect()");
+		const raw = String(input);
+		let url: URL;
+		try {
+			const base = globalThis.document?.baseURI;
+			url = base ? new URL(raw, base) : new URL(raw);
+		} catch {
+			throw new DOMException(`Failed to construct 'WebSocket': The URL '${raw}' is invalid.`, "SyntaxError");
+		}
+		if (url.protocol === "http:") url.protocol = "ws:";
+		else if (url.protocol === "https:") url.protocol = "wss:";
+		if (url.protocol !== "ws:" && url.protocol !== "wss:") throw new DOMException(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${url.protocol}' is not allowed.`, "SyntaxError");
+		if (url.hash) throw new DOMException(`Failed to construct 'WebSocket': The URL contains a fragment identifier ('${url.hash}').`, "SyntaxError");
+		const list = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols].map(String);
+		for (const p of list) if (!TOKEN.test(p)) throw new DOMException(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, "SyntaxError");
+		if (new Set(list).size !== list.length) throw new DOMException("Failed to construct 'WebSocket': The subprotocol is duplicated.", "SyntaxError");
+		const port = url.port ? Number(url.port) : url.protocol === "wss:" ? 443 : 80;
+		const guest = new URL(url.href);
+		guest.protocol = "ws:";
+		guest.hash = "";
+		if (!guest.port) guest.port = String(port);
+		this.url = url.href;
+		this.#origin = url.origin;
+		void this.#open(vm, guest, list, opts);
+	}
+
+	get readyState(): number { return this.#readyState; }
+	get protocol(): string { return this.#protocol; }
+	get extensions(): string { return ""; }
+	get bufferedAmount(): number { return this.#bufferedAmount; }
+	get binaryType(): "blob" | "arraybuffer" { return this.#binaryType; }
+	set binaryType(v: "blob" | "arraybuffer") { if (v === "blob" || v === "arraybuffer") this.#binaryType = v; }
+
+	async #open(vm: KernelWebSocketHost, url: URL, protocols: string[], opts: KernelWebSocketOptions): Promise<void> {
+		let ws: GuestWebSocket;
+		try {
+			const signals = [this.#abort.signal];
+			if (opts.signal) signals.push(opts.signal);
+			ws = await websocketOver((port, o) => vm.connect(port, o), url, {
+				protocols,
+				headers: opts.headers,
+				maxMessage: opts.maxMessage,
+				closeTimeout: opts.closeTimeout,
+				signal: AbortSignal.any(signals),
+			});
+		} catch {
+			this.#failBeforeOpen();
+			return;
+		}
+		if (this.#readyState !== 0) {
+			ws.close();
+			void ws.closed.then((c) => this.#finish(c));
+			return;
+		}
+		this.#ws = ws;
+		this.#protocol = ws.protocol;
+		this.#readyState = 1;
+		this.#emit(new Event("open"));
+		void this.#readMessages(ws);
+		void ws.closed.then((c) => this.#finish(c));
+	}
+
+	async #readMessages(ws: GuestWebSocket): Promise<void> {
+		const reader = ws.messages.getReader();
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) return;
+				if (this.#readyState !== 1) continue;
+				const data = typeof value === "string" ? value
+					: this.#binaryType === "blob" ? new Blob([value.slice().buffer as ArrayBuffer])
+					: value.slice().buffer;
+				this.#emit(messageEvent("message", { data, origin: this.#origin }));
+			}
+		} finally {
+			reader.releaseLock();
+		}
+	}
+
+	#emit(event: Event): void {
+		this.dispatchEvent(event);
+	}
+
+	#finish(c: WebSocketClose): void {
+		if (this.#readyState === 3) return;
+		this.#readyState = 3;
+		this.#emit(closeEvent("close", c));
+	}
+
+	#failBeforeOpen(): void {
+		if (this.#readyState === 3) return;
+		this.#readyState = 3;
+		this.#emit(new Event("error"));
+		this.#emit(closeEvent("close", { code: 1006, reason: "", wasClean: false }));
+	}
+
+	send(data: KernelWebSocketData): void {
+		if (this.#readyState === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
+		if (typeof data !== "string" && !(data instanceof Blob) && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) data = String(data);
+		this.#bufferedAmount += byteLength(data);
+		if (this.#readyState !== 1) return;
+		const ws = this.#ws;
+		if (!ws) return;
+		const run = async () => {
+			const bytes = typeof data === "string" ? data
+				: data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
+				: data instanceof ArrayBuffer ? new Uint8Array(data.slice(0))
+				: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+			const n = byteLength(data);
+			try { if (this.#readyState === 1) await (typeof bytes === "string" ? ws.send(bytes) : ws.send(bytes)); }
+			catch { /* the connection close is reported by close */ }
+			finally { this.#bufferedAmount = Math.max(0, this.#bufferedAmount - n); }
+		};
+		this.#sendChain = this.#sendChain.then(run);
+	}
+
+	close(code?: number, reason = ""): void {
+		if (code !== undefined && !sendableCloseCode(code)) throw new DOMException(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, "InvalidAccessError");
+		reason = String(reason);
+		if (enc.encode(reason).length > 123) throw new DOMException("Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.", "SyntaxError");
+		if (this.#readyState >= 2) return;
+		this.#readyState = 2;
+		if (!this.#ws) {
+			this.#abort.abort(new Error("KernelWebSocket closed while connecting"));
+			return;
+		}
+		this.#ws.close(code, reason);
+	}
+}
+
+const handlers = new Map<string, WeakMap<KernelWebSocket, KernelWebSocketHandler>>([
+	["open", new WeakMap()],
+	["message", new WeakMap()],
+	["error", new WeakMap()],
+	["close", new WeakMap()],
+]);
+for (const type of ["open", "message", "error", "close"] as const) {
+	Object.defineProperty(KernelWebSocket.prototype, `on${type}`, {
+		configurable: true,
+		enumerable: true,
+		get(this: KernelWebSocket) { return handlers.get(type)!.get(this) ?? null; },
+		set(this: KernelWebSocket, f: unknown) {
+			const map = handlers.get(type)!;
+			if (!map.has(this)) this.addEventListener(type, (e) => { const h = map.get(this) as ((this: KernelWebSocket, ev: Event) => unknown) | null; if (h) h.call(this, e); });
+			map.set(this, typeof f === "function" ? f as KernelWebSocketHandler : null);
+		},
+	});
+}
+
+function byteLength(data: KernelWebSocketData): number {
+	return typeof data === "string" ? enc.encode(data).length : data instanceof Blob ? data.size : data.byteLength;
+}
+
+function messageEvent(type: "message", init: { data: unknown; origin: string }): Event {
+	if (typeof MessageEvent === "function") return new MessageEvent(type, init);
+	return Object.assign(new Event(type), init);
+}
+
+function closeEvent(type: "close", init: WebSocketClose): Event {
+	if (typeof CloseEvent === "function") return new CloseEvent(type, init);
+	return Object.assign(new Event(type), init);
 }

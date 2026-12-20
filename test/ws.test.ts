@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { createServer, connect as tcpConnect, type Server, type Socket } from "node:net";
 import { Duplex } from "node:stream";
 import type { GuestConnect } from "../js/core/http.ts";
-import { WebSocketHandshakeError, websocketOver, type GuestWebSocket } from "../js/core/ws.ts";
+import { KernelWebSocket, WebSocketHandshakeError, websocketOver, type GuestWebSocket } from "../js/core/ws.ts";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -277,5 +277,74 @@ test("cancelling messages closes the connection", async () => {
 	await ws.messages.cancel();
 	assert.deepEqual(await ws.closed, { code: 1000, reason: "", wasClean: true });
 	await done;
+	server.close();
+});
+
+
+test("KernelWebSocket: browser-shaped constructor, events, messages and close", async () => {
+	const { connect, ports, done, server } = await setup(async (p) => {
+		const req = await p.head();
+		p.accept(req.headers.get("sec-websocket-key")!, "Sec-WebSocket-Protocol: b\r\n");
+		const f = await p.frame();
+		assert.deepEqual([f!.op, f!.payload.toString()], [1, "hello"]);
+		p.send(1, "world");
+		p.send(2, new Uint8Array([1, 2, 3]));
+		const c = await p.frame();
+		assert.equal(c!.op, 8);
+		assert.equal(c!.payload.readUInt16BE(), 4000);
+		assert.equal(c!.payload.subarray(2).toString(), "bye");
+		p.close(4000, "ok");
+		p.socket.end();
+	});
+	const ws = new KernelWebSocket({ connect }, "ws://localhost:5173/socket?x=1", ["a", "b"]);
+	assert.equal(KernelWebSocket.CONNECTING, 0);
+	assert.equal(ws.readyState, ws.CONNECTING);
+	assert.throws(() => ws.send("early"), /Still in CONNECTING/);
+	const messages: Event[] = [];
+	const closes: Event[] = [];
+	ws.onmessage = (e) => { messages.push(e); };
+	ws.onclose = (e) => { closes.push(e); };
+	const opened = new Promise<Event>((r) => ws.addEventListener("open", r, { once: true }));
+	await opened;
+	assert.equal(ws.readyState, ws.OPEN);
+	assert.equal(ws.protocol, "b");
+	assert.equal(ws.extensions, "");
+	assert.deepEqual(ports, [5173]);
+	ws.binaryType = "arraybuffer";
+	ws.send("hello");
+	await new Promise<void>((resolve) => {
+		const t = setInterval(() => { if (messages.length === 2) { clearInterval(t); resolve(); } }, 1);
+	});
+	assert.equal((messages[0] as MessageEvent).data, "world");
+	const bin = (messages[1] as MessageEvent).data;
+	assert.ok(bin instanceof ArrayBuffer);
+	assert.deepEqual([...new Uint8Array(bin)], [1, 2, 3]);
+	ws.close(4000, "bye");
+	await new Promise<void>((resolve) => {
+		const t = setInterval(() => { if (closes.length) { clearInterval(t); resolve(); } }, 1);
+	});
+	assert.equal(ws.readyState, ws.CLOSED);
+	assert.equal((closes[0] as CloseEvent).code, 4000);
+	assert.equal((closes[0] as CloseEvent).reason, "ok");
+	assert.equal((closes[0] as CloseEvent).wasClean, true);
+	await done;
+	server.close();
+});
+
+test("KernelWebSocket: a failed handshake reports error then close 1006", async () => {
+	const { connect, server } = await setup(async (p) => {
+		await p.head();
+		p.socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+		p.socket.end();
+	});
+	const ws = new KernelWebSocket({ connect }, "ws://localhost:5123/");
+	const order: string[] = [];
+	ws.onerror = () => { order.push("error"); };
+	ws.onclose = (e) => { order.push("close"); assert.equal((e as CloseEvent).code, 1006); assert.equal((e as CloseEvent).wasClean, false); };
+	await new Promise<void>((resolve) => {
+		const t = setInterval(() => { if (order.length === 2) { clearInterval(t); resolve(); } }, 1);
+	});
+	assert.deepEqual(order, ["error", "close"]);
+	assert.equal(ws.readyState, ws.CLOSED);
 	server.close();
 });
