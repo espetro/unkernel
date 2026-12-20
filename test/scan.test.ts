@@ -388,6 +388,34 @@ test("npm package-lock reachability separates runtime transitive native risk fro
 	}
 });
 
+test("npm workspace links reach workspace dependency edges", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "workspace:*" } }));
+		const lock = (deps: Record<string, string>) => JSON.stringify({
+			packages: {
+				"": { dependencies: { localpkg: "workspace:*" } },
+				"node_modules/localpkg": { resolved: "packages/localpkg", link: true },
+				"packages/localpkg": { dependencies: deps },
+				"node_modules/sharp": {},
+			},
+		});
+
+		writeFileSync(path.join(dir, "package-lock.json"), lock({}));
+		const unreached = await scanWorkload(dir);
+		assert.ok(!codes(unreached).includes("UKSCAN109"), JSON.stringify(unreached.diagnostics));
+		assert.ok(codes(unreached).includes("UKSCAN112"), JSON.stringify(unreached.diagnostics));
+
+		writeFileSync(path.join(dir, "package-lock.json"), lock({ sharp: "latest" }));
+		const reachable = await scanWorkload(dir);
+		assert.ok(codes(reachable).includes("UKSCAN109"), JSON.stringify(reachable.diagnostics));
+		assert.ok(!codes(reachable).includes("UKSCAN112"), JSON.stringify(reachable.diagnostics));
+		assert.equal(route(reachable, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pnpm lockfile reachability uses importer and snapshot dependency edges", async () => {
 	const dir = tempdir();
 	try {
