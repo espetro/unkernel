@@ -75,3 +75,19 @@ test("kernel patch and cli changes keep their validation boundaries explicit", (
 	assert.equal(plan.checks.find((c) => c.id === "kpatch")?.command, "pnpm test:kpatch");
 	assert.equal(plan.manual.some((m) => m.id === "cli" && /real-kernel CLI smoke/.test(m.manual ?? "")), true);
 });
+
+test("host acceleration, snapshot services, shims and workerd probes keep their trust and kernel boundaries explicit", () => {
+	const plan = planAgentChecks([
+		"js/core/host-fetch.ts",
+		"js/core/vsock-services.ts",
+		"guest/base/rootfs/usr/lib/kw/shim/fetch",
+		"test/workerd-probe.ts",
+	], { exists: () => true });
+	const commands = new Map(plan.checks.map((c) => [c.id, c.command]));
+	assert.equal(commands.get("host-fetch"), "node --test test/host-fetch-command.test.ts test/shim-host-fetch.test.ts");
+	assert.equal(commands.get("vsock-services"), "node --test test/vsock-services.test.ts");
+	assert.equal(commands.get("guest-shims"), "node --test test/shim-download-retry.test.ts test/shim-mirror-fallback.test.ts");
+	assert.equal(plan.manual.some((m) => m.id === "host-fetch" && /trusted escape hatch/.test(m.manual ?? "")), true);
+	assert.equal(plan.manual.some((m) => m.id === "vsock-services" && /snapshot\/restore/.test(m.manual ?? "")), true);
+	assert.equal(plan.manual.some((m) => m.id === "workerd" && /not part of PR smoke/.test(m.manual ?? "")), true);
+});
