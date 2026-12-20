@@ -295,27 +295,63 @@ try {
 		await compileServer.close();
 	}
 
-	console.error("cpu-probe: measuring Node/JIT baseline");
-	const cpuNodeBaseline = await nodeCpuBaseline();
-	console.error(`cpu-probe: Node/JIT shell-20k ${cpuNodeBaseline.shellLoopMs} ms, sha256-20MiB ${cpuNodeBaseline.sha25620MiBMs} ms, jit=${cpuNodeBaseline.jitEnabled}/${cpuNodeBaseline.jitCompiled}`);
-	if (!(cpuNodeBaseline.shellLoopMs > 0) || !(cpuNodeBaseline.sha25620MiBMs > 0) || cpuNodeBaseline.exactHash !== true) throw new Error(`Node cpu baseline missed positive measurements or exact hash: ${JSON.stringify(cpuNodeBaseline)}`);
-	if (cpuNodeBaseline.jitEnabled !== true || !(cpuNodeBaseline.jitCompiled > 0) || cpuNodeBaseline.jitFailed !== 0) {
-		throw new Error(`Node cpu baseline did not exercise the JIT cleanly: ${JSON.stringify(cpuNodeBaseline)}`);
-	}
-
+	console.error(`cpu-probe: measuring ${opts.rounds} interleaved Node/JIT and workerd round(s)`);
 	const cpuServer = await serve();
-	let cpuProbe: any;
+	const cpuPairs: any[] = [];
 	try {
-		console.error(`cpu-probe: requesting on ${cpuServer.port}`);
-		cpuProbe = await getJson(cpuServer.port, `/cpu?memory=${memoryMiB}`, 30_000);
-		if (!(cpuProbe.shellLoopMs > 0) || !(cpuProbe.sha25620MiBMs > 0) || cpuProbe.exactHash !== true) throw new Error(`cpu probe missed positive measurements or exact hash: ${JSON.stringify(cpuProbe)}`);
-		if (cpuProbe.stats?.jit?.enabled !== false || cpuProbe.stats?.jit?.compiled !== 0 || cpuProbe.stats?.jit?.failed !== 0) {
-			throw new Error(`cpu probe did not keep the JIT disabled cleanly: ${JSON.stringify(cpuProbe.stats?.jit)}`);
+		for (let round = 1; round <= opts.rounds; round++) {
+			const node = await nodeCpuBaseline();
+			if (!(node.shellLoopMs > 0) || !(node.sha25620MiBMs > 0) || node.exactHash !== true) throw new Error(`Node cpu baseline round ${round} missed positive measurements or exact hash: ${JSON.stringify(node)}`);
+			if (node.jitEnabled !== true || !(node.jitCompiled > 0) || node.jitFailed !== 0) {
+				throw new Error(`Node cpu baseline round ${round} did not exercise the JIT cleanly: ${JSON.stringify(node)}`);
+			}
+			const workerd = await getJson(cpuServer.port, `/cpu?memory=${memoryMiB}`, 30_000);
+			if (!(workerd.shellLoopMs > 0) || !(workerd.sha25620MiBMs > 0) || workerd.exactHash !== true) throw new Error(`cpu probe round ${round} missed positive measurements or exact hash: ${JSON.stringify(workerd)}`);
+			if (workerd.stats?.jit?.enabled !== false || workerd.stats?.jit?.compiled !== 0 || workerd.stats?.jit?.failed !== 0) {
+				throw new Error(`cpu probe round ${round} did not keep the JIT disabled cleanly: ${JSON.stringify(workerd.stats?.jit)}`);
+			}
+			cpuPairs.push({
+				round,
+				nodeJitBaseline: node,
+				workerd: {
+					readyMs: workerd.readyMs,
+					shellLoopMs: workerd.shellLoopMs,
+					sha25620MiBMs: workerd.sha25620MiBMs,
+					exactHash: workerd.exactHash,
+					jitEnabled: workerd.stats?.jit?.enabled,
+					jitCompiled: workerd.stats?.jit?.compiled,
+					jitFailed: workerd.stats?.jit?.failed,
+				},
+				shellLoopVsNodeJitRatio: workerd.shellLoopMs / node.shellLoopMs,
+				sha25620MiBVsNodeJitRatio: workerd.sha25620MiBMs / node.sha25620MiBMs,
+			});
+			console.error(`cpu-probe round ${round}: shell ${workerd.shellLoopMs}/${node.shellLoopMs} ms, sha256 ${workerd.sha25620MiBMs}/${node.sha25620MiBMs} ms (workerd/Node)`);
 		}
-		console.error(`cpu-probe: shell-20k ${cpuProbe.shellLoopMs} ms, sha256-20MiB ${cpuProbe.sha25620MiBMs} ms`);
 	} finally {
 		await cpuServer.close();
 	}
+	const cpuProbe = {
+		readyMs: median(cpuPairs.map((pair) => pair.workerd.readyMs)),
+		shellLoopMs: median(cpuPairs.map((pair) => pair.workerd.shellLoopMs)),
+		sha25620MiBMs: median(cpuPairs.map((pair) => pair.workerd.sha25620MiBMs)),
+		exactHash: cpuPairs.every((pair) => pair.workerd.exactHash === true),
+		stats: { jit: { enabled: false, compiled: 0, failed: 0 } },
+		rounds: cpuPairs.length,
+		pairs: cpuPairs,
+	};
+	const cpuNodeBaseline = {
+		readyMs: median(cpuPairs.map((pair) => pair.nodeJitBaseline.readyMs)),
+		shellLoopMs: median(cpuPairs.map((pair) => pair.nodeJitBaseline.shellLoopMs)),
+		sha25620MiBMs: median(cpuPairs.map((pair) => pair.nodeJitBaseline.sha25620MiBMs)),
+		exactHash: cpuPairs.every((pair) => pair.nodeJitBaseline.exactHash === true),
+		jitEnabled: cpuPairs.every((pair) => pair.nodeJitBaseline.jitEnabled === true),
+		jitCompiled: median(cpuPairs.map((pair) => pair.nodeJitBaseline.jitCompiled)),
+		jitFailed: Math.max(...cpuPairs.map((pair) => pair.nodeJitBaseline.jitFailed)),
+	};
+	const cpuRatios = {
+		shellLoopVsNodeJitRatio: median(cpuPairs.map((pair) => pair.shellLoopVsNodeJitRatio)),
+		sha25620MiBVsNodeJitRatio: median(cpuPairs.map((pair) => pair.sha25620MiBVsNodeJitRatio)),
+	};
 
 	const memoryProbe: Record<string, any> = {};
 	let lowestBootMiB: number | undefined;
@@ -495,9 +531,11 @@ try {
 				jitEnabled: cpuProbe.stats?.jit?.enabled,
 				jitCompiled: cpuProbe.stats?.jit?.compiled,
 				jitFailed: cpuProbe.stats?.jit?.failed,
+				rounds: cpuProbe.rounds,
+				pairs: cpuProbe.pairs,
 				nodeJitBaseline: cpuNodeBaseline,
-				shellLoopVsNodeJitRatio: cpuProbe.shellLoopMs / cpuNodeBaseline.shellLoopMs,
-				sha25620MiBVsNodeJitRatio: cpuProbe.sha25620MiBMs / cpuNodeBaseline.sha25620MiBMs,
+				shellLoopVsNodeJitRatio: cpuRatios.shellLoopVsNodeJitRatio,
+				sha25620MiBVsNodeJitRatio: cpuRatios.sha25620MiBVsNodeJitRatio,
 			},
 			memoryProbe,
 			memoryFloor,
@@ -531,7 +569,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. cpuProbe measures post-boot wall-clock cost for a 20,000-iteration BusyBox shell arithmetic loop and a 20 MiB sha256sum pipeline under the blocked-codegen fallback, then compares them with the same kernel and commands in Node with the JIT enabled; those microbenchmarks compare CPU fallback cost, not boot time. memoryProbe scans single-boot success/refusal at every whole MiB size from 32 through 46, then snapshots/restores at the lowest bootable size plus 48, 64 and 128 MiB, while the main scenarios use the measured 45 MiB floor. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. cpuProbe measures post-boot wall-clock cost for a 20,000-iteration BusyBox shell arithmetic loop and a 20 MiB sha256sum pipeline under the blocked-codegen fallback, then compares them with the same kernel and commands in Node with the JIT enabled in interleaved paired rounds; those microbenchmarks compare CPU fallback cost, not boot time. memoryProbe scans single-boot success/refusal at every whole MiB size from 32 through 46, then snapshots/restores at the lowest bootable size plus 48, 64 and 128 MiB, while the main scenarios use the measured 45 MiB floor. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only deflate-compressed encoded snapshot bytes in the worker global as a test transport, ends the first invocation, decompresses them and creates a new VM in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {

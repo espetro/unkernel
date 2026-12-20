@@ -21,21 +21,23 @@ const platform: Platform = {
 
 type VM = Awaited<ReturnType<typeof createKernelOn>>;
 let vmPromise: Promise<VM> | undefined;
-let output = "";
+type OutputState = { text: string };
+const sharedOutput: OutputState = { text: "" };
 let bootWait: Promise<number> | undefined;
 let invocationSnapshot: Uint8Array | undefined;
 const decoder = new TextDecoder();
 
-function watch(vm: VM): void {
+function watch(vm: VM, state: OutputState = { text: "" }): OutputState {
 	vm.onOutput((bytes) => {
 		const text = decoder.decode(bytes);
-		output += text;
+		state.text += text;
 		// BusyBox ash asks for the cursor position before its prompt. A real
 		// terminal answers the device-status report; without an answer input can
 		// sit behind that query after a restore.
 		if (text.includes("\x1b[6n")) vm.write("\x1b[1;1R");
-		if (output.length > 30000) output = output.slice(-30000);
+		if (state.text.length > 30000) state.text = state.text.slice(-30000);
 	});
+	return state;
 }
 
 async function deflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
@@ -48,9 +50,9 @@ async function inflateBytes(bytes: Uint8Array): Promise<Uint8Array> {
 	return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-async function waitFor(needle: string, timeoutMs: number): Promise<number> {
+async function waitFor(state: OutputState, needle: string, timeoutMs: number): Promise<number> {
 	const start = Date.now();
-	while (!output.includes(needle)) {
+	while (!state.text.includes(needle)) {
 		if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for ${needle}`);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
@@ -60,7 +62,7 @@ async function waitFor(needle: string, timeoutMs: number): Promise<number> {
 async function boot(vm: VM): Promise<number> {
 	if (!bootWait) {
 		vm.write("echo boot-$((40+2))\n");
-		bootWait = waitFor("boot-42", 15000);
+		bootWait = waitFor(sharedOutput, "boot-42", 15000);
 	}
 	return bootWait;
 }
@@ -78,7 +80,7 @@ function stats(vm: VM): unknown {
 
 async function run(vm: VM, timeoutMs: number): Promise<number> {
 	vm.write("echo run-$((40+2))\n");
-	return waitFor("run-42", timeoutMs);
+	return waitFor(sharedOutput, "run-42", timeoutMs);
 }
 
 export default {
@@ -89,21 +91,21 @@ export default {
 			if (path === "/single") {
 				const memory = memoryMiB(url);
 				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
-				watch(vm);
+				const vmOutput = watch(vm);
 				const started = Date.now();
 				vm.write("echo single-$((40+2))\n");
-				const commandMs = await waitFor("single-42", 15000);
-				const result = { ok: true, mode: "single", ms: Date.now() - started, commandMs, stats: stats(vm), tail: output.slice(-200) };
+				const commandMs = await waitFor(vmOutput, "single-42", 15000);
+				const result = { ok: true, mode: "single", ms: Date.now() - started, commandMs, stats: stats(vm), tail: vmOutput.text.slice(-200) };
 				await vm.stop().catch(() => {});
 				return Response.json(result);
 			}
 			if (path === "/snapshot") {
 				const memory = memoryMiB(url);
 				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
-				watch(vm);
+				const vmOutput = watch(vm);
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
-				const readyMs = await waitFor("ready-42", 15000);
+				const readyMs = await waitFor(vmOutput, "ready-42", 15000);
 				const snapshotStarted = Date.now();
 				const encoded = encodeSnapshot(await vm.snapshot());
 				const snap = decodeSnapshot(encoded);
@@ -111,10 +113,10 @@ export default {
 				await vm.stop().catch(() => {});
 				const restoreStarted = Date.now();
 				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, restore: snap, log: () => {} });
-				watch(restoredVm);
+				const restoredOutput = watch(restoredVm);
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
-				const restoredCommandMs = await waitFor("restored-42", 15000);
+				const restoredCommandMs = await waitFor(restoredOutput, "restored-42", 15000);
 				const result = {
 					ok: true,
 					mode: "snapshot",
@@ -124,9 +126,9 @@ export default {
 					restoreCreateMs,
 					restoredCommandMs,
 					snapshotEncodedBytes: encoded.byteLength,
-					exactState: output.includes("snap-42"),
+					exactState: restoredOutput.text.includes("snap-42"),
 					stats: stats(restoredVm),
-					tail: output.slice(-300),
+					tail: restoredOutput.text.slice(-300),
 				};
 				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
@@ -134,15 +136,15 @@ export default {
 			if (path === "/cpu") {
 				const memory = memoryMiB(url);
 				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, log: () => {} });
-				watch(vm);
+				const vmOutput = watch(vm);
 				const started = Date.now();
 				vm.write("echo cpu-ready-$((40+2))\n");
-				const readyMs = await waitFor("cpu-ready-42", 15000);
+				const readyMs = await waitFor(vmOutput, "cpu-ready-42", 15000);
 				vm.write("i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo shellbench-$((40+2))\n");
-				const shellLoopMs = await waitFor("shellbench-42", 20000);
+				const shellLoopMs = await waitFor(vmOutput, "shellbench-42", 20000);
 				vm.write("dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum; echo hashbench-$((40+2))\n");
-				const sha25620MiBMs = await waitFor("hashbench-42", 20000);
-				const result = { ok: true, mode: "cpu", ms: Date.now() - started, readyMs, shellLoopMs, sha25620MiBMs, exactHash: output.includes("cd52d81e25f372e6fa4db2c0dfceb59862c1969cab17096da352b34950c973cc"), stats: stats(vm), tail: output.slice(-200) };
+				const sha25620MiBMs = await waitFor(vmOutput, "hashbench-42", 20000);
+				const result = { ok: true, mode: "cpu", ms: Date.now() - started, readyMs, shellLoopMs, sha25620MiBMs, exactHash: vmOutput.text.includes("cd52d81e25f372e6fa4db2c0dfceb59862c1969cab17096da352b34950c973cc"), stats: stats(vm), tail: vmOutput.text.slice(-200) };
 				await vm.stop().catch(() => {});
 				return Response.json(result);
 			}
@@ -170,10 +172,10 @@ export default {
 			if (path === "/snapshot-save") {
 				const memory = memoryMiB(url);
 				const vm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memory, vsock: false, log: () => {} });
-				watch(vm);
+				const vmOutput = watch(vm);
 				const started = Date.now();
 				vm.write("echo snap-$((40+2)) >/tmp/snapstate; echo ready-$((40+2))\n");
-				const readyMs = await waitFor("ready-42", 15000);
+				const readyMs = await waitFor(vmOutput, "ready-42", 15000);
 				const snapshotStarted = Date.now();
 				const encoded = encodeSnapshot(await vm.snapshot());
 				const snapshotMs = Date.now() - snapshotStarted;
@@ -181,20 +183,20 @@ export default {
 				invocationSnapshot = await deflateBytes(encoded);
 				const compressionMs = Date.now() - compressionStarted;
 				await vm.stop().catch(() => {});
-				return Response.json({ ok: true, mode: "snapshot-save", ms: Date.now() - started, readyMs, snapshotMs, compressionMs, snapshotEncodedBytes: encoded.byteLength, snapshotCompressedBytes: invocationSnapshot.byteLength, stats: stats(vm), tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "snapshot-save", ms: Date.now() - started, readyMs, snapshotMs, compressionMs, snapshotEncodedBytes: encoded.byteLength, snapshotCompressedBytes: invocationSnapshot.byteLength, stats: stats(vm), tail: vmOutput.text.slice(-200) });
 			}
 			if (path === "/snapshot-restore") {
-				if (!invocationSnapshot) return Response.json({ ok: false, error: "no invocation snapshot", tail: output.slice(-300) }, { status: 500 });
+				if (!invocationSnapshot) return Response.json({ ok: false, error: "no invocation snapshot", tail: sharedOutput.text.slice(-300) }, { status: 500 });
 				const started = Date.now();
 				const decompressionStarted = Date.now();
 				const encoded = await inflateBytes(invocationSnapshot);
 				const decompressionMs = Date.now() - decompressionStarted;
 				const restoreStarted = Date.now();
 				const restoredVm = await createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), vsock: false, restore: decodeSnapshot(encoded), log: () => {} });
-				watch(restoredVm);
+				const restoredOutput = watch(restoredVm);
 				const restoreCreateMs = Date.now() - restoreStarted;
 				restoredVm.write("cat /tmp/snapstate; echo restored-$((40+2))\n");
-				const restoredCommandMs = await waitFor("restored-42", 15000);
+				const restoredCommandMs = await waitFor(restoredOutput, "restored-42", 15000);
 				const result = {
 					ok: true,
 					mode: "snapshot-restore",
@@ -202,16 +204,16 @@ export default {
 					decompressionMs,
 					restoreCreateMs,
 					restoredCommandMs,
-					exactState: output.includes("snap-42"),
+					exactState: restoredOutput.text.includes("snap-42"),
 					stats: stats(restoredVm),
-					tail: output.slice(-300),
+					tail: restoredOutput.text.slice(-300),
 				};
 				await restoredVm.stop().catch(() => {});
 				return Response.json(result);
 			}
 			if (!vmPromise) {
 				vmPromise = createKernelOn(platform, { kernel: kernelModule, memoryMiB: memoryMiB(url), log: () => {} }).then((vm) => {
-					watch(vm);
+					watch(vm, sharedOutput);
 					return vm;
 				});
 			}
@@ -219,17 +221,17 @@ export default {
 			if (path === "/boot-inline") {
 				const started = Date.now();
 				const commandMs = await boot(vm);
-				return Response.json({ ok: true, mode: "inline", ms: Date.now() - started, commandMs, stats: stats(vm), tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "inline", ms: Date.now() - started, commandMs, stats: stats(vm), tail: sharedOutput.text.slice(-200) });
 			}
 			if (path === "/boot-nowait") {
 				void boot(vm).catch(() => {});
-				return Response.json({ ok: true, mode: "nowait", tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "nowait", tail: sharedOutput.text.slice(-200) });
 			}
 			if (path === "/boot-waituntil") {
 				const pending = boot(vm);
 				ctx.waitUntil?.(pending);
 				void pending.catch(() => {});
-				return Response.json({ ok: true, mode: "waituntil", tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "waituntil", tail: sharedOutput.text.slice(-200) });
 			}
 			if (path === "/boot-keepalive") {
 				const pending = (async () => {
@@ -244,18 +246,18 @@ export default {
 				// Finish the boot in the first request; waitUntil then only has to
 				// keep the already-warm guest pumpable for the measured later command.
 				await boot(vm);
-				return Response.json({ ok: true, mode: "keepalive", tail: output.slice(-200) });
+				return Response.json({ ok: true, mode: "keepalive", tail: sharedOutput.text.slice(-200) });
 			}
 			if (path === "/probe") {
-				return Response.json({ ok: true, mode: "probe", booted: output.includes("boot-42"), stats: stats(vm), tail: output.slice(-300) });
+				return Response.json({ ok: true, mode: "probe", booted: sharedOutput.text.includes("boot-42"), stats: stats(vm), tail: sharedOutput.text.slice(-300) });
 			}
 			if (path === "/run") {
 				const commandMs = await run(vm, Number(url.searchParams.get("timeout") ?? 10000));
-				return Response.json({ ok: true, mode: "run", commandMs, stats: stats(vm), tail: output.slice(-300) });
+				return Response.json({ ok: true, mode: "run", commandMs, stats: stats(vm), tail: sharedOutput.text.slice(-300) });
 			}
-			return Response.json({ ok: true, mode: "output", booted: output.includes("boot-42"), tail: output.slice(-1000) });
+			return Response.json({ ok: true, mode: "output", booted: sharedOutput.text.includes("boot-42"), tail: sharedOutput.text.slice(-1000) });
 		} catch (e) {
-			return Response.json({ ok: false, error: String(e), tail: output.slice(-1000) }, { status: 500 });
+			return Response.json({ ok: false, error: String(e), tail: sharedOutput.text.slice(-1000) }, { status: 500 });
 		}
 	},
 };
