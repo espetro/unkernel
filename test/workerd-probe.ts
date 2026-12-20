@@ -243,6 +243,22 @@ try {
 		await snapshotServer.close();
 	}
 
+	const compileServer = await serve();
+	let compileProbe: any;
+	try {
+		console.error(`compile-probe: requesting on ${compileServer.port}`);
+		compileProbe = await getJson(compileServer.port, "/compile-probe", 5000);
+		console.error(`compile-probe: sync=${compileProbe.syncOk} async=${compileProbe.asyncOk}`);
+		if (compileProbe.syncOk !== false || compileProbe.asyncOk !== false) {
+			throw new Error(`pinned workerd unexpectedly allowed wasm codegen: ${JSON.stringify(compileProbe)}`);
+		}
+		if (!String(compileProbe.syncError ?? "").includes("disallowed by embedder") || !String(compileProbe.asyncError ?? "").includes("disallowed by embedder")) {
+			throw new Error(`compile probe missed explicit embedder refusals: ${JSON.stringify(compileProbe)}`);
+		}
+	} finally {
+		await compileServer.close();
+	}
+
 	const crossSnapshotServer = await serve();
 	let crossSnapshotSave: any;
 	let crossSnapshotRestore: any;
@@ -347,6 +363,12 @@ try {
 				jitCompiled: singleRounds[0]?.stats?.jit?.compiled,
 				jitFailed: singleRounds[0]?.stats?.jit?.failed,
 			},
+			compileProbe: {
+				synchronous: compileProbe.syncOk,
+				asynchronous: compileProbe.asyncOk,
+				syncError: compileProbe.syncError,
+				asyncError: compileProbe.asyncError,
+			},
 			snapshotRestore: {
 				readyMs: snapshotRestore.readyMs,
 				snapshotMs: snapshotRestore.snapshotMs,
@@ -383,7 +405,7 @@ try {
 				jitEnabled: warmRun.stats?.jit?.enabled,
 			},
 		},
-		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only encoded snapshot bytes in the worker global as a test transport, ends the first invocation, creates a new VM from those bytes in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
+		scope: "local workerd invocation-lifetime evidence for one statically embedded base-shell kernel. single means create/write/wait/stop within one HTTP invocation. compileProbe separately tests whether the same small no-op wasm module can compile synchronously and asynchronously in workerd. snapshotRestore writes guest file state, encodes/decodes a snapshot, stops the first VM, restores it in a second VM, and validates exact file state within the same HTTP invocation. crossInvocationSnapshotRestore stores only encoded snapshot bytes in the worker global as a test transport, ends the first invocation, creates a new VM from those bytes in a second invocation, and validates the same exact file state; the global is not a production persistence guarantee. crossInvocationWithoutWait starts a guest then returns without awaiting or waitUntil; bootedWithin2000ms=false means the later invocation did not progress it. waitUntil keeps only the first invocation alive temporarily; finiteWarmRunCompleted=false means a later command timed out after that finite boot promise resolved. keepAlive finishes boot in its first request, then holds that invocation open locally with periodic tasks and permits a later warm command; Cloudflare production HTTP waitUntil time is limited, so this is not durable warm execution. This is not Cloudflare production deployment evidence, multi-isolate migration, durable warm execution, or JIT performance evidence.",
 	};
 	const text = `${JSON.stringify(artifact, null, 2)}\n`;
 	if (opts.out) {
