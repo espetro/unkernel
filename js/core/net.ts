@@ -49,7 +49,7 @@
 // options beyond MSS and window scale (no SACK, no timestamps), inbound
 // connections and datagrams (except through a tunnel).
 
-import type { Kernel, NetDevice } from "./kernel.ts";
+import type { Kernel, NetDevice, NetDeviceFeatures } from "./kernel.ts";
 import { fold, sum16 } from "./net-checksum.ts";
 import { FRAG_NEEDED, RewrittenFlows, TUNNEL_MTU, newTunnelStats, tunnelEgress, tunnelIngress, tunnelPass, type NetTunnelStats } from "./net-tunnel.ts";
 import { errorText } from "./output.ts";
@@ -181,8 +181,10 @@ export interface NetStackOptions {
 	log?: (msg: string) => void;
 	/** TCP and UDP to the gateway (10.0.2.2) go to 127.0.0.1. Default false. */
 	hostLoopback?: boolean;
-	/** MTU advertised by DHCP (option 26). */
+	/** MTU of the device and advertised by DHCP (option 26), default 1500. */
 	mtu?: number;
+	/** kwnet offload features the host network can carry; absent members default to true. */
+	features?: NetDeviceFeatures;
 	/** The guest's MAC address, default 52:54:00:12:34:56. */
 	mac?: string;
 }
@@ -583,6 +585,7 @@ export class NetStack implements NetDevice {
 	log: ((msg: string) => void) | undefined;
 	hostLoopback: boolean;
 	mtu: number | undefined;
+	features: NetDeviceFeatures | undefined;
 	/** The guest's MAC. */
 	mac: Uint8Array;
 	gwMac: Uint8Array;
@@ -613,6 +616,7 @@ export class NetStack implements NetDevice {
 		this.log = opts.log;
 		this.hostLoopback = opts.hostLoopback ?? false;
 		this.mtu = opts.mtu;
+		this.features = opts.features;
 		this.mac = parseMac(opts.mac ?? "52:54:00:12:34:56");   // the guest's
 		this.gwMac = parseMac("52:55:0a:00:02:02");
 		this.guestMac = this.mac;

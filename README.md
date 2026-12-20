@@ -408,6 +408,22 @@ named hosts with the host's `fetch()` and passes everything else to `inner`
 (`undefined`: nothing else). The page uses it to fetch Debian packages from
 a CORS mirror instead of through its Wisp proxy.
 
+A frame-level transport can instead pass a `NetDevice` directly. It receives
+each guest Ethernet frame in `send(frame)` and queues host frames with
+`attach(kernel)`/`kernel.receiveFrame(frame)`. `mtu` sets the guest device's
+initial MTU, and `features` can disable offloads the transport cannot carry:
+
+```js
+await createKernel({
+  net: {
+    mtu: 1400,
+    features: { tso: false, rxChecksum: false },
+    attach(kernel) { transport.onFrame((frame) => kernel.receiveFrame(frame)); },
+    send(frame) { transport.send(frame); },
+  },
+});
+```
+
 ```js
 const allowed = new Set(["example.org", "registry.npmjs.org"]);
 const net = policyBackend(wispBackend("wss://wisp.example/"),
