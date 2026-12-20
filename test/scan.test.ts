@@ -706,6 +706,33 @@ snapshots:
 	}
 });
 
+test("non-runtime requirements files keep native packages out of runtime risk", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\n");
+		writeFileSync(path.join(dir, "requirements-dev.txt"), "numpy\npytest\n");
+		writeFileSync(path.join(dir, "requirements-test.txt"), "pyarrow\n");
+		const report = await scanWorkload(dir);
+		assert.ok(!codes(report).includes("UKSCAN204"), JSON.stringify(report.diagnostics));
+		const audit = report.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN213");
+		assert.ok(audit, JSON.stringify(report.diagnostics));
+		assert.match(audit.message, /numpy/);
+		assert.match(audit.message, /pyarrow/);
+		assert.match(audit.hint ?? "", /filename classification is bounded/);
+
+		writeFileSync(path.join(dir, "requirements-prod.txt"), "numpy\n");
+		writeFileSync(path.join(dir, "requirements-dev.txt"), "numpy\npyarrow\n");
+		const runtimeOverlap = await scanWorkload(dir);
+		assert.ok(codes(runtimeOverlap).includes("UKSCAN204"), JSON.stringify(runtimeOverlap.diagnostics));
+		const overlapAudit = runtimeOverlap.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN213");
+		assert.ok(overlapAudit, JSON.stringify(runtimeOverlap.diagnostics));
+		assert.doesNotMatch(overlapAudit.message, /numpy/);
+		assert.match(overlapAudit.message, /pyarrow/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("uv lock reachability separates runtime transitive native risk from audit-only packages", async () => {
 	const dir = tempdir();
 	try {
