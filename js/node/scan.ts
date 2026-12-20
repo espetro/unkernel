@@ -1290,6 +1290,10 @@ async function poetryLockfileNativeEvidence(root: string, files: string[], facts
 	return poetryLockNativeEvidence(lockData.toString("utf8"), pyprojectData.toString("utf8"), NATIVE_PYTHON_DEPS);
 }
 
+function nonRuntimeRequirementsFile(file: string): boolean {
+	return /^requirements[-_](?:dev|test|tests|docs?|ci|lint|typecheck|bench|benchmark)(?:[-_.][^-_.]*)*\.txt$/i.test(path.basename(file));
+}
+
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pyproject = path.join(root, "pyproject.toml");
 	const pythonMetadata = files.some((file) => file === pyproject || /^requirements.*\.txt$/.test(path.basename(file)) || ["uv.lock", "poetry.lock", "pdm.lock"].includes(path.basename(file)));
@@ -1297,10 +1301,17 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	facts.forms.add("python-project");
 	facts.target.runtime ||= "python";
 	const requirementFiles = files.filter((file) => /^requirements.*\.txt$/.test(path.basename(file)));
+	const runtimeRequirementFiles = requirementFiles.filter((file) => !nonRuntimeRequirementsFile(file));
+	const nonRuntimeRequirementFiles = requirementFiles.filter((file) => nonRuntimeRequirementsFile(file));
 	const requirementsParsed: PythonRequirement[] = [];
-	for (const file of requirementFiles) {
+	for (const file of runtimeRequirementFiles) {
 		const text = (await readLimited(file, facts, maxBytes))?.toString("utf8") ?? "";
 		requirementsParsed.push(...requirementLines(text));
+	}
+	const nonRuntimeRequirementsParsed: PythonRequirement[] = [];
+	for (const file of nonRuntimeRequirementFiles) {
+		const text = (await readLimited(file, facts, maxBytes))?.toString("utf8") ?? "";
+		nonRuntimeRequirementsParsed.push(...requirementLines(text));
 	}
 	const pyprojectText = files.includes(pyproject) ? (await readLimited(pyproject, facts, maxBytes))?.toString("utf8") ?? "" : "";
 	requirementsParsed.push(...pyprojectRequirements(pyprojectText));
@@ -1341,8 +1352,9 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const pydantic = deps.has("pydantic") || deps.has("pydantic-core") || importsPydantic;
 	const pydanticVersion = pydantic ? pydanticVersionEvidence(requirementsParsed, deps) : "unknown";
 	const directNativeDependencies = [...new Set(requirementsParsed.map((req) => req.name).filter((name) => NATIVE_PYTHON_DEPS.has(name)))].sort();
+	const nonRuntimeNativeDependencies = [...new Set(nonRuntimeRequirementsParsed.map((req) => req.name).filter((name) => NATIVE_PYTHON_DEPS.has(name) && !directNativeDependencies.includes(name)))].sort();
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !directNativeDependencies.includes(name));
-	const unreachedNativeDependencies = (pythonLockEvidence?.unreached ?? []).filter((name) => !directNativeDependencies.includes(name) && !transitiveNativeDependencies.includes(name));
+	const unreachedNativeDependencies = (pythonLockEvidence?.unreached ?? []).filter((name) => !directNativeDependencies.includes(name) && !transitiveNativeDependencies.includes(name) && !nonRuntimeNativeDependencies.includes(name));
 	const nativeDependencies = [...new Set([...directNativeDependencies, ...transitiveNativeDependencies])].sort();
 	const fastapiFeatureList = [...fastapiFeatures].sort();
 	const pydanticFeatureList = [...pydanticFeatures].sort();
@@ -1364,6 +1376,7 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	if (pydanticVersion === "v2") diag(facts, "UKSCAN206", "warning", "python", "Pydantic v2/native-core dependency evidence detected", "direct compiler migration must isolate or replace the validation layer; unkernel aarch64 Linux or remote-native preserves the existing dependency chain");
 	else if (pydanticVersion === "v1") diag(facts, "UKSCAN207", "info", "python", "Pydantic v1 constraint evidence detected", "v1 avoids pydantic-core but remains dynamic Python; evaluate a narrow typed pyscriptc core rather than assuming framework compilation");
 	if (directNativeDependencies.length) diag(facts, "UKSCAN204", "warning", "python", `native or compiled Python dependency risk: ${directNativeDependencies.join(", ")}`, "these usually block direct compiler migration; unkernel needs aarch64 Linux wheels and remote-native is the low-risk heavy-compute route");
+	if (nonRuntimeNativeDependencies.length) diag(facts, "UKSCAN213", "info", "python", `non-runtime requirements native dependency evidence: ${nonRuntimeNativeDependencies.join(", ")}`, "requirements-dev/test/docs/ci-style filenames are treated as audit/build-policy evidence rather than runtime dependency evidence; this filename classification is bounded, not full package-manager semantics");
 	if (transitiveNativeDependencies.length) diag(facts, "UKSCAN208", "warning", "python", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, pythonLockEvidence ? `the ${pythonLockEvidence.manager} lock dependency-edge approximation marks this as reachable from the runtime dependency roots; verify native builds or replacements before choosing a compiler/browser lane` : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies");
 	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN212", "info", "python", `${pythonLockEvidence?.manager ?? "python"} lock native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
 	if (networkEvidence) diag(facts, "UKSCAN205", "warning", "python", "Python network client/server evidence observed", "inbound listeners, raw sockets and exact TLS behavior need explicit adapter validation; unsupported cases route to unkernel networking or remote-native");
