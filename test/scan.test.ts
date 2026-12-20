@@ -706,6 +706,33 @@ snapshots:
 	}
 });
 
+test("requirements includes follow bounded runtime and non-runtime graphs", async () => {
+	const dir = tempdir();
+	try {
+		mkdirSync(path.join(dir, "requirements"), { recursive: true });
+		writeFileSync(path.join(dir, "requirements.txt"), "-r requirements/base.txt\nfastapi\n");
+		writeFileSync(path.join(dir, "requirements", "base.txt"), "numpy\n-r ../requirements/base-extra.txt\n");
+		writeFileSync(path.join(dir, "requirements", "base-extra.txt"), "pillow\n-r base.txt\n");
+		const runtime = await scanWorkload(dir);
+		const runtimeNative = runtime.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN204");
+		assert.ok(runtimeNative, JSON.stringify(runtime.diagnostics));
+		assert.match(runtimeNative.message, /numpy/);
+		assert.match(runtimeNative.message, /pillow/);
+		assert.ok(!codes(runtime).includes("UKSCAN213"), JSON.stringify(runtime.diagnostics));
+
+		writeFileSync(path.join(dir, "requirements.txt"), "fastapi\n");
+		writeFileSync(path.join(dir, "requirements-dev.txt"), "--requirement requirements/base.txt\npytest\n");
+		const auditOnly = await scanWorkload(dir);
+		assert.ok(!codes(auditOnly).includes("UKSCAN204"), JSON.stringify(auditOnly.diagnostics));
+		const audit = auditOnly.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN213");
+		assert.ok(audit, JSON.stringify(auditOnly.diagnostics));
+		assert.match(audit.message, /numpy/);
+		assert.match(audit.message, /pillow/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pdm lock groups separate runtime native risk from audit-only packages", async () => {
 	const dir = tempdir();
 	try {
