@@ -9,6 +9,16 @@ The deep-research report was explored broadly, but **not all recommendations sho
 
 Fork limitation: GitHub Issues are disabled on `espetro/unkernel`, so the issue text below is copy-ready rather than filed as fork issues.
 
+## Live `develop` integration audit
+
+Audit at live `develop` `501abb3e` (2026-12-20): every commit subject unique to the open fork PR branches is present in `develop` except the explicit architectural exceptions below. This is a semantic cherry-pick audit by commit subject, not a claim of byte-identical patches; several integrations intentionally carry conflict-resolution or reconciliation commits.
+
+- `snapshot: stream fork overlay blocks` is absent. It depends on upstream's forkable `CowDisk` snapshot-v2 overlay state, which selective `develop` does not yet carry; this blocks final overlay-streaming integration in PR #14 and inherited rows PR #21/#26.
+- `snapshot: store forked disk overlays in chunk stores` is absent for the same missing snapshot overlay state. PR #62's memory-chunk base, PR #64 parallel I/O, PR #69 compression, and the CLI/GC follow-up subjects in PR #63/#71/#72 are otherwise present.
+- PR #97's `kernel: expose SMP function symbols in kallsyms` remains absent by design pending maintainer disposition because its raw/gzip memory cost is significant and it does not solve `/proc/PID/wchan`.
+
+Rows that still use the older generic wording "later branch follow-ups may still be fork-only" should be read against this audit before assuming work is missing.
+
 ## 2. Fork PRs ready for owner review
 
 Recommended first upstream submission order, balancing exact upstream-issue fit, review size, business/ecosystem ROI, and regression risk:
