@@ -1037,12 +1037,44 @@ function parsePythonRequirement(input: string): PythonRequirement | undefined {
 	return { name: match[1]!.toLowerCase(), spec: (match[2] ?? "").trim() };
 }
 
-function requirementLines(text: string): PythonRequirement[] {
+function requirementIncludeTarget(input: string): string | undefined {
+	const line = input.trim().replace(/\s+#.*$/, "");
+	const match = /^(?:-r|--requirement)(?:\s+|=)(.+)$/.exec(line);
+	if (!match) return undefined;
+	const target = match[1]!.trim().replace(/^["']|["']$/g, "");
+	return target || undefined;
+}
+
+/**
+ * Read pip-style requirement includes with a small depth/root bound. Seeds are
+ * classified by filename before graph traversal: requirements reachable from a
+ * runtime seed remain runtime evidence even when the included filename itself
+ * is base/prod-style, while includes reachable only from dev/test seeds stay
+ * non-runtime audit evidence. This is deliberately not full pip semantics.
+ */
+async function requirementsFileEvidence(seedFiles: string[], root: string, facts: Facts, maxBytes: number): Promise<PythonRequirement[]> {
 	const out: PythonRequirement[] = [];
-	for (const raw of text.split(/\r?\n/)) {
-		const requirement = parsePythonRequirement(raw);
-		if (requirement) out.push(requirement);
-	}
+	const seen = new Set<string>();
+	const readGraph = async (file: string, depth: number): Promise<void> => {
+		if (depth > 4) return;
+		const resolved = path.resolve(file);
+		if (seen.has(resolved)) return;
+		seen.add(resolved);
+		const relative = path.relative(root, resolved);
+		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return;
+		const data = await readLimited(resolved, facts, maxBytes);
+		if (!data) return;
+		for (const raw of data.toString("utf8").split(/\r?\n/)) {
+			const include = requirementIncludeTarget(raw);
+			if (include) {
+				await readGraph(path.resolve(path.dirname(resolved), include), depth + 1);
+				continue;
+			}
+			const requirement = parsePythonRequirement(raw);
+			if (requirement) out.push(requirement);
+		}
+	};
+	for (const file of seedFiles) await readGraph(file, 0);
 	return out;
 }
 
@@ -1374,16 +1406,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const requirementFiles = files.filter((file) => /^requirements.*\.txt$/.test(path.basename(file)));
 	const runtimeRequirementFiles = requirementFiles.filter((file) => !nonRuntimeRequirementsFile(file));
 	const nonRuntimeRequirementFiles = requirementFiles.filter((file) => nonRuntimeRequirementsFile(file));
-	const requirementsParsed: PythonRequirement[] = [];
-	for (const file of runtimeRequirementFiles) {
-		const text = (await readLimited(file, facts, maxBytes))?.toString("utf8") ?? "";
-		requirementsParsed.push(...requirementLines(text));
-	}
-	const nonRuntimeRequirementsParsed: PythonRequirement[] = [];
-	for (const file of nonRuntimeRequirementFiles) {
-		const text = (await readLimited(file, facts, maxBytes))?.toString("utf8") ?? "";
-		nonRuntimeRequirementsParsed.push(...requirementLines(text));
-	}
+	const requirementsParsed: PythonRequirement[] = await requirementsFileEvidence(runtimeRequirementFiles, root, facts, maxBytes);
+	const nonRuntimeRequirementsParsed: PythonRequirement[] = await requirementsFileEvidence(nonRuntimeRequirementFiles, root, facts, maxBytes);
 	const pyprojectText = files.includes(pyproject) ? (await readLimited(pyproject, facts, maxBytes))?.toString("utf8") ?? "" : "";
 	requirementsParsed.push(...pyprojectRequirements(pyprojectText));
 	const deps = new Set(requirementsParsed.map((req) => req.name));
