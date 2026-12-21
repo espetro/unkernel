@@ -49,7 +49,7 @@ Owner review helper: when ready, open these one at a time rather than as a batch
 1. [PR #14 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-stream-snapshot?expand=1)
 2. [PR #16 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-migration-scanner?expand=1)
 3. [PR #12 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-async-file-flush?expand=1)
-4. [PR #15 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-mcp-server?expand=1), then [PR #86 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-mcp-checkpoint?expand=1) only if maintainers want the stacked checkpoint slice
+4. [PR #15 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-mcp-server?expand=1), then [PR #86 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797480537-mcp-checkpoints?expand=1) only after the PR #15 core lands or maintainers explicitly want the combined diff
 5. [PR #81 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796946198-alpine-reproducible?expand=1)
 
 [PR #80 — browser timezone boot parameter](https://github.com/espetro/unkernel/pull/80) is no longer a first-wave candidate because upstream [pithings#330](https://github.com/pithings/unkernel/pull/330) now covers the same issue; hold it as a possible Alpine-zoneinfo follow-up only.
