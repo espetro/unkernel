@@ -233,6 +233,23 @@ test("large compression probes preserve compressible and incompressible overlay 
 	assert.equal(incompressible.stats.overlayPayloadBytes, incompressible.stats.overlayBytes);
 });
 
+test("compression probes still compress high-entropy repeated memory", async () => {
+	const snapshot = fixture(2);
+	const block = new Uint8Array(4096);
+	for (let at = 0, counter = 0; at < block.byteLength; counter += 1) {
+		const digest = createHash("sha256").update(`snapshot-repeated-memory-${counter}`).digest();
+		const target = block.subarray(at, Math.min(block.byteLength, at + 32));
+		at += digest.copy(target, 0, 0, target.byteLength);
+	}
+	for (let at = 0; at < C; at += block.byteLength) snapshot.memory.set(block, at);
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate" });
+	assert.equal(written.manifest.chunks.find((chunk) => chunk.index === 0)?.encoding, "deflate");
+	assert.ok(written.stats.memoryPayloadBytes < C, `payload ${written.stats.memoryPayloadBytes} should compress repeated memory`);
+	const loaded = await readSnapshotChunks(store, written.key);
+	assert.deepEqual(loaded.memory, snapshot.memory);
+});
+
 test("incompressible chunks stay raw and schema-1 compatible even when compression is requested", async () => {
 	const snapshot = fixture();
 	let seed = 0x12345678;

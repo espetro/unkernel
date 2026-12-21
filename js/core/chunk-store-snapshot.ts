@@ -309,17 +309,32 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 	};
 }
 
-const COMPRESSION_PROBE_MIN_BYTES = 1048576;
+const COMPRESSION_PROBE_MIN_BYTES = 65536;
 const COMPRESSION_PROBE_WINDOWS = 8;
-const COMPRESSION_PROBE_WINDOW_BYTES = 16384;
+const COMPRESSION_PROBE_MAX_WINDOW_BYTES = 16384;
+const INCOMPRESSIBLE_SAMPLE_ENTROPY = 7.5;
 
 function compressionProbe(bytes: Uint8Array): Uint8Array {
-	const sample = new Uint8Array(COMPRESSION_PROBE_WINDOWS * COMPRESSION_PROBE_WINDOW_BYTES);
+	const windowBytes = Math.min(COMPRESSION_PROBE_MAX_WINDOW_BYTES, Math.floor(bytes.byteLength / 64));
+	const sample = new Uint8Array(COMPRESSION_PROBE_WINDOWS * windowBytes);
+	const slots = Math.floor((bytes.byteLength - windowBytes) / 4096);
 	for (let i = 0; i < COMPRESSION_PROBE_WINDOWS; i++) {
-		const start = Math.floor((bytes.byteLength - COMPRESSION_PROBE_WINDOW_BYTES) * i / (COMPRESSION_PROBE_WINDOWS - 1));
-		sample.set(bytes.subarray(start, start + COMPRESSION_PROBE_WINDOW_BYTES), i * COMPRESSION_PROBE_WINDOW_BYTES);
+		const start = Math.floor(slots * i / (COMPRESSION_PROBE_WINDOWS - 1)) * 4096;
+		sample.set(bytes.subarray(start, start + windowBytes), i * windowBytes);
 	}
 	return sample;
+}
+
+const ENTROPY_COUNT_LOGS = new Float64Array(8193);
+for (let count = 1; count < ENTROPY_COUNT_LOGS.length; count++) ENTROPY_COUNT_LOGS[count] = count * Math.log2(count);
+
+function stridedByteEntropy(bytes: Uint8Array): number {
+	const sampleBytes = Math.min(8192, Math.max(1024, Math.floor(bytes.byteLength / 64)));
+	const counts = new Uint32Array(256);
+	for (let i = 0; i < sampleBytes; i++) counts[bytes[Math.floor(i * bytes.byteLength / sampleBytes)]!]!++;
+	let countLogSum = 0;
+	for (const count of counts) countLogSum += ENTROPY_COUNT_LOGS[count]!;
+	return Math.log2(sampleBytes) - countLogSum / sampleBytes;
 }
 
 /**
@@ -349,11 +364,13 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	const encodePayload = async (bytes: Uint8Array): Promise<{ bytes: Uint8Array; encoding?: "deflate" }> => {
 		if (compression === "none") return { bytes };
 		const started = performance.now();
-		// Large incompressible payloads otherwise pay the full deflate cost before
-		// falling back to raw. Probe a bounded evenly-spaced sample first; false
-		// positives still end exact because the full payload is compressed next,
-		// while false negatives only choose the already-valid raw representation.
-		if (bytes.byteLength >= COMPRESSION_PROBE_MIN_BYTES) {
+		// Incompressible payloads otherwise pay the full deflate cost before
+		// falling back to raw. A strided entropy screen avoids probing obviously
+		// compressible data; high-entropy payloads first compress a bounded
+		// evenly-spaced sample. False positives still end exact because the full
+		// payload is compressed next, while false negatives only choose the
+		// already-valid raw representation.
+		if (bytes.byteLength >= COMPRESSION_PROBE_MIN_BYTES && stridedByteEntropy(bytes) >= INCOMPRESSIBLE_SAMPLE_ENTROPY) {
 			const sample = compressionProbe(bytes);
 			const compressedSample = await deflateBytes(sample);
 			if (compressedSample.byteLength >= sample.byteLength) {
