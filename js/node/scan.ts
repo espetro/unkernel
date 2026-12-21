@@ -1049,6 +1049,14 @@ function stripJsonc(text: string): string {
 	return compactParts.join("");
 }
 
+function bunKeyPackageName(key: string): string | undefined {
+	if (key.startsWith("@")) {
+		const slash = key.indexOf("/");
+		return slash > 0 && !key.slice(slash + 1).includes("/") ? key : undefined;
+	}
+	return key.includes("/") ? undefined : key;
+}
+
 function splitBunPackageSpec(spec: string): { name: string; version: string } | undefined {
 	const at = spec.lastIndexOf("@");
 	if (at <= 0) return undefined;
@@ -1067,8 +1075,12 @@ function bunDependencyEntries(meta: Record<string, unknown>): Array<{ name: stri
 /**
  * Small Bun v1 JSONC lock reader for scanner evidence. Like the Yarn reader,
  * versions are deliberately collapsed conservatively: nested variants all count
- * as possible dependency edges rather than reimplementing Bun's resolver.
- * Missing required edges make the evidence imprecise and return undefined so
+ * as possible dependency edges rather than reimplementing Bun's resolver. Runtime
+ * dependency roots include each workspace's non-dev dependencies because the scan
+ * input is the repository workload rather than only the private root package.
+ * Top-level alias keys map to their resolved package entry without implementing
+ * general alias resolver semantics. Missing required edges make the evidence
+ * imprecise and return undefined so
  * the caller keeps exact-token fallback.
  */
 function bunLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
@@ -1078,24 +1090,30 @@ function bunLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, r
 	} catch {
 		return undefined;
 	}
-	if (!rootDependencies.length) return undefined;
+	const workspaces = recordValue(lock.workspaces);
+	const workspaceDependencies: string[] = [];
+	for (const workspace of Object.values(workspaces)) workspaceDependencies.push(...dependencyNames(recordValue(workspace), false));
+	const effectiveRootDependencies = [...new Set([...rootDependencies, ...workspaceDependencies])];
+	if (!effectiveRootDependencies.length && !Object.keys(workspaces).length) return undefined;
 	const packages = recordValue(lock.packages);
-	const byName = new Map<string, Array<{ dependencies: Array<{ name: string; required: boolean }> }>>();
+	const byName = new Map<string, Array<{ resolvedName: string; dependencies: Array<{ name: string; required: boolean }> }>>();
 	const present = new Set<string>();
-	for (const value of Object.values(packages)) {
+	for (const [key, value] of Object.entries(packages)) {
 		if (!Array.isArray(value) || typeof value[0] !== "string") continue;
 		const split = splitBunPackageSpec(value[0]);
 		if (!split) continue;
 		const meta = recordValue(value[2]);
-		const entry = { dependencies: bunDependencyEntries(meta) };
-		const entries = byName.get(split.name) ?? [];
-		entries.push(entry);
-		byName.set(split.name, entries);
+		const entry = { resolvedName: split.name, dependencies: bunDependencyEntries(meta) };
+		for (const name of new Set([split.name, bunKeyPackageName(key)].filter((name): name is string => Boolean(name)))) {
+			const entries = byName.get(name) ?? [];
+			entries.push(entry);
+			byName.set(name, entries);
+		}
 		if (isNativeNodePackage(split.name, nativeNames)) present.add(split.name);
 	}
 	if (!byName.size) return undefined;
 	let precisionFailure = false;
-	const queue = [...rootDependencies];
+	const queue = [...effectiveRootDependencies];
 	const reachableNames = new Set<string>();
 	while (queue.length) {
 		const name = queue.shift()!;
@@ -1107,6 +1125,7 @@ function bunLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, r
 		}
 		reachableNames.add(name);
 		for (const variant of variants) {
+			reachableNames.add(variant.resolvedName);
 			for (const dep of variant.dependencies) {
 				if (byName.has(dep.name)) {
 					if (!reachableNames.has(dep.name)) queue.push(dep.name);

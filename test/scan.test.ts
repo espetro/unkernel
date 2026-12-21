@@ -458,20 +458,27 @@ snapshots:
 test("bun lockfiles separate runtime transitive native evidence from audit-only packages", async () => {
 	const dir = tempdir();
 	try {
-		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app" }));
 		writeFileSync(path.join(dir, "bun.lock"), `{
   "lockfileVersion": 3,
   "workspaces": {
     "": {
       "name": "app",
+    },
+    "apps/web": {
+      "name": "@app/web",
       "dependencies": {
         "leftpad": "latest",
+      },
+      "devDependencies": {
+        "devtool": "latest",
       },
     },
   },
   "packages": {
-    "leftpad": ["leftpad@1.0.0", "", { "dependencies": { "sharp": "0.34.5" } }, "sha512-x"],
-    "sharp": ["sharp@0.34.5", "", {}, "sha512-y"],
+    "leftpad": ["leftpad@1.0.0", "", { "dependencies": { "sharp-alias": "0.34.5" } }, "sha512-x"],
+    "devtool": ["devtool@1.0.0", "", { "dependencies": { "canvas": "3.0.0" } }, "sha512-d"],
+    "sharp-alias": ["sharp@0.34.5", "", {}, "sha512-y"],
     "canvas": ["canvas@3.0.0", "", {}, "sha512-c"],
     "@grpc/grpc-js": ["@grpc/grpc-js@1.13.0", "", {}, "sha512-z"],
   },
@@ -481,6 +488,7 @@ test("bun lockfiles separate runtime transitive native evidence from audit-only 
 		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
 		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
 		assert.match(diagnostic.message, /sharp/);
+		assert.match(diagnostic.hint ?? "", /bun lock dependency-edge approximation/);
 		assert.doesNotMatch(diagnostic.message, /canvas|grpc/);
 		const audit = report.diagnostics.find((item) => item.code === "UKSCAN112");
 		assert.ok(audit, JSON.stringify(report.diagnostics));
