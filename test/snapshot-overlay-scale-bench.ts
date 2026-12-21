@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { ChunkStore, MemoryChunkStoreBackend } from "../js/core/chunk-store.ts";
-import { readSnapshotChunks, writeSnapshotChunks } from "../js/core/chunk-store-snapshot.ts";
+import { readSnapshotChunks, writeSnapshotChunks, type SnapshotChunkCompression } from "../js/core/chunk-store-snapshot.ts";
 import type { KernelSnapshot } from "../js/core/snapshot.ts";
 
 const rounds = Math.max(1, Number(process.argv[2] ?? 2) || 2);
@@ -63,38 +63,41 @@ const rows = [];
 for (const mib of sizesMiB) {
 	const overlay = overlayFor(mib);
 	const snapshot = fixture(overlay);
-	const writeMs: number[] = [];
-	const readMs: number[] = [];
-	let stats: Awaited<ReturnType<typeof writeSnapshotChunks>>["stats"] | undefined;
-	for (let round = 0; round < rounds; round += 1) {
-		const store = new ChunkStore(new MemoryChunkStoreBackend(`overlay-scale-${mib}-${round}`));
-		const writeStarted = performance.now();
-		const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate", concurrency: 8 });
-		writeMs.push(performance.now() - writeStarted);
-		const readStarted = performance.now();
-		const loaded = await readSnapshotChunks(store, written.key, { concurrency: 8 });
-		readMs.push(performance.now() - readStarted);
-		const loadedOverlay = loaded.disks[0]?.overlay;
-		assert.ok(loadedOverlay instanceof Map);
-		assert.equal(loadedOverlay.size, overlay.size);
-		for (const [block, want] of overlay) {
-			const got = loadedOverlay.get(block);
-			assert.ok(got);
-			assert.equal(Buffer.compare(Buffer.from(want), Buffer.from(got)), 0, `overlay block ${block} changed at ${mib} MiB`);
+	for (const compression of ["none", "deflate"] as SnapshotChunkCompression[]) {
+		const writeMs: number[] = [];
+		const readMs: number[] = [];
+		let stats: Awaited<ReturnType<typeof writeSnapshotChunks>>["stats"] | undefined;
+		for (let round = 0; round < rounds; round += 1) {
+			const store = new ChunkStore(new MemoryChunkStoreBackend(`overlay-scale-${compression}-${mib}-${round}`));
+			const writeStarted = performance.now();
+			const written = await writeSnapshotChunks(store, snapshot, { compression, concurrency: 8 });
+			writeMs.push(performance.now() - writeStarted);
+			const readStarted = performance.now();
+			const loaded = await readSnapshotChunks(store, written.key, { concurrency: 8 });
+			readMs.push(performance.now() - readStarted);
+			const loadedOverlay = loaded.disks[0]?.overlay;
+			assert.ok(loadedOverlay instanceof Map);
+			assert.equal(loadedOverlay.size, overlay.size);
+			for (const [block, want] of overlay) {
+				const got = loadedOverlay.get(block);
+				assert.ok(got);
+				assert.equal(Buffer.compare(Buffer.from(want), Buffer.from(got)), 0, `overlay block ${block} changed at ${mib} MiB`);
+			}
+			stats = written.stats;
 		}
-		stats = written.stats;
+		assert.ok(stats);
+		rows.push({
+			stateBytes: mib * 1048576,
+			compression,
+			overlayBlocks: overlay.size,
+			overlayLogicalBytes: stats.overlayBytes,
+			overlayPayloadBytes: stats.overlayPayloadBytes,
+			payloadRatio: stats.overlayPayloadBytes / stats.overlayBytes,
+			compressedOverlayObjects: stats.compressedOverlayObjects,
+			writeMedianMs: median(writeMs),
+			readMedianMs: median(readMs),
+			exactRoundTrips: rounds,
+		});
 	}
-	assert.ok(stats);
-	rows.push({
-		stateBytes: mib * 1048576,
-		overlayBlocks: overlay.size,
-		overlayLogicalBytes: stats.overlayBytes,
-		overlayPayloadBytes: stats.overlayPayloadBytes,
-		payloadRatio: stats.overlayPayloadBytes / stats.overlayBytes,
-		compressedOverlayObjects: stats.compressedOverlayObjects,
-		writeMedianMs: median(writeMs),
-		readMedianMs: median(readMs),
-		exactRoundTrips: rounds,
-	});
 }
-console.log(JSON.stringify({ rounds, compression: "deflate", rows }, null, 2));
+console.log(JSON.stringify({ rounds, rows }, null, 2));
