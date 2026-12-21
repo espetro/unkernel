@@ -495,8 +495,24 @@ function escapeRegExp(input: string): string {
 function lockfileHasPackage(text: string, name: string): boolean {
 	// Lockfiles use several incompatible YAML/JSON/TOML dialects. This exact-token
 	// scan is intentionally evidence-only: it avoids treating `sharp-cli` as
-	// `sharp`, without pretending to be a complete lockfile parser.
-	return new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRegExp(name)}(?=$|[^A-Za-z0-9_.-])`).test(text);
+	// `sharp`, without pretending to be a complete lockfile parser. A scoped
+	// package suffix or workspace path is not the unscoped package either:
+	// `@cutils/sqlite` and `link:../sqlite` must not become evidence for the
+	// separate npm package `sqlite`. Slash-qualified matches count only through
+	// node_modules package paths; unslashed lockfile keys still count.
+	const pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeRegExp(name)}(?=$|[^A-Za-z0-9_.-])`, "g");
+	for (;;) {
+		const match = pattern.exec(text);
+		if (!match) return false;
+		const nameStart = match.index + match[0].length - name.length;
+		if (text[nameStart - 1] === "/") {
+			const lineStart = text.lastIndexOf("\n", nameStart) + 1;
+			const beforeOnLine = text.slice(lineStart, nameStart);
+			if (!beforeOnLine.includes("node_modules/")) continue;
+			if (/(?:^|[^A-Za-z0-9_.-])@[A-Za-z0-9_.-]+$/.test(text.slice(0, nameStart - 1))) continue;
+		}
+		return true;
+	}
 }
 
 async function lockfileNativeDependencies(root: string, files: string[], facts: Facts, maxBytes: number, lockfiles: readonly string[], nativeNames: ReadonlySet<string>): Promise<string[]> {

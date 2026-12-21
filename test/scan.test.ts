@@ -388,6 +388,42 @@ test("npm package-lock reachability separates runtime transitive native risk fro
 	}
 });
 
+test("exact-token lockfile fallback does not confuse scoped workspace suffixes with unscoped native packages", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "file:../localpkg" } }));
+		const lock = (snapshot: string) => `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      localpkg:
+        specifier: file:../localpkg
+        version: file:../localpkg
+
+  packages/lib:
+    dependencies:
+      '@cutils/sqlite':
+        specifier: workspace:*
+        version: link:../sqlite
+
+snapshots:
+
+${snapshot}
+`;
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("  '@cutils/sqlite@link:../sqlite': {}"));
+		const clean = await scanWorkload(dir);
+		assert.ok(!codes(clean).includes("UKSCAN109"), JSON.stringify(clean.diagnostics));
+
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("  sqlite@5.1.7: {}"));
+		const report = await scanWorkload(dir);
+		assert.ok(codes(report).includes("UKSCAN109"), JSON.stringify(report.diagnostics));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("node-gyp-build is native lockfile evidence even in exact-token fallback", async () => {
 	const dir = tempdir();
 	try {
