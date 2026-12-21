@@ -2,18 +2,35 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Manual semantic-snapshot compression benchmark. Pass a snapshot written by
 // the CLI's {suspend=FILE}; the memory backend isolates codec/hash cost from
-// filesystem or object-store latency:
-//   node test/snapshot-chunks-compress-bench.ts /tmp/uksnap [rounds]
+// filesystem or object-store latency. The optional randomChunks argument replaces
+// that many leading memory chunks with deterministic incompressible bytes:
+//   node test/snapshot-chunks-compress-bench.ts /tmp/uksnap [rounds] [randomChunks]
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ChunkStore, MemoryChunkStoreBackend } from "../js/core/chunk-store.ts";
 import { readSnapshotChunks, writeSnapshotChunks, type SnapshotChunkCompression } from "../js/core/chunk-store-snapshot.ts";
-import { decodeSnapshot } from "../js/core/snapshot.ts";
+import { decodeSnapshot, markSnapshotMemoryUsedChunks, snapshotMemoryUsedChunks } from "../js/core/snapshot.ts";
 
 const file = process.argv[2];
-if (!file) throw new Error("usage: node test/snapshot-chunks-compress-bench.ts SNAPSHOT [rounds]");
+if (!file) throw new Error("usage: node test/snapshot-chunks-compress-bench.ts SNAPSHOT [rounds] [randomChunks]");
 const rounds = Math.max(1, Number(process.argv[3] ?? 3) || 3);
 const snapshot = decodeSnapshot(readFileSync(file));
+const randomChunks = Math.max(0, Number(process.argv[4] ?? 0) || 0);
+if (randomChunks * 65536 > snapshot.memory.byteLength) throw new RangeError(`randomChunks ${randomChunks} exceeds snapshot memory chunks`);
+if (randomChunks) {
+	const used = snapshotMemoryUsedChunks(snapshot.memory) ?? new Uint8Array(Math.ceil(snapshot.memory.byteLength / 65536)).fill(1);
+	for (let chunk = 0; chunk < randomChunks; chunk++) used[chunk] = 1;
+	markSnapshotMemoryUsedChunks(snapshot.memory, used);
+}
+for (let chunk = 0; chunk < randomChunks; chunk++) {
+	const bytes = snapshot.memory.subarray(chunk * 65536, (chunk + 1) * 65536);
+	for (let at = 0, counter = 0; at < bytes.byteLength; counter += 1) {
+		const digest = createHash("sha256").update(`snapshot-random-memory-${chunk}-${counter}`).digest();
+		const target = bytes.subarray(at, Math.min(bytes.byteLength, at + 32));
+		at += digest.copy(target, 0, 0, target.byteLength);
+	}
+}
 
 function median(values: number[]): number {
 	const sorted = [...values].sort((a, b) => a - b);
@@ -59,6 +76,7 @@ console.log(JSON.stringify({
 	file,
 	rounds,
 	memoryBytes: snapshot.memory.byteLength,
+	randomChunks,
 	results: Object.fromEntries(Object.entries(rows).map(([mode, row]) => [mode, {
 		chunks: row.chunks,
 		compressedChunks: row.compressedChunks,
