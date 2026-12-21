@@ -466,7 +466,7 @@ async function socketChecks() {
 async function threadChecks() {
 	if (messages) {
 		await check("wasi-threads on the message path: exit 126 at the start", "/root/work/threads.wasm files 2",
-			{ stdout: "", stderr: /^kwwasi: \/root\/work\/threads\.wasm: a wasi-threads module needs SharedArrayBuffer .* passes requests as messages\n$/, code: 126 });
+			{ stdout: "", stderr: /^kwwasi: KWASI_SHARED_MEMORY_UNAVAILABLE: \/root\/work\/threads\.wasm: a wasi-threads module needs SharedArrayBuffer .* passes requests as messages\n$/, code: 126 });
 		return;
 	}
 	await check("threads: eight computing and doing file I/O at once, positive unique tids", "cd / && /root/work/threads.wasm files 8 && echo \"files left: $(ls /tmp/w | grep -c thr-)\"",
