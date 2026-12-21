@@ -526,6 +526,34 @@ test("scoped platform packages are native evidence without flagging wasm binding
 	}
 });
 
+test("npm package-lock workspace packages are runtime roots without root dependencies", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", private: true }));
+		writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({
+			packages: {
+				"": { devDependencies: { devtool: "latest" } },
+				"packages/app": { dependencies: { leftpad: "latest" } },
+				"node_modules/leftpad": { dependencies: { sharp: "latest" } },
+				"node_modules/sharp": {},
+				"node_modules/devtool": { dependencies: { canvas: "latest" } },
+				"node_modules/canvas": {},
+			},
+		}));
+		const report = await scanWorkload(dir);
+		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
+		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
+		assert.match(diagnostic.message, /sharp/);
+		assert.doesNotMatch(diagnostic.message, /canvas/);
+		assert.match(diagnostic.hint ?? "", /npm lock dependency-edge approximation/);
+		const audit = report.diagnostics.find((item) => item.code === "UKSCAN112");
+		assert.ok(audit, JSON.stringify(report.diagnostics));
+		assert.match(audit.message, /canvas/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("npm workspace links reach workspace dependency edges", async () => {
 	const dir = tempdir();
 	try {
