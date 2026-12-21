@@ -116,6 +116,31 @@ const NATIVE_NODE_PLATFORM_PACKAGE = /^@(?:img|esbuild|rollup|oxc-transform|swc|
 function isNativeNodePackage(name: string, nativeNames: ReadonlySet<string> = NATIVE_NODE_DEPS): boolean {
 	return nativeNames.has(name) || name.includes("node-gyp") || NATIVE_NODE_PLATFORM_PACKAGE.test(name);
 }
+
+function nativeNodePlatformFamily(name: string): string | undefined {
+	if (!NATIVE_NODE_PLATFORM_PACKAGE.test(name)) return undefined;
+	const slash = name.indexOf("/");
+	if (slash < 0) return undefined;
+	const scope = name.slice(0, slash);
+	const leaf = name.slice(slash + 1);
+	const marker = /(?:^|[-_.])(?:linux|darwin|win32|android|freebsd|openbsd|openharmony)(?:[-_.]|$)/.exec(leaf);
+	if (!marker) return undefined;
+	const prefix = leaf.slice(0, marker.index).replace(/[-_.]+$/, "");
+	return `${scope}/${prefix ? `${prefix}-` : ""}*`;
+}
+
+function formatNativeNodeEvidence(names: readonly string[]): string {
+	const exact: string[] = [];
+	const families = new Map<string, number>();
+	for (const name of names) {
+		const family = nativeNodePlatformFamily(name);
+		if (family) families.set(family, (families.get(family) ?? 0) + 1);
+		else exact.push(name);
+	}
+	const parts = [...exact].sort();
+	for (const [family, count] of [...families].sort()) parts.push(`${family} (${count} platform variant${count === 1 ? "" : "s"})`);
+	return parts.join(", ");
+}
 const NATIVE_PYTHON_DEPS = new Set(["numpy", "scipy", "pandas", "cryptography", "psycopg", "psycopg2", "psycopg2-binary", "pillow", "lxml", "uvloop", "orjson", "pydantic-core", "pyarrow", "torch", "tensorflow"]);
 const FASTAPI_REVIEW_FEATURES: Array<[string, RegExp]> = [
 	["dependency injection", /\b(?:Depends|Security)\s*\(/],
@@ -1322,9 +1347,9 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
 	if (transitiveNativeDependencies.length) {
 		const hint = structuredEvidence ? `the ${structuredEvidence.manager} lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane` : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
-		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${transitiveNativeDependencies.join(", ")}`, hint);
+		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${formatNativeNodeEvidence(transitiveNativeDependencies)}`, hint);
 	}
-	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${unreachedNativeDependencies.join(", ")}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
+	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${formatNativeNodeEvidence(unreachedNativeDependencies)}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
 	if (missingDeclaredEntrypoint) diag(facts, "UKSCAN110", "warning", "node", `declared package entrypoint is missing while TypeScript source is present: ${missingDeclaredEntrypoint}`, "prebuild the package or treat direct source execution as an explicit migration adaptation, not as unmodified application evidence");
