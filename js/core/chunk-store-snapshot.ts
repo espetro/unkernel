@@ -309,6 +309,19 @@ export function validateSnapshotChunkManifest(value: unknown): SnapshotChunkMani
 	};
 }
 
+const COMPRESSION_PROBE_MIN_BYTES = 1048576;
+const COMPRESSION_PROBE_WINDOWS = 8;
+const COMPRESSION_PROBE_WINDOW_BYTES = 16384;
+
+function compressionProbe(bytes: Uint8Array): Uint8Array {
+	const sample = new Uint8Array(COMPRESSION_PROBE_WINDOWS * COMPRESSION_PROBE_WINDOW_BYTES);
+	for (let i = 0; i < COMPRESSION_PROBE_WINDOWS; i++) {
+		const start = Math.floor((bytes.byteLength - COMPRESSION_PROBE_WINDOW_BYTES) * i / (COMPRESSION_PROBE_WINDOWS - 1));
+		sample.set(bytes.subarray(start, start + COMPRESSION_PROBE_WINDOW_BYTES), i * COMPRESSION_PROBE_WINDOW_BYTES);
+	}
+	return sample;
+}
+
 /**
  * Store a machine snapshot semantically: one object per nonzero 64 KiB
  * memory chunk, one encoded object per forked disk overlay, one for console
@@ -336,6 +349,18 @@ export async function writeSnapshotChunks(store: ChunkStore, snapshot: KernelSna
 	const encodePayload = async (bytes: Uint8Array): Promise<{ bytes: Uint8Array; encoding?: "deflate" }> => {
 		if (compression === "none") return { bytes };
 		const started = performance.now();
+		// Large incompressible payloads otherwise pay the full deflate cost before
+		// falling back to raw. Probe a bounded evenly-spaced sample first; false
+		// positives still end exact because the full payload is compressed next,
+		// while false negatives only choose the already-valid raw representation.
+		if (bytes.byteLength >= COMPRESSION_PROBE_MIN_BYTES) {
+			const sample = compressionProbe(bytes);
+			const compressedSample = await deflateBytes(sample);
+			if (compressedSample.byteLength >= sample.byteLength) {
+				compressionMs += performance.now() - started;
+				return { bytes };
+			}
+		}
 		const compressed = await deflateBytes(bytes);
 		compressionMs += performance.now() - started;
 		return compressed.byteLength < bytes.byteLength ? { bytes: compressed, encoding: "deflate" } : { bytes };

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -191,6 +192,45 @@ test("deflate-compressed chunks shrink compressible memory and round-trip exactl
 	const second = await writeSnapshotChunks(store, fixture(), { compression: "deflate" });
 	assert.equal(second.stats.reusedMemoryChunks, 2);
 	assert.equal(second.stats.writtenMemoryBytes, 0);
+});
+
+test("deflate compression covers forked disk overlays exactly", async () => {
+	const snapshot = fixture();
+	const compressible = new Uint8Array(4096).fill(1);
+	snapshot.disks[0] = { ...snapshot.disks[0]!, overlay: new Map([[3, compressible]]) };
+	const store = new ChunkStore(new MemoryChunkStoreBackend());
+	const written = await writeSnapshotChunks(store, snapshot, { compression: "deflate", concurrency: 2 });
+	const disk = written.manifest.disks[0]!;
+	assert.equal(written.manifest.schemaVersion, 2);
+	assert.equal(disk.overlayEncoding, "deflate");
+	assert.equal(disk.overlayBytes, 4108);
+	assert.equal(written.stats.compressedOverlayObjects, 1);
+	assert.ok(written.stats.overlayPayloadBytes < written.stats.overlayBytes, `${written.stats.overlayPayloadBytes} should compress below ${written.stats.overlayBytes}`);
+	assert.equal(written.stats.writtenOverlayBytes, written.stats.overlayPayloadBytes);
+	const loaded = await readSnapshotChunks(store, written.key, { concurrency: 2 });
+	assert.deepEqual(loaded.disks[0]!.overlay!.get(3), compressible);
+});
+
+test("large compression probes preserve compressible and incompressible overlay decisions", async () => {
+	const deterministic = new Uint8Array(1048576);
+	for (let at = 0, counter = 0; at < deterministic.byteLength; counter += 1) {
+		const digest = createHash("sha256").update(`snapshot-compression-probe-${counter}`).digest();
+		at += digest.copy(deterministic.subarray(at, Math.min(deterministic.byteLength, at + 32)), 0, 0, Math.min(32, deterministic.byteLength - at));
+	}
+	const writeOverlay = async (fill: (block: number) => Uint8Array) => {
+		const snapshot = fixture(1);
+		const overlay = new Map<number, Uint8Array>();
+		for (let block = 0; block < 256; block += 1) overlay.set(block, fill(block));
+		snapshot.disks[0] = { ...snapshot.disks[0]!, overlay };
+		const store = new ChunkStore(new MemoryChunkStoreBackend());
+		return writeSnapshotChunks(store, snapshot, { compression: "deflate" });
+	};
+	const compressible = await writeOverlay(() => new Uint8Array(4096).fill(7));
+	assert.equal(compressible.stats.compressedOverlayObjects, 1);
+	assert.ok(compressible.stats.overlayPayloadBytes < compressible.stats.overlayBytes / 2);
+	const incompressible = await writeOverlay((block) => deterministic.subarray(block * 4096, (block + 1) * 4096));
+	assert.equal(incompressible.stats.compressedOverlayObjects, 0);
+	assert.equal(incompressible.stats.overlayPayloadBytes, incompressible.stats.overlayBytes);
 });
 
 test("incompressible chunks stay raw and schema-1 compatible even when compression is requested", async () => {
