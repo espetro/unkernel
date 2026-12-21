@@ -416,6 +416,10 @@ ${snapshot}
 		const clean = await scanWorkload(dir);
 		assert.ok(!codes(clean).includes("UKSCAN109"), JSON.stringify(clean.diagnostics));
 
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("  '@grpc/grpc-js@1.13.0': {}"));
+		const scopedOnly = await scanWorkload(dir);
+		assert.ok(!codes(scopedOnly).includes("UKSCAN109"), JSON.stringify(scopedOnly.diagnostics));
+
 		writeFileSync(path.join(dir, "pnpm-lock.yaml"), lock("  sqlite@5.1.7: {}"));
 		const report = await scanWorkload(dir);
 		assert.ok(codes(report).includes("UKSCAN109"), JSON.stringify(report.diagnostics));

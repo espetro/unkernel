@@ -505,6 +505,7 @@ function lockfileHasPackage(text: string, name: string): boolean {
 		const match = pattern.exec(text);
 		if (!match) return false;
 		const nameStart = match.index + match[0].length - name.length;
+		if (text[nameStart + name.length] === "/") continue; // a scope prefix such as @grpc/grpc-js is not the unscoped grpc package
 		if (text[nameStart - 1] === "/") {
 			const lineStart = text.lastIndexOf("\n", nameStart) + 1;
 			const beforeOnLine = text.slice(lineStart, nameStart);
