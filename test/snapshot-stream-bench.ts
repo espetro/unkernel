@@ -5,12 +5,15 @@
 // bytes to its real destination, but does not allocate/copy them into one
 // contiguous output first.
 //
-//   node test/snapshot-stream-bench.ts [--quick] [--overlay]   (--expose-gc for steadier allocation deltas)
+//   node test/snapshot-stream-bench.ts [--quick] [--overlay] [--size-mib N]   (--expose-gc for steadier allocation deltas)
 import { decodeSnapshot, decodeSnapshotParts, encodeSnapshot, encodeSnapshotParts, type KernelSnapshot } from "../js/core/snapshot.ts";
 
 const quick = process.argv.includes("--quick");
 const withOverlay = process.argv.includes("--overlay");
-const SIZE = (quick ? 64 : 256) << 20;
+const sizeArg = process.argv[process.argv.indexOf("--size-mib") + 1];
+const sizeMiB = sizeArg === undefined ? (quick ? 64 : 256) : Number(sizeArg);
+if (!Number.isSafeInteger(sizeMiB) || sizeMiB < 16 || sizeMiB > 1024) throw new Error("--size-mib expects an integer between 16 and 1024");
+const SIZE = sizeMiB << 20;
 const ROUNDS = quick ? 1 : 3;
 const CHUNK = 65536;
 const PART = 1024 * 1024;
