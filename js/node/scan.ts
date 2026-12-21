@@ -910,6 +910,8 @@ interface YarnLockEntry {
  * entries still fall back, while npm aliases are precision failures because
  * their edge key can name a different package. Berry workspace entries are
  * runtime roots because the scanned repository workload is the workspace input.
+ * Yarn v1 workspace roots come from matched package manifests because the
+ * v1 lockfile has no workspace nodes.
  */
 function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
 	const lines = text.split(/\r?\n/);
@@ -1001,12 +1003,105 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 	return { manager: "yarn", present: [...present].sort(), reachable, unreached };
 }
 
-async function yarnLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number, rootDependencies: readonly string[]): Promise<LockfileReachabilityEvidence | undefined> {
+function yarnWorkspacePatterns(pkg: Record<string, unknown>): string[] {
+	const workspaces = pkg.workspaces;
+	let raw: unknown[] = [];
+	if (Array.isArray(workspaces)) raw = workspaces;
+	else if (Array.isArray(recordValue(workspaces).packages)) raw = recordValue(workspaces).packages as unknown[];
+	return raw.filter((pattern): pattern is string => typeof pattern === "string").map((pattern) => pattern.replace(/^\.\//, "").replace(/\/$/, "")).filter(Boolean);
+}
+
+function yarnWorkspacePatternRegex(pattern: string): RegExp {
+	let source = "";
+	for (let i = 0; i < pattern.length; i++) {
+		if (pattern.slice(i, i + 2) === "**") {
+			source += ".*";
+			i++;
+		} else if (pattern[i] === "*") source += "[^/]*";
+		else source += escapeRegExp(pattern[i]!);
+	}
+	return new RegExp(`^${source}$`);
+}
+
+interface YarnWorkspacePackage {
+	name?: string;
+	dependencies: string[];
+}
+
+interface YarnWorkspaceRuntimeEvidence {
+	roots: string[];
+	packageNames: Set<string>;
+}
+
+function emptyYarnWorkspaceRuntimeEvidence(): YarnWorkspaceRuntimeEvidence {
+	return { roots: [], packageNames: new Set() };
+}
+
+/**
+ * Runtime roots from Yarn v1 workspace package manifests. Yarn v1 lockfiles do
+ * not contain workspace nodes, so the scanner reads the package.json files
+ * matched by the root workspaces patterns. The inter-workspace graph is by
+ * package name only: version/range resolution is deliberately collapsed, while
+ * negated patterns, scan truncation, unreadable files, or invalid workspace
+ * manifests make the structured evidence imprecise so the caller keeps
+ * conservative fallback evidence.
+ */
+async function yarnV1WorkspaceRuntimeEvidence(root: string, files: string[], facts: Facts, maxBytes: number, pkg: Record<string, unknown>): Promise<YarnWorkspaceRuntimeEvidence | undefined> {
+	const patterns = yarnWorkspacePatterns(pkg);
+	if (!patterns.length) return emptyYarnWorkspaceRuntimeEvidence();
+	if (facts.truncated || patterns.some((pattern) => pattern.startsWith("!"))) return undefined;
+	const matchers = patterns.map(yarnWorkspacePatternRegex);
+	const packages: YarnWorkspacePackage[] = [];
+	for (const file of files) {
+		if (path.basename(file) !== "package.json" || file === path.join(root, "package.json")) continue;
+		const relativeDir = path.relative(root, path.dirname(file)).split(path.sep).join("/");
+		if (!relativeDir || relativeDir.startsWith("../") || !matchers.some((matcher) => matcher.test(relativeDir))) continue;
+		const data = await readLimited(file, facts, maxBytes);
+		if (!data) return undefined;
+		let manifest: Record<string, unknown>;
+		try {
+			manifest = JSON.parse(data.toString("utf8")) as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+		packages.push({
+			...(typeof manifest.name === "string" ? { name: manifest.name } : {}),
+			dependencies: [...new Set([...Object.keys(recordValue(manifest.dependencies)), ...Object.keys(recordValue(manifest.optionalDependencies))])],
+		});
+	}
+	if (!packages.length) return emptyYarnWorkspaceRuntimeEvidence();
+	const byName = new Map<string, YarnWorkspacePackage>();
+	for (const workspacePackage of packages) if (workspacePackage.name) byName.set(workspacePackage.name, workspacePackage);
+	const external = new Set<string>();
+	const visiting = new Set<YarnWorkspacePackage>();
+	const visited = new Set<YarnWorkspacePackage>();
+	const visitPackage = (workspacePackage: YarnWorkspacePackage): void => {
+		if (visited.has(workspacePackage) || visiting.has(workspacePackage)) return;
+		visiting.add(workspacePackage);
+		for (const dep of workspacePackage.dependencies) {
+			const linked = byName.get(dep);
+			if (linked) visitPackage(linked);
+			else external.add(dep);
+		}
+		visiting.delete(workspacePackage);
+		visited.add(workspacePackage);
+	};
+	for (const workspacePackage of packages) visitPackage(workspacePackage);
+	const packageNames = new Set<string>();
+	for (const workspacePackage of packages) if (workspacePackage.name) packageNames.add(workspacePackage.name);
+	return { roots: [...external], packageNames };
+}
+
+async function yarnLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number, rootDependencies: readonly string[], pkg: Record<string, unknown>): Promise<LockfileReachabilityEvidence | undefined> {
 	const file = path.join(root, "yarn.lock");
 	if (!files.includes(file)) return undefined;
 	const data = await readLimited(file, facts, maxBytes);
 	if (!data) return undefined;
-	return yarnLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS, rootDependencies);
+	const text = data.toString("utf8");
+	const workspaceEvidence = await yarnV1WorkspaceRuntimeEvidence(root, files, facts, maxBytes, pkg);
+	if (workspaceEvidence === undefined && !text.includes("@workspace:")) return undefined;
+	const externalRootDependencies = rootDependencies.filter((dep) => !workspaceEvidence?.packageNames.has(dep));
+	return yarnLockNativeEvidence(text, NATIVE_NODE_DEPS, [...new Set([...externalRootDependencies, ...(workspaceEvidence?.roots ?? [])])]);
 }
 
 function stripJsonc(text: string): string {
@@ -1186,7 +1281,7 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => isNativeNodePackage(name));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (isNativeNodePackage(name)));
-	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]) ?? await bunLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
+	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))], pkg) ?? await bunLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
 	const lockfileNative = structuredEvidence ? structuredEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
 		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
