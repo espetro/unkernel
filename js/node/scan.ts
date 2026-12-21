@@ -1098,8 +1098,9 @@ async function yarnLockfileNativeEvidence(root: string, files: string[], facts: 
 	const data = await readLimited(file, facts, maxBytes);
 	if (!data) return undefined;
 	const text = data.toString("utf8");
-	const workspaceEvidence = await yarnV1WorkspaceRuntimeEvidence(root, files, facts, maxBytes, pkg);
-	if (workspaceEvidence === undefined && !text.includes("@workspace:")) return undefined;
+	const berryWorkspaceEntries = text.includes("@workspace:");
+	const workspaceEvidence = berryWorkspaceEntries ? emptyYarnWorkspaceRuntimeEvidence() : await yarnV1WorkspaceRuntimeEvidence(root, files, facts, maxBytes, pkg);
+	if (workspaceEvidence === undefined && !berryWorkspaceEntries) return undefined;
 	const externalRootDependencies = rootDependencies.filter((dep) => !workspaceEvidence?.packageNames.has(dep));
 	return yarnLockNativeEvidence(text, NATIVE_NODE_DEPS, [...new Set([...externalRootDependencies, ...(workspaceEvidence?.roots ?? [])])]);
 }
