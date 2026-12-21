@@ -688,9 +688,11 @@ function splitPnpmSnapshotKey(key: string): { name: string; version: string } | 
 /**
  * A deliberately small pnpm v9-lock reader for scanner evidence. It is not a
  * YAML evaluator or pnpm resolver: it understands the machine-generated
- * importer/snapshot dependency shape, follows workspace importer links by
- * package-graph shape rather than version resolution, and returns undefined
- * when the shape is not precise enough for reachability evidence.
+ * importer/snapshot dependency shape, treats every workspace importer's non-dev
+ * dependencies as runtime roots because the scan input is the repository workload,
+ * follows workspace importer links by package-graph shape rather than version
+ * resolution, and returns undefined when the shape is not precise enough for
+ * reachability evidence.
  */
 function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): LockfileReachabilityEvidence | undefined {
 	const lines = text.split(/\r?\n/);
@@ -764,8 +766,9 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 			}
 		}
 	}
-	const rootDeps = importerDeps.get(".") ?? [];
-	if (!rootDeps.length || !snapshotDeps.size) return undefined;
+	const runtimeDeps: Array<{ dep: PnpmDependency; importer: string }> = [];
+	for (const [importer, deps] of importerDeps) for (const dep of deps) runtimeDeps.push({ dep, importer });
+	if ((!runtimeDeps.length && !importerDeps.size) || !snapshotDeps.size) return undefined;
 	const present = new Set<string>();
 	for (const name of snapshotNames.values()) if (isNativeNodePackage(name, nativeNames)) present.add(name);
 	const resolve = (dep: PnpmDependency, fromKey: string): string | undefined => {
@@ -817,7 +820,7 @@ function pnpmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>):
 		const key = resolve(dep, fromKey);
 		if (key) queue.push({ kind: "snapshot", key, name: dep.name });
 	};
-	for (const dep of rootDeps) enqueueDep(dep, "", ".");
+	for (const { dep, importer } of runtimeDeps) enqueueDep(dep, "", importer);
 	if (precisionFailure) return undefined;
 	const reachableNames = new Set<string>();
 	const seenSnapshots = new Set<string>();
