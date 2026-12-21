@@ -15,7 +15,7 @@ const PACKAGE_ROOT = new URL("..", String(import.meta.url));
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("package.json", PACKAGE_ROOT)), "utf8")) as { version?: string };
 const {
-	UnkernelMcpServer, createKernelOn, createMcpCheckpointFileStore, distroFetcher, nodeFs, nodePlatform, serveMcpStdio,
+	UnkernelMcpServer, createKernelOn, createMcpCheckpointFileStore, distroFetcher, nodeFs, nodePlatform, serveMcpStdio, unkernelMcpSkill,
 } = await import("./node/mcp-cli-imports.ts");
 
 function usage(): string {
@@ -43,6 +43,7 @@ Options:
   --command-timeout MS    Default command timeout (default 120000).
   --max-output BYTES      Maximum returned stdout/stderr bytes each
                           (default 65536).
+  --print-skill           Print the installable Agent Skills SKILL.md.
   --help                  Show this help.
 
 MCP tools: unkernel_start_vm, unkernel_run_command, unkernel_vm_status,
@@ -68,6 +69,7 @@ async function main(): Promise<void> {
 	let checkpointCommitTimeoutMs = 600000;
 	let commandTimeoutMs = 120000;
 	let maxOutputBytes = 65536;
+	let printSkill = false;
 	for (let i = 2; i < process.argv.length; i++) {
 		const a = process.argv[i]!;
 		const value = () => process.argv[++i];
@@ -100,7 +102,12 @@ async function main(): Promise<void> {
 		else if (a === "--checkpoint-timeout") checkpointCommitTimeoutMs = integerArg("--checkpoint-timeout", value(), 1000, 3600000);
 		else if (a === "--command-timeout") commandTimeoutMs = integerArg("--command-timeout", value(), 1000, 3600000);
 		else if (a === "--max-output") maxOutputBytes = integerArg("--max-output", value(), 1024, 1048576);
+		else if (a === "--print-skill") printSkill = true;
 		else throw new Error(`unknown option ${a} (try --help)`);
+	}
+	if (printSkill) {
+		process.stdout.write(unkernelMcpSkill);
+		return;
 	}
 	if (distroArg !== undefined && !distroArg) throw new Error("--distro needs a name or path");
 	let distro: string | undefined;
