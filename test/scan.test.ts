@@ -681,6 +681,54 @@ test("berry workspace lock entries keep dependency reachability", async () => {
 	}
 });
 
+test("pnpm workspace importers are runtime roots without root package dependencies", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", private: true }));
+		writeFileSync(path.join(dir, "pnpm-lock.yaml"), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      devtool:
+        specifier: latest
+        version: 1.0.0
+
+  packages/app:
+    dependencies:
+      leftpad:
+        specifier: latest
+        version: 1.0.0
+
+snapshots:
+
+  leftpad@1.0.0:
+    dependencies:
+      sharp: 0.33.0
+
+  devtool@1.0.0:
+    dependencies:
+      canvas: 3.0.0
+
+  sharp@0.33.0: {}
+
+  canvas@3.0.0: {}
+`);
+		const report = await scanWorkload(dir);
+		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
+		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
+		assert.match(diagnostic.message, /sharp/);
+		assert.doesNotMatch(diagnostic.message, /canvas/);
+		assert.match(diagnostic.hint ?? "", /pnpm lock dependency-edge approximation/);
+		const audit = report.diagnostics.find((item) => item.code === "UKSCAN112");
+		assert.ok(audit, JSON.stringify(report.diagnostics));
+		assert.match(audit.message, /canvas/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pnpm workspace importer links reach dependency edges", async () => {
 	const dir = tempdir();
 	try {
