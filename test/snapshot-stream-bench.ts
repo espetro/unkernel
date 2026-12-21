@@ -10,8 +10,8 @@ import { decodeSnapshot, decodeSnapshotParts, encodeSnapshot, encodeSnapshotPart
 
 const quick = process.argv.includes("--quick");
 const withOverlay = process.argv.includes("--overlay");
-const sizeArg = process.argv[process.argv.indexOf("--size-mib") + 1];
-const sizeMiB = sizeArg === undefined ? (quick ? 64 : 256) : Number(sizeArg);
+const sizeIndex = process.argv.indexOf("--size-mib");
+const sizeMiB = sizeIndex === -1 ? (quick ? 64 : 256) : Number(process.argv[sizeIndex + 1]);
 if (!Number.isSafeInteger(sizeMiB) || sizeMiB < 16 || sizeMiB > 1024) throw new Error("--size-mib expects an integer between 16 and 1024");
 const SIZE = sizeMiB << 20;
 const ROUNDS = quick ? 1 : 3;
