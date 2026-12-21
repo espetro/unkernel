@@ -709,6 +709,38 @@ test("berry workspace lock entries keep dependency reachability", async () => {
 	}
 });
 
+test("berry workspace packages are runtime roots without root package dependencies", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }));
+		writeFileSync(path.join(dir, "yarn.lock"), `__metadata:
+  version: 8
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    leftpad: "npm:^1.0.0"
+
+"leftpad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "leftpad@npm:1.0.0"
+  dependencies:
+    sharp: "npm:^0.33.0"
+
+"sharp@npm:^0.33.0":
+  version: 0.33.0
+  resolution: "sharp@npm:0.33.0"
+`);
+		const result = await scanWorkload(dir);
+		assert.ok(codes(result).includes("UKSCAN109"), JSON.stringify(result.diagnostics));
+		assert.ok(!codes(result).includes("UKSCAN112"), JSON.stringify(result.diagnostics));
+		assert.equal(route(result, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pnpm workspace importers are runtime roots without root package dependencies", async () => {
 	const dir = tempdir();
 	try {

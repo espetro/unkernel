@@ -894,6 +894,12 @@ function yarnDescriptorName(input: string): string | undefined {
 	return at > 0 ? text.slice(0, at) : undefined;
 }
 
+interface YarnLockEntry {
+	names: string[];
+	dependencies: string[];
+	workspace: boolean;
+}
+
 /**
  * Small Yarn lock reader for scanner evidence. It handles Yarn v1's machine
  * generated lock shape and the common Berry YAML shape well enough to map
@@ -902,12 +908,13 @@ function yarnDescriptorName(input: string): string | undefined {
  * count as possible edges. Link/workspace/file/patch/portal versions do not
  * need resolver semantics because only package names are traversed; missing
  * entries still fall back, while npm aliases are precision failures because
- * their edge key can name a different package.
+ * their edge key can name a different package. Berry workspace entries are
+ * runtime roots because the scanned repository workload is the workspace input.
  */
 function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
 	const lines = text.split(/\r?\n/);
-	const entries: { names: string[]; dependencies: string[] }[] = [];
-	let current: { names: string[]; dependencies: string[] } | undefined;
+	const entries: YarnLockEntry[] = [];
+	let current: YarnLockEntry | undefined;
 	let dependencyGroup = false;
 	let precisionFailure = false;
 	for (const raw of lines) {
@@ -927,12 +934,14 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 				continue;
 			}
 			const names: string[] = [];
-			for (const descriptor of splitYarnEntryHeader(rawHeader)) {
+			const descriptors = splitYarnEntryHeader(rawHeader);
+			const workspace = descriptors.some((descriptor) => descriptor.includes("@workspace:"));
+			for (const descriptor of descriptors) {
 				const name = yarnDescriptorName(descriptor);
 				if (!name) precisionFailure = true;
 				else if (!names.includes(name)) names.push(name);
 			}
-			current = { names, dependencies: [] };
+			current = { names, dependencies: [], workspace };
 			entries.push(current);
 			dependencyGroup = false;
 			continue;
@@ -956,7 +965,7 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 		if (!name || /^(?:link|file|workspace|patch|portal):/.test(nameText)) precisionFailure = true;
 		else if (!current.dependencies.includes(name)) current.dependencies.push(name);
 	}
-	const byName = new Map<string, { names: string[]; dependencies: string[] }[]>();
+	const byName = new Map<string, YarnLockEntry[]>();
 	const present = new Set<string>();
 	for (const entry of entries) {
 		for (const name of entry.names) {
@@ -967,9 +976,10 @@ function yarnLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, 
 		}
 	}
 	if (!entries.length || !byName.size) return undefined;
-	const queue = [...rootDependencies];
+	const workspaceRoots = entries.flatMap((entry) => entry.workspace ? entry.names : []);
+	const queue = [...new Set([...rootDependencies, ...workspaceRoots])];
 	const reachableNames = new Set<string>();
-	const seenEntries = new Set<{ names: string[]; dependencies: string[] }>();
+	const seenEntries = new Set<YarnLockEntry>();
 	while (queue.length) {
 		const name = queue.shift()!;
 		const matches = byName.get(name);
