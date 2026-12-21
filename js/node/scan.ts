@@ -1743,8 +1743,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	if (!pythonMetadata && !pyFiles.length) return;
 	const rootPyFiles = pyFiles.filter((file) => path.dirname(file) === root).length;
 	const workloadEvidence = pythonMetadata || rootPyFiles > 0;
-	facts.forms.add("python-project");
-	facts.target.runtime ||= "python";
+	facts.forms.add(workloadEvidence ? "python-project" : "python-source");
+	if (workloadEvidence) facts.target.runtime ||= "python";
 	const requirementFiles = files.filter((file) => /^requirements.*\.(?:txt|in)$/.test(path.basename(file)));
 	const runtimeRequirementFiles = requirementFiles.filter((file) => !nonRuntimeRequirementsFile(file));
 	const nonRuntimeRequirementFiles = requirementFiles.filter((file) => nonRuntimeRequirementsFile(file));
@@ -2159,7 +2159,7 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 		put("unkernel", "feasible", "unmodified Node under aarch64 Linux is compatible but pays emulated-CPU cost");
 		put("remote-native", nativeRisk ? "recommended" : "fallback", nativeRisk ? "native dependencies are lowest-risk on a native Linux host" : "remote native remains the heavy/unsupported-workload fallback");
 	}
-	if (facts.forms.has("python-project")) {
+	if (facts.forms.has("python-project") || facts.forms.has("python-source")) {
 		const py = facts.pythonProject!;
 		const nativeRisk = py.nativeDependencies.length > 0 || py.pydanticVersion === "v2";
 		let pyscriptcFit: ScanFit = "fallback";
@@ -2185,7 +2185,10 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 	if (!byRoute.has("host-wasi")) put("host-wasi", facts.wasm?.coreVersion ? "fallback" : "blocked", facts.wasm ? "WASI imports/start evidence were not recognized statically" : "no WASI module or compilable workload evidence");
 	if (!byRoute.has("bolo")) put("bolo", facts.forms.has("node-package") ? "fallback" : "blocked", facts.forms.has("node-package") ? "needs dependency and browser compatibility validation" : "not a Node/JavaScript package");
 	if (!byRoute.has("scriptc")) put("scriptc", facts.forms.has("node-package") ? "feasible" : "blocked", facts.forms.has("node-package") ? "subset coverage must be measured" : "no TypeScript/JavaScript source evidence");
-	if (!byRoute.has("pyscriptc")) put("pyscriptc", facts.forms.has("python-project") ? "fallback" : "blocked", facts.forms.has("python-project") ? "typed subset evidence is weak or absent" : "not a Python project");
+	if (!byRoute.has("pyscriptc")) {
+		const pythonEvidence = facts.forms.has("python-project") || facts.forms.has("python-source");
+		put("pyscriptc", pythonEvidence ? "fallback" : "blocked", pythonEvidence ? "typed subset evidence is weak or absent" : "not a Python project");
+	}
 	if (!byRoute.has("remote-native")) put("remote-native", "fallback", "always available for heavy, unsupported or high-isolation workloads");
 	return ROUTE_ORDER.map((route) => ({ route, ...byRoute.get(route)! }));
 }
