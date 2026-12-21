@@ -1,6 +1,6 @@
 # unkernel upstreaming inventory and draft issues
 
-Date: 2026-12-09; refreshed 2026-12-20 after fork `main` was fast-forwarded to upstream post-#371 `580e63d` and the durable-snapshot chunk stack gained forked-disk overlay storage, compression, CLI fork/restore evidence and overlay-aware GC; live `develop` now also exposes forkable disk snapshots through the CLI.
+Date: 2026-12-09; refreshed 2026-12-20 after fork `main` was fast-forwarded to upstream post-#371 `580e63d` and the durable-snapshot chunk stack gained forked-disk overlay storage, compression, CLI fork/restore evidence and overlay-aware GC; live `develop` now also exposes forkable disk snapshots through the CLI. 2026-12-21 addition: upstream [#406](https://github.com/pithings/unkernel/issues/406) (advanced network analysis at the emulator level) is new external demand for the observability surface this inventory scoped as premature; see section 5. Its HTTP-only network-level ceiling and the syscall-boundary HTTPS alternative are assessed there. No fork implementation is started: the honest version is design research on capture semantics, redaction and per-library TLS boundaries, not a packet sniffer.
 Purpose: fork-only review surface for deciding what to publish upstream. Most items remain unopened upstream; upstream issue #370 was opened as the exact target for fork PR #81.
 
 ## Owner quick review pass
@@ -698,8 +698,8 @@ Status: upstream design issue published as [pithings#404](https://github.com/pit
 
 | Candidate | Recommendation |
 |---|---|
-| Guest process/binary network attribution | Do not open as implemented work. Open only as a design/research issue if maintainers want kernel/netstack attribution semantics; otherwise it invites false security claims |
-| GraphQL/MCP/JSON-RPC/WebSocket protocol-aware L7 | Do not open yet beyond documenting demand. Needs body buffering/reassembly, conformance corpora, upgrade semantics, and redaction design |
+| Guest process/binary network attribution | Demand is now validated externally by upstream [#406](https://github.com/pithings/unkernel/issues/406) (2026-12-21, emulator-level network analysis: URI, protocol version, timestamps, resolved IPs, headers, bodies). Still do not open as implemented work. Network-level capture only sees plaintext HTTP because the guest terminates TLS inside the emulated CPU; the honest HTTPS answer is syscall/emulator-boundary capture before encryption, which is a genuine architectural differentiator over hardware VMs but is ABI/library-fragile (OpenSSL/rustls/statically-linked Go). Open only as design/research collaboration on #406 if maintainers want kernel/netstack attribution semantics; otherwise it invites false security claims |
+| GraphQL/MCP/JSON-RPC/WebSocket protocol-aware L7 | Do not open yet beyond documenting demand, though upstream [#406](https://github.com/pithings/unkernel/issues/406) now confirms the observability demand exists. Needs body buffering/reassembly, conformance corpora, upgrade semantics, and redaction design |
 | Native x86-64 frontend | Do not prioritize; XXL multi-year ISA maintenance commitment. Revisit only with measured demand |
 | Generic GPU/vector offload | Not worth upstreaming as a general promise; only explicit accelerator APIs/libraries make sense |
 | Per-process CRIU-like checkpointing | Defer. Whole-machine snapshots plus explicit continuation boundaries are the feasible near-term model |
