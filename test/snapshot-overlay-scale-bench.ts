@@ -43,7 +43,6 @@ function overlayFor(mib: number): Map<number, Uint8Array> {
 
 function fixture(overlay: Map<number, Uint8Array>): KernelSnapshot {
 	const memory = new Uint8Array(65536);
-	memory[0] = 1;
 	return {
 		version: 1,
 		fingerprint: "overlay-scale-bench",
