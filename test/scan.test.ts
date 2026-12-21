@@ -1562,6 +1562,37 @@ test("pyproject dependency arrays and existing scriptc evidence are recognized",
 	}
 });
 
+test("nested typed Python in a Node workspace is not runtime pyscriptc evidence without project metadata", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "node-workspace", private: true }));
+		mkdirSync(path.join(dir, "tools"), { recursive: true });
+		writeFileSync(path.join(dir, "tools", "build.py"), "def render(name: str) -> str:\n    return name\n");
+		const report = await scanWorkload(dir);
+		assert.ok(report.input.forms.includes("python-project"));
+		assert.equal(route(report, "pyscriptc").fit, "fallback");
+		assert.match(route(report, "pyscriptc").reasons.join(" "), /scan the Python service directory directly/);
+		const evidence = report.diagnostics.find((item) => item.code === "UKSCAN201");
+		assert.match(evidence?.message ?? "", /without project metadata or a root entrypoint/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("root typed Python entrypoints remain pyscriptc workload evidence", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "hybrid-workspace", private: true }));
+		writeFileSync(path.join(dir, "worker.py"), "def render(name: str) -> str:\n    return name\n");
+		const report = await scanWorkload(dir);
+		assert.equal(route(report, "pyscriptc").fit, "feasible");
+		const evidence = report.diagnostics.find((item) => item.code === "UKSCAN201");
+		assert.match(evidence?.message ?? "", /with project metadata or a root entrypoint/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("unrecognized input is honest rather than routed as compatible", async () => {
 	const dir = tempdir();
 	try {

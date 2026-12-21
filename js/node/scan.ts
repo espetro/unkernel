@@ -81,6 +81,7 @@ interface Facts {
 	};
 	pythonProject?: {
 		typedEvidence: boolean;
+		workloadEvidence: boolean;
 		fastapi: boolean;
 		pydantic: boolean;
 		pydanticVersion: "v1" | "v2" | "unknown";
@@ -1738,7 +1739,10 @@ function nonRuntimeRequirementsFile(file: string): boolean {
 async function scanPythonProject(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pyproject = path.join(root, "pyproject.toml");
 	const pythonMetadata = files.some((file) => file === pyproject || /^requirements.*\.(?:txt|in)$/.test(path.basename(file)) || ["uv.lock", "poetry.lock", "pdm.lock"].includes(path.basename(file)));
-	if (!pythonMetadata && !files.some((f) => f.endsWith(".py"))) return;
+	const pyFiles = files.filter((f) => f.endsWith(".py"));
+	if (!pythonMetadata && !pyFiles.length) return;
+	const rootPyFiles = pyFiles.filter((file) => path.dirname(file) === root).length;
+	const workloadEvidence = pythonMetadata || rootPyFiles > 0;
 	facts.forms.add("python-project");
 	facts.target.runtime ||= "python";
 	const requirementFiles = files.filter((file) => /^requirements.*\.(?:txt|in)$/.test(path.basename(file)));
@@ -1753,7 +1757,6 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const pythonLockEvidence = uvEvidence ?? await poetryLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pdmLockfileNativeEvidence(root, files, facts, maxBytes);
 	const lockfileNative = pythonLockEvidence ? pythonLockEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes, ["uv.lock", "poetry.lock", "pdm.lock"], NATIVE_PYTHON_DEPS);
 	for (const name of lockfileNative) deps.add(name);
-	const pyFiles = files.filter((f) => f.endsWith(".py"));
 	let annotatedLines = 0;
 	let importsFastapi = false, importsPydantic = false, networkEvidence = false;
 	let fastapiStaticRoutes = false, pydanticStaticModels = false;
@@ -1795,8 +1798,8 @@ async function scanPythonProject(root: string, files: string[], facts: Facts, ma
 	const nativeDependencies = [...new Set([...directNativeDependencies, ...transitiveNativeDependencies])].sort();
 	const fastapiFeatureList = [...fastapiFeatures].sort();
 	const pydanticFeatureList = [...pydanticFeatures].sort();
-	facts.pythonProject = { typedEvidence: annotatedLines > 0, fastapi, pydantic, pydanticVersion, fastapiFeatures: fastapiFeatureList, pydanticFeatures: pydanticFeatureList, fastapiStaticRoutes, pydanticStaticModels, nativeDependencies, lockfileNativeUnreachedDependencies: unreachedNativeDependencies };
-	diag(facts, "UKSCAN201", "info", "python", "Python project detected");
+	facts.pythonProject = { typedEvidence: annotatedLines > 0, workloadEvidence, fastapi, pydantic, pydanticVersion, fastapiFeatures: fastapiFeatureList, pydanticFeatures: pydanticFeatureList, fastapiStaticRoutes, pydanticStaticModels, nativeDependencies, lockfileNativeUnreachedDependencies: unreachedNativeDependencies };
+	diag(facts, "UKSCAN201", "info", "python", `Python source evidence detected: ${pyFiles.length} file${pyFiles.length === 1 ? "" : "s"}, ${workloadEvidence ? "with project metadata or a root entrypoint" : "without project metadata or a root entrypoint"}`);
 	if (facts.pythonProject.typedEvidence) diag(facts, "UKSCAN203", "info", "python", "type-annotation evidence found; pyscriptc migration can be evaluated on a narrowed typed core");
 	if (fastapi || pydantic) {
 		const versionHint = pydanticVersion === "v2" ? "pydantic v2 uses native pydantic-core" : pydanticVersion === "v1" ? "even pydantic v1 remains dynamic Python" : "resolve the exact versions first; pydantic v2 uses native pydantic-core";
@@ -2167,9 +2170,11 @@ function buildRoutes(facts: Facts): ScanRouteAssessment[] {
 			pyscriptcReason = `FastAPI/Pydantic imply ${pydanticBoundary}; compile a narrow typed core rather than the framework wholesale${migrationEvidence}`;
 		} else if (nativeRisk) {
 			pyscriptcReason = "native compiled dependencies block direct compilation";
-		} else if (py.typedEvidence) {
+		} else if (py.typedEvidence && py.workloadEvidence) {
 			pyscriptcFit = "feasible";
 			pyscriptcReason = "typed Python evidence exists";
+		} else if (py.typedEvidence) {
+			pyscriptcReason = "typed Python evidence has no project metadata or root entrypoint; scan the Python service directory directly before treating it as runtime workload evidence";
 		}
 		put("pyscriptc", pyscriptcFit, pyscriptcReason);
 		put("unkernel", "feasible", "unmodified aarch64 Linux CPython preserves framework behavior but pays emulated-CPU cost");
