@@ -455,6 +455,41 @@ snapshots:
 	}
 });
 
+test("bun lockfiles separate runtime transitive native evidence from audit-only packages", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "latest" } }));
+		writeFileSync(path.join(dir, "bun.lock"), `{
+  "lockfileVersion": 3,
+  "workspaces": {
+    "": {
+      "name": "app",
+      "dependencies": {
+        "leftpad": "latest",
+      },
+    },
+  },
+  "packages": {
+    "leftpad": ["leftpad@1.0.0", "", { "dependencies": { "sharp": "0.34.5" } }, "sha512-x"],
+    "sharp": ["sharp@0.34.5", "", {}, "sha512-y"],
+    "canvas": ["canvas@3.0.0", "", {}, "sha512-c"],
+    "@grpc/grpc-js": ["@grpc/grpc-js@1.13.0", "", {}, "sha512-z"],
+  },
+}
+`);
+		const report = await scanWorkload(dir);
+		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
+		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
+		assert.match(diagnostic.message, /sharp/);
+		assert.doesNotMatch(diagnostic.message, /canvas|grpc/);
+		const audit = report.diagnostics.find((item) => item.code === "UKSCAN112");
+		assert.ok(audit, JSON.stringify(report.diagnostics));
+		assert.match(audit.message, /canvas/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("scoped platform packages are native evidence without flagging wasm bindings", async () => {
 	const dir = tempdir();
 	try {

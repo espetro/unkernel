@@ -440,7 +440,7 @@ interface WalkResult {
 	truncated: boolean;
 }
 
-const ROOT_SCAN_METADATA_FILE = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|\.yarnrc\.yml|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|requirements.*\.(?:txt|in)|Dockerfile|Containerfile|tsconfig\.json|scriptc\.config\.ts)$/;
+const ROOT_SCAN_METADATA_FILE = /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lock|\.yarnrc\.yml|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|requirements.*\.(?:txt|in)|Dockerfile|Containerfile|tsconfig\.json|scriptc\.config\.ts)$/;
 
 async function walk(root: string, maxFiles: number): Promise<WalkResult> {
 	const files: string[] = [];
@@ -530,7 +530,7 @@ async function lockfileNativeDependencies(root: string, files: string[], facts: 
 }
 
 interface LockfileReachabilityEvidence {
-	manager: "npm" | "pnpm" | "yarn";
+	manager: "npm" | "pnpm" | "yarn" | "bun";
 	present: string[];
 	reachable: string[];
 	unreached: string[];
@@ -989,6 +989,145 @@ async function yarnLockfileNativeEvidence(root: string, files: string[], facts: 
 	return yarnLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS, rootDependencies);
 }
 
+function stripJsonc(text: string): string {
+	const outParts: string[] = [];
+	let quote = "";
+	let escaped = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		const next = text[i + 1];
+		if (quote) {
+			outParts.push(ch);
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === quote) quote = "";
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			outParts.push(ch);
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < text.length && text[i] !== "\n") i++;
+			outParts.push("\n");
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+			i++;
+			continue;
+		}
+		outParts.push(ch);
+	}
+	const out = outParts.join("");
+	const compactParts: string[] = [];
+	quote = "";
+	escaped = false;
+	for (let i = 0; i < out.length; i++) {
+		const ch = out[i]!;
+		if (quote) {
+			compactParts.push(ch);
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === quote) quote = "";
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			compactParts.push(ch);
+			continue;
+		}
+		if (ch === ",") {
+			let lookahead = i + 1;
+			while (/\s/.test(out[lookahead] ?? "")) lookahead++;
+			if (out[lookahead] === "}" || out[lookahead] === "]") continue;
+		}
+		compactParts.push(ch);
+	}
+	return compactParts.join("");
+}
+
+function splitBunPackageSpec(spec: string): { name: string; version: string } | undefined {
+	const at = spec.lastIndexOf("@");
+	if (at <= 0) return undefined;
+	return { name: spec.slice(0, at), version: spec.slice(at + 1) };
+}
+
+function bunDependencyEntries(meta: Record<string, unknown>): Array<{ name: string; required: boolean }> {
+	const out = new Map<string, boolean>();
+	for (const name of Object.keys(recordValue(meta.dependencies))) out.set(name, true);
+	for (const key of ["optionalDependencies", "peerDependencies"]) {
+		for (const name of Object.keys(recordValue(meta[key]))) if (!out.has(name)) out.set(name, false);
+	}
+	return [...out.entries()].map(([name, required]) => ({ name, required }));
+}
+
+/**
+ * Small Bun v1 JSONC lock reader for scanner evidence. Like the Yarn reader,
+ * versions are deliberately collapsed conservatively: nested variants all count
+ * as possible dependency edges rather than reimplementing Bun's resolver.
+ * Missing required edges make the evidence imprecise and return undefined so
+ * the caller keeps exact-token fallback.
+ */
+function bunLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>, rootDependencies: readonly string[]): LockfileReachabilityEvidence | undefined {
+	let lock: Record<string, unknown>;
+	try {
+		lock = JSON.parse(stripJsonc(text)) as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+	if (!rootDependencies.length) return undefined;
+	const packages = recordValue(lock.packages);
+	const byName = new Map<string, Array<{ dependencies: Array<{ name: string; required: boolean }> }>>();
+	const present = new Set<string>();
+	for (const value of Object.values(packages)) {
+		if (!Array.isArray(value) || typeof value[0] !== "string") continue;
+		const split = splitBunPackageSpec(value[0]);
+		if (!split) continue;
+		const meta = recordValue(value[2]);
+		const entry = { dependencies: bunDependencyEntries(meta) };
+		const entries = byName.get(split.name) ?? [];
+		entries.push(entry);
+		byName.set(split.name, entries);
+		if (isNativeNodePackage(split.name, nativeNames)) present.add(split.name);
+	}
+	if (!byName.size) return undefined;
+	let precisionFailure = false;
+	const queue = [...rootDependencies];
+	const reachableNames = new Set<string>();
+	while (queue.length) {
+		const name = queue.shift()!;
+		if (reachableNames.has(name)) continue;
+		const variants = byName.get(name);
+		if (!variants?.length) {
+			precisionFailure = true;
+			continue;
+		}
+		reachableNames.add(name);
+		for (const variant of variants) {
+			for (const dep of variant.dependencies) {
+				if (byName.has(dep.name)) {
+					if (!reachableNames.has(dep.name)) queue.push(dep.name);
+				} else if (dep.required) precisionFailure = true;
+			}
+		}
+	}
+	if (precisionFailure) return undefined;
+	const reachable = [...present].filter((name) => reachableNames.has(name)).sort();
+	const unreached = [...present].filter((name) => !reachableNames.has(name)).sort();
+	return { manager: "bun", present: [...present].sort(), reachable, unreached };
+}
+
+async function bunLockfileNativeEvidence(root: string, files: string[], facts: Facts, maxBytes: number, rootDependencies: readonly string[]): Promise<LockfileReachabilityEvidence | undefined> {
+	const file = path.join(root, "bun.lock");
+	if (!files.includes(file)) return undefined;
+	const data = await readLimited(file, facts, maxBytes);
+	if (!data) return undefined;
+	return bunLockNativeEvidence(data.toString("utf8"), NATIVE_NODE_DEPS, rootDependencies);
+}
+
 async function scanNodePackage(root: string, files: string[], facts: Facts, maxBytes: number): Promise<void> {
 	const pkgPath = path.join(root, "package.json");
 	if (!files.includes(pkgPath)) return;
@@ -1008,9 +1147,9 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	const allDeps = depsOf(pkg);
 	const nativeDependencies = Object.keys(runtimeDeps).filter((name) => isNativeNodePackage(name));
 	const buildNativeDependencies = Object.keys(allDeps).filter((name) => !Object.prototype.hasOwnProperty.call(runtimeDeps, name) && (isNativeNodePackage(name)));
-	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
+	const structuredEvidence = await npmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await pnpmLockfileNativeEvidence(root, files, facts, maxBytes) ?? await yarnLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]) ?? await bunLockfileNativeEvidence(root, files, facts, maxBytes, [...Object.keys(recordValue(pkg.dependencies)), ...Object.keys(recordValue(pkg.optionalDependencies))]);
 	const lockfileNative = structuredEvidence ? structuredEvidence.reachable : await lockfileNativeDependencies(root, files, facts, maxBytes,
-		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"], NATIVE_NODE_DEPS);
+		["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"], NATIVE_NODE_DEPS);
 	const transitiveNativeDependencies = lockfileNative.filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const unreachedNativeDependencies = (structuredEvidence?.unreached ?? []).filter((name) => !Object.prototype.hasOwnProperty.call(allDeps, name));
 	const scripts = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? pkg.scripts as Record<string, unknown> : {};
