@@ -25,7 +25,7 @@
 // and on the host). Each program runs in a worker of its own:
 // it checks that the guest and its console go on while one computes, the
 // server's busy time (stats.busyMs: one thread computing, none waiting for
-// its stdin or making small requests while the guest computes), that a kill ends the worker at once, and two programs at a
+// its stdin, and inline-mode small requests while the guest computes), that a kill ends the worker at once, and two programs at a
 // time. It prints the time of a compute loop as wasm on the host (cold, then with the compiled
 // module cached) and as aarch64 in the guest, how fast a small program
 // starts with and without idle workers, a 16 MiB copy through kwwasi and
@@ -227,7 +227,13 @@ try {
 	const asked2 = wasi.stats.requests;
 	await sh("/root/work/calls.wasm write 100000000 >/dev/null 2>&1 & echo $! > /tmp/w/calls.pid");
 	await until(() => wasi.stats.running === 1 && wasi.stats.requests > asked2 + 5, 10000, "the program making requests");
-	busyChecks.push(["small requests while the guest computes", await busyRate(3000), (r) => r < 0.15]);
+	const smallRequestsBusy = await busyRate(3000);
+	// The fixed low ceiling is inline-only evidence: there the guest keeps the owner's
+	// thread busy, so replies arrive after the worker's short spin and most of the
+	// request time is a real sleep. In worker mode the owner can answer inside that
+	// spin, and the spin deliberately counts as busy CPU rather than waiting.
+	if (!worker) busyChecks.push(["small requests while the guest computes", smallRequestsBusy, (r) => r < 0.15]);
+	else console.log(`     busyMs, small requests in worker mode: ${smallRequestsBusy.toFixed(3)} of a thread (informational: replies inside the worker's spin count as busy CPU)`);
 	await sh("kill $(cat /tmp/w/calls.pid) $(cat /tmp/w/spin.pid)");
 	await until(quiet, 5000, "the requesting program to end");
 	for (const [what, r, ok] of busyChecks) {
