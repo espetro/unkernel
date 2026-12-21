@@ -741,6 +741,66 @@ test("berry workspace packages are runtime roots without root package dependenci
 	}
 });
 
+test("yarn v1 workspace package dependencies are runtime roots", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], dependencies: { app: "*" } }));
+		mkdirSync(path.join(dir, "packages", "app"), { recursive: true });
+		writeFileSync(path.join(dir, "packages", "app", "package.json"), JSON.stringify({ name: "app", dependencies: { leftpad: "^1.0.0" }, devDependencies: { esbuild: "latest" } }));
+		writeFileSync(path.join(dir, "yarn.lock"), `# yarn lockfile v1
+
+leftpad@^1.0.0:
+  version "1.0.0"
+  dependencies:
+    sharp "^0.33.0"
+
+sharp@^0.33.0:
+  version "0.33.0"
+
+canvas@^3.0.0:
+  version "3.0.0"
+
+esbuild@latest:
+  version "0.25.0"
+`);
+		const result = await scanWorkload(dir);
+		assert.ok(codes(result).includes("UKSCAN109"), JSON.stringify(result.diagnostics));
+		assert.ok(codes(result).includes("UKSCAN112"), JSON.stringify(result.diagnostics));
+		const audit = result.diagnostics.find((diagnostic) => diagnostic.code === "UKSCAN112");
+		assert.ok(audit?.message.includes("canvas"), JSON.stringify(result.diagnostics));
+		assert.ok(!audit?.message.includes("sharp"), JSON.stringify(result.diagnostics));
+		assert.equal(route(result, "remote-native").fit, "recommended");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("yarn v1 workspace links traverse workspace package dependencies", async () => {
+	const dir = tempdir();
+	try {
+		writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: { packages: ["packages/*"] } }));
+		mkdirSync(path.join(dir, "packages", "app"), { recursive: true });
+		mkdirSync(path.join(dir, "packages", "localpkg"), { recursive: true });
+		writeFileSync(path.join(dir, "packages", "app", "package.json"), JSON.stringify({ name: "app", dependencies: { localpkg: "*" } }));
+		writeFileSync(path.join(dir, "packages", "localpkg", "package.json"), JSON.stringify({ name: "localpkg", dependencies: { leftpad: "^1.0.0" } }));
+		writeFileSync(path.join(dir, "yarn.lock"), `# yarn lockfile v1
+
+leftpad@^1.0.0:
+  version "1.0.0"
+  dependencies:
+    sharp "^0.33.0"
+
+sharp@^0.33.0:
+  version "0.33.0"
+`);
+		const result = await scanWorkload(dir);
+		assert.ok(codes(result).includes("UKSCAN109"), JSON.stringify(result.diagnostics));
+		assert.ok(!codes(result).includes("UKSCAN112"), JSON.stringify(result.diagnostics));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("pnpm workspace importers are runtime roots without root package dependencies", async () => {
 	const dir = tempdir();
 	try {
