@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PassThrough } from "node:stream";
+import { spawnSync } from "node:child_process";
 import { UnkernelMcpServer, serveMcpStdio, type McpKernel } from "../js/node/mcp.ts";
+import { unkernelMcpSkill } from "../js/node/mcp-skill.ts";
 
 class FakeKernel implements McpKernel {
 	cmdline = "console=hvc0 rdinit=/init";
@@ -113,6 +115,27 @@ async function call(client: Client, id: number, name: string, args: Record<strin
 	assert.equal(res.id, id);
 	return (res.result ?? res.error) as Record<string, unknown>;
 }
+
+test("the packaged agent skill is self-configuring and boundary-explicit", () => {
+	assert.match(unkernelMcpSkill, /^---\nname: unkernel\n/);
+	assert.match(unkernelMcpSkill, /description: Run Linux shell commands/);
+	assert.match(unkernelMcpSkill, /mcp:\n  unkernel:\n    command: npx/);
+	assert.match(unkernelMcpSkill, /args: \["-y", "-p", "unkernel", "unkernel-mcp", "--distro", "alpine"\]/);
+	assert.match(unkernelMcpSkill, /unkernel_vm_status/);
+	assert.match(unkernelMcpSkill, /unkernel_reset_vm/);
+	assert.match(unkernelMcpSkill, /unkernel_run_command/);
+	assert.match(unkernelMcpSkill, /exitCode/);
+	assert.match(unkernelMcpSkill, /never paste secrets/i);
+	assert.match(unkernelMcpSkill, /without a guest network interface or host mounts/);
+	assert.match(unkernelMcpSkill, /do not substitute host shell execution/);
+});
+
+test("the CLI prints the installable agent skill", () => {
+	const result = spawnSync(process.execPath, ["js/mcp-cli.ts", "--print-skill"], { encoding: "utf8" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stdout, unkernelMcpSkill);
+	assert.equal(result.stderr, "");
+});
 
 test("initialize negotiates the protocol and lists the unkernel tools", async () => {
 	const { client } = harness();
