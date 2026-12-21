@@ -23,6 +23,7 @@ export interface ScanDiagnostic {
 	message: string;
 	hint?: string;
 	path?: string;
+	relatedPackages?: string[];
 }
 
 export interface ScanRouteAssessment {
@@ -172,10 +173,11 @@ const MACHINE_NAMES: Record<number, string> = {
 	243: "riscv64",
 };
 
-function diag(facts: Facts, code: string, severity: ScanSeverity, area: ScanDiagnostic["area"], message: string, hint?: string, file?: string): void {
+function diag(facts: Facts, code: string, severity: ScanSeverity, area: ScanDiagnostic["area"], message: string, hint?: string, file?: string, relatedPackages?: readonly string[]): void {
 	const d: ScanDiagnostic = { code, severity, area, message };
 	if (hint) d.hint = hint;
 	if (file) d.path = file;
+	if (relatedPackages?.length) d.relatedPackages = [...relatedPackages];
 	facts.diagnostics.push(d);
 }
 
@@ -1347,9 +1349,9 @@ async function scanNodePackage(root: string, files: string[], facts: Facts, maxB
 	if (buildNativeDependencies.length) diag(facts, "UKSCAN106", "info", "node", `native build-time dependency evidence: ${buildNativeDependencies.join(", ")}`, "this is not a runtime compatibility blocker by itself, but install/build policy must audit it");
 	if (transitiveNativeDependencies.length) {
 		const hint = structuredEvidence ? `the ${structuredEvidence.manager} lock dependency-edge approximation marks this as reachable from runtime dependencies; verify native builds or replacements before choosing a browser/compiled lane` : "lockfile text is scanned conservatively without full package-manager semantics; verify whether the package is reachable from runtime dependencies";
-		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${formatNativeNodeEvidence(transitiveNativeDependencies)}`, hint);
+		diag(facts, "UKSCAN109", "warning", "node", `lockfile transitive native dependency evidence: ${formatNativeNodeEvidence(transitiveNativeDependencies)}`, hint, undefined, transitiveNativeDependencies);
 	}
-	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${formatNativeNodeEvidence(unreachedNativeDependencies)}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself");
+	if (unreachedNativeDependencies.length) diag(facts, "UKSCAN112", "info", "node", `lockfile native packages not reachable from runtime dependencies: ${formatNativeNodeEvidence(unreachedNativeDependencies)}`, "structured lockfile evidence keeps this as audit/build-policy evidence rather than demoting runtime fit by itself", undefined, unreachedNativeDependencies);
 	if (lifecycleScripts.length) diag(facts, "UKSCAN103", "warning", "node", `install lifecycle scripts present: ${lifecycleScripts.join(", ")}`, "audit scripts before sandboxing; they often hide native downloads or host assumptions");
 	if (facts.nodePackage.typeScript) diag(facts, "UKSCAN104", "info", "node", "TypeScript source is present, so scriptc compilation can be evaluated");
 	if (missingDeclaredEntrypoint) diag(facts, "UKSCAN110", "warning", "node", `declared package entrypoint is missing while TypeScript source is present: ${missingDeclaredEntrypoint}`, "prebuild the package or treat direct source execution as an explicit migration adaptation, not as unmodified application evidence");
