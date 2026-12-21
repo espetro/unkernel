@@ -52,6 +52,19 @@ Owner review helper: when ready, open these one at a time rather than as a batch
 4. [PR #15 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-mcp-server?expand=1), then [PR #86 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797480537-mcp-checkpoints?expand=1) only after the PR #15 core lands or maintainers explicitly want the combined diff
 5. [PR #81 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796946198-alpine-reproducible?expand=1)
 
+Small follow-up compare links, still one at a time after the first wave:
+
+- [PR #74 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796830226-shim-download-retries?expand=1)
+- [PR #84 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797479251-worker-udp-filter?expand=1)
+- [PR #88 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797483457-k3s-network-policy?expand=1)
+- [PR #89 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797563000-kwnet-mtu-features?expand=1)
+- [PR #90 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797488686-snapshot-random-reseed?expand=1)
+- [PR #93 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1798890000-firefox-fetch-body?expand=1)
+- [PR #95 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1798892000-guest-fetch-headers?expand=1)
+- [PR #96 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1798893000-vsock-oom-nowait?expand=1)
+- [PR #105 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1797765536-vsock-service-snapshots?expand=1)
+- [PR #116 upstream compare](https://github.com/pithings/unkernel/compare/main...espetro:devin/1796705778-wasi-worker-busy-smoke?expand=1)
+
 [PR #80 — browser timezone boot parameter](https://github.com/espetro/unkernel/pull/80) is no longer a first-wave candidate because upstream [pithings#330](https://github.com/pithings/unkernel/pull/330) now covers the same issue; hold it as a possible Alpine-zoneinfo follow-up only.
 
 Do not lead with the broad network-policy, storage-generation, or sandbox-placement chains. They are strategically important but large enough that upstream review should start only after the small exact-issue PRs establish trust. Keep exact duplicates/backup branches out of upstream: PR #13 duplicates upstream #289; PR #10 is closed as a backup behind the broader upstream #155; PR #49 is behind upstream #288; PR #30 is behind the stronger approved upstream #52 and should not be submitted; PR #37 is closed as a backup because upstream #52 is clean/approved and the fork branch still depends on closed #30; it may become a complementary streaming-transfer follow-up after upstream #52 lands; PR #25 depends on the upstream #172 export decision; PR #3 overlaps upstream #331; PR #23 overlaps upstream #329; PR #80 overlaps upstream #330. Because upstream previously closed an apparently unattended automated submission, each publication needs explicit human ownership, context, and follow-through rather than batch-opening PRs. A reasonable second wave is the connectivity pair [PR #60](https://github.com/espetro/unkernel/pull/60) (local Wisp server, upstream #24) then [PR #78](https://github.com/espetro/unkernel/pull/78) (Wisp v2 password authentication, upstream #317). Multipart HTTP images should wait for upstream #329 rather than racing it.
