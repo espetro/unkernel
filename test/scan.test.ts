@@ -505,8 +505,9 @@ test("scoped platform packages are native evidence without flagging wasm binding
 		writeFileSync(path.join(dir, "package-lock.json"), JSON.stringify({
 			packages: {
 				"": { dependencies: { leftpad: "latest" } },
-				"node_modules/leftpad": { dependencies: { "@esbuild/linux-arm64": "latest", "@tailwindcss/oxide-linux-arm64-gnu": "latest", "@lightningcss/linux-x64-gnu": "latest", "@rolldown/binding-linux-arm64-musl": "latest" } },
+				"node_modules/leftpad": { dependencies: { "@esbuild/linux-arm64": "latest", "@esbuild/darwin-arm64": "latest", "@tailwindcss/oxide-linux-arm64-gnu": "latest", "@lightningcss/linux-x64-gnu": "latest", "@rolldown/binding-linux-arm64-musl": "latest" } },
 				"node_modules/@esbuild/linux-arm64": {},
+				"node_modules/@esbuild/darwin-arm64": {},
 				"node_modules/@oxc-transform/binding-wasm32-wasi": {},
 				"node_modules/@tailwindcss/oxide-linux-arm64-gnu": {},
 				"node_modules/@lightningcss/linux-x64-gnu": {},
@@ -516,10 +517,10 @@ test("scoped platform packages are native evidence without flagging wasm binding
 		const report = await scanWorkload(dir);
 		const diagnostic = report.diagnostics.find((item) => item.code === "UKSCAN109");
 		assert.ok(diagnostic, JSON.stringify(report.diagnostics));
-		assert.match(diagnostic.message, /@esbuild\/linux-arm64/);
-		assert.match(diagnostic.message, /@tailwindcss\/oxide-linux-arm64-gnu/);
-		assert.match(diagnostic.message, /@lightningcss\/linux-x64-gnu/);
-		assert.match(diagnostic.message, /@rolldown\/binding-linux-arm64-musl/);
+		assert.match(diagnostic.message, /@esbuild\/\* \(2 platform variants\)/);
+		assert.match(diagnostic.message, /@tailwindcss\/oxide-\* \(1 platform variant\)/);
+		assert.match(diagnostic.message, /@lightningcss\/\* \(1 platform variant\)/);
+		assert.match(diagnostic.message, /@rolldown\/binding-\* \(1 platform variant\)/);
 		assert.doesNotMatch(diagnostic.message, /binding-wasm32-wasi/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
