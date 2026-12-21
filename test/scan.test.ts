@@ -521,6 +521,7 @@ test("scoped platform packages are native evidence without flagging wasm binding
 		assert.match(diagnostic.message, /@tailwindcss\/oxide-\* \(1 platform variant\)/);
 		assert.match(diagnostic.message, /@lightningcss\/\* \(1 platform variant\)/);
 		assert.match(diagnostic.message, /@rolldown\/binding-\* \(1 platform variant\)/);
+		assert.deepEqual(diagnostic.relatedPackages, ["@esbuild/linux-arm64", "@esbuild/darwin-arm64", "@tailwindcss/oxide-linux-arm64-gnu", "@lightningcss/linux-x64-gnu", "@rolldown/binding-linux-arm64-musl"].sort());
 		assert.doesNotMatch(diagnostic.message, /binding-wasm32-wasi/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
