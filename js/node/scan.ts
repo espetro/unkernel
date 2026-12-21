@@ -582,8 +582,8 @@ function resolveNpmLockPackage(packages: Record<string, unknown>, fromKey: strin
 /**
  * Runtime-reachability evidence from npm package-lock v2/v3. This is still
  * static lockfile evidence rather than npm's full arborist algorithm: peer
- * edges are included conservatively, root devDependencies are not runtime
- * roots, and missing edges are ignored. A parse failure returns undefined so
+ * edges are included conservatively, root and workspace devDependencies are not
+ * runtime roots, and missing edges are ignored. A parse failure returns undefined so
  * the caller keeps its conservative exact-token fallback.
  */
 function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): LockfileReachabilityEvidence | undefined {
@@ -613,11 +613,18 @@ function npmLockNativeEvidence(text: string, nativeNames: ReadonlySet<string>): 
 	}
 	const present = new Set<string>();
 	for (const name of keyNames.values()) if (isNativeNodePackage(name, nativeNames)) present.add(name);
-	const rootEntry = recordValue(packages[""]);
-	const rootDeps = [...new Set([...Object.keys(recordValue(rootEntry.dependencies)), ...Object.keys(recordValue(rootEntry.optionalDependencies))])];
+	const runtimeRoots: Array<{ key: string; dep: string }> = [];
+	const addRuntimeDeps = (fromKey: string, entry: Record<string, unknown>): void => {
+		for (const dep of [...new Set([...Object.keys(recordValue(entry.dependencies)), ...Object.keys(recordValue(entry.optionalDependencies))])]) runtimeRoots.push({ key: fromKey, dep });
+	};
+	addRuntimeDeps("", recordValue(packages[""]));
+	for (const key of Object.keys(packages)) {
+		if (!key || key.includes("node_modules/") || key.startsWith("../") || path.posix.isAbsolute(key)) continue;
+		addRuntimeDeps(key, recordValue(packages[key]));
+	}
 	const queue: string[] = [];
-	for (const dep of rootDeps) {
-		const key = resolveNpmLockPackage(packages, "", dep);
+	for (const root of runtimeRoots) {
+		const key = resolveNpmLockPackage(packages, root.key, root.dep);
 		if (key) queue.push(key);
 	}
 	const reachableNames = new Set<string>();
