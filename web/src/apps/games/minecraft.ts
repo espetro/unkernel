@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Minecraft: Mojang's Minecraft: Java Edition through portablemc (a
-// command-line launcher, 4.x from PyPI with pipx), on X in the Display window
+// command-line launcher, 4.x from PyPI with uv), on X in the Display window
 // (xkms.ts; Debian). Not a Wayland window: the GLFW that LWJGL bundles is
 // X11 only, and the page's Xwayland (xwl.ts) has no GPU GL. Version 1.16.5 by default: the
 // last that runs on OpenGL 2 (1.17 and later ask for a 3.2 core profile,
@@ -37,11 +37,14 @@ const MC_SH = `#!/bin/sh
 # Start Minecraft with portablemc: aarch64 LWJGL natives (--lwjgl), the
 # system's Java, X's screen size (KW_X_SIZE, from x.sh).
 set -e
-# The venv's own entry point, not pipx's link in ~/.local/bin: an install cut
-# short leaves the venv without either, which a plain pipx install then
-# refuses to touch ("already seems to be installed"), hence --force.
-PMC="\${PIPX_HOME:-$HOME/.local/share/pipx}/venvs/portablemc/bin/portablemc"
-[ -x "$PMC" ] || pipx install --force "portablemc<5"   # 4.x: the CLI this script speaks
+# The tool environment's own entry point, not uv's link in ~/.local/bin: an
+# install cut short leaves the environment without either, which a plain
+# uv tool install then refuses to touch, hence --force. uv is the first-use
+# shim (a static Rust binary, much faster than pip on the emulated CPU) and
+# builds the environment on the system's python3 rather than downloading a
+# managed Python of its own.
+PMC="\${UV_TOOL_DIR:-$HOME/.local/share/uv/tools}/portablemc/bin/portablemc"
+[ -x "$PMC" ] || uv tool install --force "portablemc<5"   # 4.x: the CLI this script speaks
 JAVA=$(readlink -f "$(command -v java)")
 set -- --jvm "$JAVA" --jvm-args="-Xmx\${MC_MEM:-1G} -Xms512M" --lwjgl 3.3.1 \\
 	\${KW_X_SIZE:+--resolution "$KW_X_SIZE"} "$@"
@@ -57,7 +60,7 @@ export default {
 	icon: { svg: '<path d="M12 2 21 7l-9 5-9-5Z"/><path opacity=".75" d="M3 7l9 5v10l-9-5Z"/><path opacity=".5" d="M21 7v10l-9 5V12Z"/>' },
 	colors: ["#65a30d", "#422006"],
 	needs: { display: true, net: true },
-	packages: { debian: ["openjdk-21-jre", "pipx", ...X_KMS_PACKAGES] },
+	packages: { debian: ["openjdk-21-jre", "python3", ...X_KMS_PACKAGES] },
 	files: {
 		README,
 		"x.sh": { content: X_KMS_SH, mode: 0o755 },
