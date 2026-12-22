@@ -23,7 +23,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | Step | Output |
 | --- | --- |
 | `toolchain` | `wasm-ld` from LLVM 22.1.8 with `patches/llvm/` (clang 22 comes from the system; .agents/toolchain.md) |
-| `binaryen` | Binaryen 133 in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
+| `binaryen` | Binaryen 134.a in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
 | `kernel` | the UP kernel `vendor/build/kernel/vmlinux` (wasm64) with kwemu from `zig-out/lib/libkwemu.a`, then `lower` and the bundle; the quick loop |
 | `smp` | the SMP kernel in `vendor/build/kernel-smp`, then the bundle with its patch |
 | `lower` | `vmlinux32.wasm`, the 32-bit-memory build every host runs |

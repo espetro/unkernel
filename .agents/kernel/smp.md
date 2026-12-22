@@ -503,8 +503,10 @@ mechanisms are the same):
 
 - Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8
   on x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
-  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, and acquire and release, which
-  asm-generic builds from a fence) about 8.9 ns. A fork and its exit take
+  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`)
+  about 8.9 ns. `smp_load_acquire()` and `smp_store_release()` are wasm's own
+  seq_cst load (a plain load on x86-64) and store, and acquire and release
+  RMWs take no fence (asm/barrier.h, asm/atomic.h). A fork and its exit take
   about 4 locked ops per mapped page (folio refcount and mapcount).
 - A wakeup that has to wake a sleeping host thread costs about 12 µs more
   than one on the same CPU when the target is a secondary

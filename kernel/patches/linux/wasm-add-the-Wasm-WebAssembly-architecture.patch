@@ -175,8 +175,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
  arch/wasm/include/asm/asm.h              |   44 +
- arch/wasm/include/asm/atomic.h           |   77 ++
- arch/wasm/include/asm/barrier.h          |   44 +
+ arch/wasm/include/asm/atomic.h           |   86 ++
+ arch/wasm/include/asm/barrier.h          |   78 ++
  arch/wasm/include/asm/cache.h            |   12 +
  arch/wasm/include/asm/cacheflush.h       |   22 +
  arch/wasm/include/asm/cmpxchg.h          |  111 ++
@@ -206,8 +206,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/ptrace.h           |   72 ++
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
- arch/wasm/include/asm/smp.h              |   71 ++
- arch/wasm/include/asm/spinlock.h         |   97 ++
+ arch/wasm/include/asm/smp.h              |   73 ++
+ arch/wasm/include/asm/spinlock.h         |   96 ++
  arch/wasm/include/asm/stacktrace.h       |   16 +
  arch/wasm/include/asm/string.h           |   30 +
  arch/wasm/include/asm/syscall.h          |   95 ++
@@ -261,7 +261,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/time.c                  |  126 +++
  arch/wasm/kernel/traps.c                 |  246 +++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
- arch/wasm/kernel/wait.c                  |  268 +++++
+ arch/wasm/kernel/wait.c                  |  269 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
  arch/wasm/lib/Makefile                   |    4 +
  arch/wasm/lib/delay.c                    |   20 +
@@ -275,7 +275,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  183 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10836 insertions(+)
+ 106 files changed, 10881 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -654,12 +654,13 @@ diff --git a/arch/wasm/include/asm/atomic.h b/arch/wasm/include/asm/atomic.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/atomic.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,86 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_ATOMIC_H
 +#define _ASM_WASM_ATOMIC_H
 +
++#include <linux/compiler.h>
 +#include <asm/cmpxchg.h>
 +#include <asm/rwonce.h>
 +
@@ -699,6 +700,14 @@ new file mode 100644
 +#define arch_atomic_fetch_xor_relaxed(i, v)	__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_RELAXED)
 +#define arch_atomic_xor(i, v)			__atomic_xor_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
 +
++/*
++ * Every Wasm RMW is seq_cst, so also acquire and release: the _acquire and
++ * _release forms made from _relaxed ones (linux/atomic/atomic-arch-fallback.h)
++ * need no fence of their own.
++ */
++#define __atomic_acquire_fence()		barrier()
++#define __atomic_release_fence()		barrier()
++
 +#define ATOMIC64_INIT(i) { (i) }
 +
 +#define arch_atomic64_read(v)			READ_ONCE((v)->counter)
@@ -736,7 +745,7 @@ diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/barrier.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,78 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_BARRIER_H
@@ -751,6 +760,40 @@ new file mode 100644
 +#define __wmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
 +
 +#if defined(CONFIG_SMP) && !defined(__ASSEMBLER__)
++/*
++ * Wasm atomic loads and stores are seq_cst, so they are acquire and release
++ * by themselves (on x86-64 a plain mov and an xchg, on arm64 ldar and stlr),
++ * without the atomic.fence that asm-generic adds.
++ *
++ * smp_mb__before_atomic() and smp_mb__after_atomic() stay asm-generic's full
++ * fences, although a Wasm RMW is seq_cst: that orders it among the atomic
++ * accesses, not the plain ones around it. On x86-64 every RMW is a full
++ * barrier, but on arm64 a compare-and-swap that fails is only an acquire
++ * (__wake_q_add() relies on the barrier then), and without LSE engines emit
++ * ldaxr/stlxr, which lets a later load pass an earlier store. The _acquire
++ * and _release RMWs need no fence (asm/atomic.h).
++ */
++#define __smp_load_acquire(p)						\
++({									\
++	typeof(p) ___p = (p);						\
++	__unqual_scalar_typeof(*___p) ___v;				\
++	compiletime_assert_atomic_type(*___p);				\
++	___v = __atomic_load_n(						\
++		(const volatile __unqual_scalar_typeof(*___p) *)___p,	\
++		__ATOMIC_SEQ_CST);					\
++	(typeof(*___p))___v;						\
++})
++
++#define __smp_store_release(p, v)					\
++do {									\
++	typeof(p) ___p = (p);						\
++	compiletime_assert_atomic_type(*___p);				\
++	__atomic_store_n(						\
++		(volatile __unqual_scalar_typeof(*___p) *)___p,		\
++		(__unqual_scalar_typeof(*___p))(v),			\
++		__ATOMIC_SEQ_CST);					\
++} while (0)
++
 +/*
 + * SMP: a spin until another CPU changes memory (try_to_wake_up() waiting
 + * for a task to leave the other CPU, qrwlock, csd waits) steps through
@@ -2935,7 +2978,7 @@ diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/smp.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_SMP_H
@@ -2969,8 +3012,10 @@ new file mode 100644
 +extern int kw_csd_sleepers;
 +static inline void arch_csd_unlocked(unsigned int *flags)
 +{
-+	/* The release store is plain: order it before the read (Dekker with kw_csd_lock_wait()). */
-+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++	/*
++	 * Dekker with kw_csd_lock_wait(): smp_store_release() is a seq_cst
++	 * store (asm/barrier.h), which this seq_cst load cannot pass.
++	 */
 +	if (unlikely(__atomic_load_n(&kw_csd_sleepers, __ATOMIC_SEQ_CST)))
 +		kw_csd_kick(flags);
 +}
@@ -3011,7 +3056,7 @@ diff --git a/arch/wasm/include/asm/spinlock.h b/arch/wasm/include/asm/spinlock.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/spinlock.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,96 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_SPINLOCK_H
@@ -3022,9 +3067,8 @@ new file mode 100644
 + * is a host thread that the host may deschedule at any moment, so a waiter
 + * spins only for a while (kw_spin_us=) and then blocks its thread until
 + * the unlock kicks it or a short timeout passes. The unlock is one atomic
-+ * 16-bit add on the owner half (a full barrier, cheaper than the fence plus
-+ * store of smp_store_release()), which also orders it before the read of
-+ * kw_lock_sleepers.
++ * 16-bit add on the owner half (as cheap as smp_store_release() on x86-64),
++ * which also orders it before the read of kw_lock_sleepers.
 + *
 + * A ticket waiter whose thread the host has descheduled holds up every
 + * waiter behind it, even once the lock is free. So by default
@@ -9898,7 +9942,7 @@ diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/wait.c
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,269 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: how a CPU waits for another. A guest CPU is a host thread that the
@@ -9953,13 +9997,14 @@ new file mode 100644
 +
 +/*
 + * Blocked waiters, for the kicks. arch_spin_unlock() and csd_unlock() read
-+ * the count after their release (ordered by an atomic RMW or a fence), and
-+ * then the per-CPU keys; a waiter publishes its key and the count before
-+ * it reads the lock word again. Either the waiter sees the release or the
-+ * releaser sees the waiter and sets KW_IPI_KICK in its word, which ends or
-+ * forestalls the block (memory.atomic.wait32 compares the word first). A
-+ * CPU publishes one key at a time: nothing between the publication and
-+ * its withdrawal takes an interrupt.
++ * the count after their release (an atomic RMW or a seq_cst store, which
++ * the seq_cst read cannot pass), and then the per-CPU keys; a waiter
++ * publishes its key and the count before it reads the lock word again.
++ * Either the waiter sees the release or the releaser sees the waiter and
++ * sets KW_IPI_KICK in its word, which ends or forestalls the block
++ * (memory.atomic.wait32 compares the word first). A CPU publishes one key
++ * at a time: nothing between the publication and its withdrawal takes an
++ * interrupt.
 + */
 +int kw_lock_sleepers;
 +EXPORT_SYMBOL(kw_lock_sleepers);

@@ -119,9 +119,9 @@ LINUX_BASE=5c986616994475d0e5f56f22dfddd2fadcd2c07b
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-BINARYEN_VERSION=133
-BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
+BINARYEN_VERSION=134.a
+BINARYEN_SHA256_x86_64=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+BINARYEN_SHA256_aarch64=9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df
 
 ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
 kout="${KOUT:-$build/kernel}"
@@ -403,15 +403,17 @@ fetch_binaryen() {
 }
 
 find_wasm_opt() {
-	local w
+	local w ver
 	for w in "${WASM_OPT:-}" "$vendor/toolchain/binaryen/bin/wasm-opt" "$(command -v wasm-opt || true)"; do
 		[ -n "$w" ] && [ -x "$w" ] || continue
-		# Older releases cannot lower table64 (call_indirect with an i64 index).
-		if [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
+		# Older releases cannot lower table64, and Binaryen <= 133 drops
+		# atomic.fence in --precompute (-O2), breaking SMP barriers.
+		ver="$("$w" --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p')"
+		if [ "${ver:-0}" -ge 134 ] && [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
 			echo "$w"
 			return
 		fi
-		echo "warning: $w ($("$w" --version 2>/dev/null)) has no --table64-lowering; too old" >&2
+		echo "warning: $w ($("$w" --version 2>/dev/null)) is < 134 or has no --table64-lowering; too old" >&2
 	done
 }
 
