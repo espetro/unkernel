@@ -87,6 +87,14 @@ export interface CreateKernelOptions {
 	 */
 	kernel?: KernelSource;
 	/**
+	 * The cold module of a wasmshake-split kernel (`wasmshake shake
+	 * --on-cold=split`): instantiated once, synchronously, the first time
+	 * execution reaches a function the shake's profile did not cover, and
+	 * shared with every CPU of the machine. Without it such a hit traps the
+	 * kernel. Inline boots only; worker mode rejects it.
+	 */
+	coldKernel?: KernelSource;
+	/**
 	 * Options for the kernel's fetch(), when it is fetched from a URL: only
 	 * `cache`, its HTTP cache mode, so far. Default `cache`: "default" for
 	 * the bundled kernel, whose URL changes with the package's version (or a
@@ -1325,6 +1333,10 @@ interface BootContext {
 export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootContext & { options: T } {
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
+	if (opts.coldKernel !== undefined && (opts as { worker?: boolean }).worker)
+		throw new BootError("boot", "createKernel({ coldKernel }) is inline-only for now: worker mode cannot share the cold module");
+	if (opts.coldKernel !== undefined && (opts.cpus ?? 1) > 1)
+		throw new BootError("boot", "createKernel({ coldKernel }) does not support SMP yet: a secondary CPU's cold trampoline has no host to answer it");
 	swapArgs(opts); // zram and zswap together reject before anything is built
 	smpBringupArgs(opts);
 	const restoring = opts.restore;
@@ -1381,9 +1393,10 @@ export async function bootLocalKernel(
 	const t0 = performance.now();
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
-	const [module, initrdBytes] = await Promise.all([
+	const [module, initrdBytes, coldModule] = await Promise.all([
 		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
+		opts.coldKernel === undefined ? undefined : loadKernelModule(opts.coldKernel, { ...loadOpts, what: "kernel", fetch: kernelFetchOf(opts) }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(module) });
@@ -1456,7 +1469,7 @@ export async function bootLocalKernel(
 	// From here a failure ends the Tailscale node too: before the instance exists through this catch, after it through its exit.
 	try {
 		kernel = new Kernel({
-			module, initrd, cmdline, disks, net,
+			module, initrd, cmdline, disks, net, coldModule,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
