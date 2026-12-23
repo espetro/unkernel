@@ -738,3 +738,16 @@ Hold/backup rather than publish: PR #3 behind upstream #331, PR #13 behind exact
 - workerd production validation: PR #52 supplies the opt-in guard and PR #111 the local workerd harness, but real Cloudflare production deployment/limits remain unvalidated.
 - iPadOS and Android/GPU reproductions: need the affected browsers/devices.
 - x86-64 frontend: open upstream epic, but XXL and not an ROI-oriented near-term fork implementation.
+
+## 2026-12-23 afternoon: upstream v7.4 rebase batch (main -> 12397888)
+
+A large batch landed within hours:
+
+- `12397888` **kernel: rebase onto Linux v7.4** — the whole patch series moved to v7.4; two virtio-gpu damage-clip backports dropped (upstream in 7.4), FUSE readdir one-page flattening kept, new kbuild patch for nm-listed symbols since kallsyms reads ELF itself now.
+- `c9488278` **kernel: split the arch patch into one patch per area** — the monolithic arch patch is now a per-area series. Every fork kernel-patch PR (#88, #96, #97, #98, #106, #118) is structurally invalidated twice over: once by the v7.4 rebase, once by the patch split. None apply as-is; re-exporting any of them means redoing them against the new series layout. Until the fork syncs develop past this batch, they stay valid against the fork's own base.
+- `1cb7fb22` kernel: fix ten bugs found reviewing the patches — worth re-reading when the fork syncs.
+- `fe65886b` kernel: move a woken task to its waker's CPU when that is about to go idle — scheduler hot-path change overlapping the territory of fork #98 (keep fork children off idle CPUs): re-check #98's premise after sync.
+- `6e962907` js: send vm.fetch() bodies in Firefox without Request.body — **upstream shipped the fix fork PR #93 proposed** (different implementation: own-stream capture + arrayBuffer fallback vs #93's method-based detection, same coverage). #93 is superseded: do not merge it after a develop sync without re-reviewing the delta; candidate for closing.
+- `12893ddb` kwemu JIT data-TLB offset fix (#424 merged — the fork inventory already tracked this PR).
+
+Fork consequences: the develop sync is now a major operation (v7.4 rebase + patch-series restructure), not a fast-forward merge. The Binaryen fence fix (fork #118 / upstream a7fd3fa4) is inside this batch's history already.
