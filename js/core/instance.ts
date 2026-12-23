@@ -1335,6 +1335,8 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	if (opts.coldKernel !== undefined && (opts as { worker?: boolean }).worker)
 		throw new BootError("boot", "createKernel({ coldKernel }) is inline-only for now: worker mode cannot share the cold module");
+	if (opts.coldKernel !== undefined && (opts.cpus ?? 1) > 1)
+		throw new BootError("boot", "createKernel({ coldKernel }) does not support SMP yet: a secondary CPU's cold trampoline has no host to answer it");
 	swapArgs(opts); // zram and zswap together reject before anything is built
 	smpBringupArgs(opts);
 	const restoring = opts.restore;
