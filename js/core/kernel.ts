@@ -156,6 +156,13 @@ export interface KernelStats {
 export interface KernelConfig {
 	/** Compiled vmlinux (wasm64) or vmlinux32.wasm (lowered), or a bundle of either. */
 	module: WebAssembly.Module;
+	/**
+	 * The cold module of a wasmshake-split kernel: instantiated once,
+	 * synchronously, on the first call into code the shake's profile did
+	 * not cover (the primary's `__ws_split.load` import). Its imports are
+	 * this host's plus `__ws_prim` bound to the primary instance's exports.
+	 */
+	coldModule?: WebAssembly.Module;
 	/** Memory type to import; default: moduleIsMemory64(module). */
 	memory64?: boolean;
 	/** Default 2048. */
@@ -1412,6 +1419,34 @@ export class Kernel {
 				};
 			}
 		}
+		const wsSplit = (imports as Record<string, Record<string, unknown>>).__ws_split;
+		if (wsSplit && "load" in wsSplit) {
+			// A wasmshake-split primary: its cold trampolines call __ws_split.load,
+			// which instantiates the cold module against this instance's exports.
+			// The load is synchronous and happens at most once per machine, on
+			// whatever thread first reaches cold code; the cold module's host
+			// imports are this host's, with the sync-report pair as no-ops and
+			// unknown device probes getting -ENODEV, mirroring the fill above.
+			delete imports.__ws_split;
+			const mi = missing.indexOf("__ws_split.load");
+			if (mi >= 0) missing.splice(mi, 1);
+			const kernel = this;
+			imports.__ws_split = {
+				load: () => {
+					const cold = kernel.opts.coldModule;
+					if (!cold) throw new Error("wasmshake: the kernel is split but no coldModule was given");
+					if ((kernel as unknown as Record<string, unknown>).__wsColdLoaded) return;
+					(kernel as unknown as Record<string, unknown>).__wsColdLoaded = true;
+					const coldImports = { ...(imports as unknown as WebAssembly.Imports), __ws_prim: (kernel as unknown as Record<string, unknown>).__wsPrimExports } as unknown as WebAssembly.Imports;
+					for (const ci of WebAssembly.Module.imports(cold)) {
+						if (ci.module === "__ws_prim") continue;
+						const mod = (coldImports as Record<string, Record<string, unknown>>)[ci.module] ??= {};
+						if (!(ci.name in mod)) mod[ci.name] = /^wasm_sync_/.test(ci.name) ? () => {} : ci.module === "unkernel" && /^wasm_driver_\w+_init$/.test(ci.name) ? () => -19 : () => { throw new Error(`unresolved cold import ${ci.module}.${ci.name}`); };
+					}
+					new WebAssembly.Instance(cold, coldImports);
+				},
+			};
+		}
 		if (missing.length) this.log(`[host] warning: unresolved imports: ${missing.join(", ")}`);
 		return imports as WebAssembly.Imports;
 	}
@@ -1520,6 +1555,7 @@ export class Kernel {
 		while (!instance) {
 			try {
 				instance = await WebAssembly.instantiate(module, this.imports());
+			if (instance) (this as unknown as Record<string, unknown>).__wsPrimExports = instance.exports;
 			} catch (e) {
 				if (!(e instanceof WebAssembly.LinkError)) throw e;
 				const pages = this.memory.buffer.byteLength / 65536;
