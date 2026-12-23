@@ -32,10 +32,11 @@
 
 ## Binaryen
 
-`kernel/build.sh binaryen` downloads release 133 (checksum pinned) into
+`kernel/build.sh binaryen` downloads release 134.a (checksum pinned) into
 `vendor/toolchain/binaryen`. `lower` uses `$WASM_OPT`, then that copy, then
-`PATH`, and needs `--table64-lowering`. If none is found and the download
-fails, `lower` fails and removes a stale `vmlinux32.wasm`.
+`PATH`, and needs version 134+ (earlier versions drop `atomic.fence` in
+`--precompute` under `-O2`) and `--table64-lowering`. If none is found and the
+download fails, `lower` fails and removes a stale `vmlinux32.wasm`.
 
 ## Zig 0.16
 
@@ -81,7 +82,7 @@ The API differs from 0.13-0.15. Examples of all of these are in
 ## Pinned downloads
 
 The kernel base commit and the LLVM tag and commit are in build.sh, and
-so is the SHA-256 sum for Binaryen 133; the guest's (the Alpine 3.24.4 aarch64
+so is the SHA-256 sum for Binaryen 134.a; the guest's (the Alpine 3.24.4 aarch64
 minirootfs, Debian, busybox-static, erofs-utils, lz4, zstd) in
 `guest/**/pins.sh` (erofs-utils is patched: `guest/tools/erofs-utils-patches/`,
 data in tar order and the metadata zone in front, for the distro images'

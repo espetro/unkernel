@@ -470,7 +470,8 @@ was no faster). The bundle, the page, the CLI's
 default and `createKernel()` use it; `vmlinux` stays the build input and
 the reference (`--kernel vendor/build/kernel/vmlinux`). `lower` is
 required: `wasm-opt` is `$WASM_OPT`, then `vendor/toolchain/binaryen`
-(build.sh fetches Binaryen 133 there), then `PATH`, and must know
+(build.sh fetches Binaryen 134.a there), then `PATH`, and must be version
+134+ (earlier versions drop `atomic.fence` under `-O2`) with
 `--table64-lowering`.
 
 ## Two kernels: UP and SMP
