@@ -23,6 +23,7 @@ import { isZeroBytes } from "../js/core/zero-scan.ts";
 import { FileBase, FileDisk, createImageFromKwsparse } from "../js/node/disk.ts";
 import { buildDisks, coreDevices, type DeviceRegistry, type DiskSpec } from "../js/core/devices.ts";
 import { openDisks } from "../js/core/distro.ts";
+import { until } from "./net-helpers.ts";
 
 const B = 4096;
 
@@ -94,14 +95,6 @@ class FakeStore implements OverlayStore {
 
 const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
 const tick = () => new Promise((r) => setTimeout(r, 0));
-
-async function until(done: () => boolean, what: string, timeout = 2000): Promise<void> {
-	const t0 = performance.now();
-	while (!done()) {
-		if (performance.now() - t0 > timeout) throw new Error(`timeout waiting for ${what}`);
-		await tick();
-	}
-}
 
 /** A restore's disk: a new CowDisk over `src`'s base, with the snapshot's overlay loaded in place. */
 function forkOf(src: CowDisk, overlay: ReadonlyMap<number, Uint8Array>): CowDisk {
@@ -1135,7 +1128,7 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
-		await until(() => s.ranges.at(-1)?.[0] === 6 * CS && s.ranges.at(-1)?.[1] === 10 * CS, "the read-ahead request");
+		await until(() => s.ranges.at(-1)?.[0] === 6 * CS);   // read() does not wait for the read-ahead request
 		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
 		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));
