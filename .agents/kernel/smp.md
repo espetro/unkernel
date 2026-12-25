@@ -18,7 +18,8 @@ The host side: js.md, CPU threads.
   `current_thread_info()->cpu`.
 - The host offers `wasm_cpu_count()` CPUs. `kw_smp_init_cpus()`
   (setup_arch) makes them possible and present, capped by `nr_cpus=`, and
-  takes kwemu's 9 MiB state for each from memblock (CPU 0's is static).
+  takes kwemu's state for each from memblock (`kw_cpu_alloc()`, as
+  `setup_arch()` did for CPU 0).
 - `__cpu_up()` calls `wasm_cpu_start(cpu, idle)`: the host starts a thread
   with a new instance, or lets the one it started with the first CPU run
   (js.md, CPU threads), which enters the export `kw_secondary_entry(idle)`
@@ -209,8 +210,11 @@ to the arch instead (`arch_stay_move_to()`, which sets TIF_KW_MOVE and
 
 The task finishes its system call where it slept, and
 `kw_exit_to_user_move()` takes the hint on its way to user mode only if
-that CPU is idle then and its own CPU has other work
-(`sched_stay_release(dest)` queues the move as for an affinity change);
+its own CPU has other work then and that CPU is idle, or else another one
+it may use, or else the named one if its last task is on its way to sleep
+(`sched_stay_idle_soon()`): the waker of a WF_SYNC wakeup may not have gone
+to sleep yet, and with 2 CPUs there is no other one.
+`sched_stay_release(dest)` queues the move as for an affinity change;
 otherwise it goes on without a reschedule. A sleeper woken behind a busy
 task thus leaves once and then wakes on its new CPU. Sleepers are not
 interrupted to move them the way parking does: calls that do not restart
@@ -241,8 +245,9 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 - Each CPU has a word of pending bits. CPU 0's is `wasm_host_irqs` (the
   host's device bits arrive only there, set with `Atomics.or`, so device
   interrupts run on CPU 0); the others are `kw_irq_words[]`. IPIs are bits
-  24-27 (`KW_IPI_*`, irq.h; 27, the kick, has no handler: it only ends a
-  blocked wait).
+  24-27 (`KW_IPI_*`, irq.h; 27, the kick, has no handler: it ends a
+  blocked wait; worker mode's owner also sets it on CPU 0, without a
+  notify, to end user code, which polls the word, js.md).
 - The timer is a per-CPU clockevent (IRQ 0 is a percpu-devid interrupt)
   with a per-CPU expiry.
 - Polling widens: a CPU also takes what is pending when it enables
@@ -277,11 +282,12 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 
 ## MM
 
-- `switch_mm()` adds the CPU to `mm_cpumask(next)` before `kw_set_pgd()`
-  and removes it from the previous mm (still referenced: lazy TLB
-  refcount). `flush_tlb_*()` runs `kw_flush_tlb_*` here and, through
-  `smp_call_function_many()` with wait, on every other CPU in the mask
-  that uses the mm.
+- `switch_mm()` adds the CPU to `mm_cpumask(next)` before `kw_set_pgd()` and
+  removes it from the previous mm (still referenced: lazy TLB refcount). An
+  `smp_mb()` after the addition pairs with one between the flusher's PTE
+  change and its read of the mask. `flush_tlb_*()` runs `kw_flush_tlb_*`
+  here and, through `smp_call_function_many()` with wait, on every other CPU
+  in the mask that uses the mm.
 - New code: a guest's IC IVAU on one CPU reaches every CPU at its next
   block boundary through kwemu's code epoch; the kernel does nothing
   (kw_emu.h; a64/tier.md, Coherence).
@@ -325,9 +331,10 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
 - The uaccess walk and copy (`kw_user_addr()`) have no poll point between
   them, and pages and page tables are freed only after the mmu_gather
   flush, which waits for every CPU that uses the mm, so a CPU never copies
-  into a freed page (gup-fast's argument; the default mmu_gather, without
-  `MMU_GATHER_RCU_TABLE_FREE`, frees page tables in the same batch). The
-  walk takes no lock (munmap frees page tables under the mmap read lock),
+  into a freed page (gup-fast's argument; `tlb_remove_table()` flushes the
+  same way and then frees page tables after an RCU grace period). The
+  walk takes no lock (munmap frees page tables under the mmap read lock, and
+  so does `MADV_DONTNEED` those it empties, `PT_RECLAIM`),
   so it reads each level once and follows that value, as gup-fast does.
 - User code on other CPUs updates futex words with exclusives, so the
   kernel's futex ops on them (`FUTEX_WAKE_OP`, PI, robust futex death) are
@@ -415,8 +422,8 @@ So:
 - **kwnet**: NAPI runs on CPU 0 (its interrupt). Another CPU's frames wait
   in a queue that a work item on CPU 0 sends, and `ndo_open` raises IRQ 2
   on CPU 0 instead of looking itself.
-- **kwvsock**: its work items run on CPU 0; another CPU's packets wait in
-  `tx_queue`.
+- **kwvsock**: its two worker threads run on CPU 0; another CPU's packets
+  wait in `tx_queue`.
 - **kwblk**: blk-mq calls `->queue_rq()` on the submitting CPU in atomic
   context. A request started on another CPU waits in `kwblk_pending` and
   raises IRQ 3 on CPU 0, whose handler submits the waiting ones in order
@@ -498,11 +505,14 @@ barriers atomic (a64/isa.md, Exclusives).
 2026-11-16, i7-10700K, Node 24, interpreter only (riscv64 guest; the
 mechanisms are the same):
 
-- Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8
-  on x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
-  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, and acquire and release, which
-  asm-generic builds from a fence) about 8.9 ns. A fork and its exit take
-  about 4 locked ops per mapped page (folio refcount and mapcount).
+- Each atomic RMW, cmpxchg or seq_cst store is a locked instruction in V8 on
+  x86-64, about 4.3 ns more than the plain op, and `atomic.fence`
+  (`smp_mb()`, `smp_rmb()`, `smp_wmb()`, `smp_mb__{before,after}_atomic()`,
+  `smp_mb__after_spinlock()`) about 8.9 ns. `smp_load_acquire()` and
+  `smp_store_release()` are wasm's own seq_cst load (a plain load on x86-64)
+  and store, and acquire and release RMWs take no fence (asm/barrier.h,
+  asm/atomic.h). A fork and its exit take about 4 locked ops per mapped page
+  (folio refcount and mapcount).
 - A wakeup that has to wake a sleeping host thread costs about 12 µs more
   than one on the same CPU when the target is a secondary
   (`memory.atomic.wait32`) and 20 µs more for CPU 0 (its host's

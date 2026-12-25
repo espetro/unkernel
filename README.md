@@ -82,8 +82,9 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
   and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
-  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics and dot
-  product (SDOT/UDOT) extensions, so distribution binaries and
+  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics, dot
+  product (SDOT/UDOT) and RCpc (LDAPR, LDAPUR/STLUR) extensions, so
+  distribution binaries and
   OpenSSL's hardware AES, GHASH and SHA paths run unchanged. aarch64 is a
   first-class port of
   every distribution, so their full, current package archives are
@@ -914,14 +915,15 @@ pages and, when it stops, the clean file cache left out: the idle base
 shell in a 2 GiB guest saved to 46 MiB on 2026-11-30) plus a few host values. `snapshot()` alone lets
 the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
-Disks are not copied: a restore needs the same disks, unwritten since, and
-the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts and detachable sessions
-survive a restore, and only a session on a pty can be detachable; other
-vsock sessions and TCP connections are reset. The encoded size grows with
-`memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
-76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the whole
-guest memory (on Node only the saved chunks take RAM, but each buffer
+By default disks are not copied: a restore needs the same disks, unwritten
+since, and the same devices and CPU count, or `createKernel()` rejects with
+the reason. With `snapshot({ forkDisks: true })`, the overlays of in-memory
+CowDisks are kept with the snapshot, so each restore can write independently
+over the same base images. Host mounts and detachable sessions survive a restore, and only a session on a pty can be
+detachable; other vsock sessions and TCP connections are reset. The encoded
+size grows with `memoryMiB` even for an idle guest (the base shell: 22 MiB at
+512 MiB, 76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the
+whole guest memory (on Node only the saved chunks take RAM, but each buffer
 counts in full in `process.memoryUsage().arrayBuffers`), so keep snapshots
 encoded and decode one just before its restore. The CLI's `--input
 '{save=FILE}'` and `--restore FILE` use it, and the page suspends a
@@ -970,7 +972,7 @@ as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;
 8 or 16 add little, and each CPU adds to boot time and takes 9 MiB of
-guest memory). `node test/profile.ts` measures your host, and the page's
+guest memory, 24 once its code cache grew: `codeCacheMiB`). `node test/profile.ts` measures your host, and the page's
 `/profile.html` a browser.
 
 ### Boot options and helpers
@@ -1029,9 +1031,10 @@ or `skipLibCheck`.
 
 ## 🛠️ Building from source
 
-You need Linux (x86-64 or arm64), Zig 0.16, Node 24, clang 21+ with the
-wasm target, and the usual build tools. `./setup.sh --check` lists what's
-missing. The first build takes about 12 minutes, most of it spent on a
+You need Linux (x86-64 or arm64), Node 24, clang 21+ with the wasm
+target, and the usual build tools; Zig 0.16 is fetched into `vendor/`
+when the host has none. `./setup.sh --check` lists what's missing and
+the command that installs it. The first build takes about 12 minutes, most of it spent on a
 patched `wasm-ld`, and uses 5 GiB of disk.
 
 ```sh
@@ -1105,7 +1108,7 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.8 plus
+kernel's source is Linux 7.4 plus
 [kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
 linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in

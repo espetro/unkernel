@@ -176,8 +176,12 @@ static int failures;
  * instruction only this feature defines, on x0, x1, d0/v0, v1 and the
  * stack; it must raise SIGILL exactly when the feature is not listed. Any
  * other HWCAP bit (SVE, PAC, ...) must never be set, and AT_HWCAP2 and
- * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics" and "dotprod"
- * for "asimddp".
+ * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics", "dotprod"
+ * for "asimddp" and "fp16" for "fphp". lrcpc and ilrcpc are one KW_ISA_*
+ * feature (LDAPUR and STLUR, ID_AA64ISAR1_EL1.LRCPC = 2): listed together,
+ * and either name in kw.isa= turns both on or off. LDAPR (lrcpc alone on
+ * arm64) runs either way, so both probe with LDAPUR. fphp and asimdhp are
+ * one kwemu feature (KW_ISA_FP16) in the same way.
  */
 static const struct a64_feat {
 	const char *name;
@@ -193,11 +197,15 @@ static const struct a64_feat {
 	{ "sha2",  1UL << 6,  1, 0x5e282820 },	/* sha256su0 v0.4s, v1.4s */
 	{ "crc32", 1UL << 7,  1, 0x1ac14000 },	/* crc32b w0, w0, w1 */
 	{ "atomics", 1UL << 8, 1, 0xf8ff03e0 },	/* ldaddal xzr, x0, [sp] */
+	{ "fphp",  1UL << 9,  1, 0x1ee02800 },	/* fadd h0, h0, h0 */
+	{ "asimdhp", 1UL << 10, 1, 0x0e401400 },	/* fadd v0.4h, v0.4h, v0.4h */
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
+	{ "lrcpc", 1UL << 15, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
 	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
+	{ "ilrcpc", 1UL << 26, 1, 0xd94003e0 },	/* ldapur x0, [sp] */
 };
 #define NFEAT (int)(sizeof(a64_feats) / sizeof(a64_feats[0]))
 #define A64_RET 0xd65f03c0u
@@ -208,6 +216,8 @@ static int feat_find(const char *name, size_t len)
 		name = "atomics", len = 7;
 	if (len == 7 && !strncmp(name, "dotprod", 7))
 		name = "asimddp", len = 7;
+	if (len == 4 && !strncmp(name, "fp16", 4))
+		name = "fphp", len = 4;
 	for (int i = 0; i < NFEAT; i++)
 		if (strlen(a64_feats[i].name) == len && !strncmp(a64_feats[i].name, name, len))
 			return i;
@@ -360,9 +370,13 @@ static void isa_checks(void)
 	read_line("/proc/cpuinfo", "Features", 1, feats, sizeof(feats));
 	read_line("/proc/cmdline", "", 0, cmdline, sizeof(cmdline));
 
-	/* What should be listed: kind 2, then kw.isa= from left to right. */
+	/*
+	 * What should be listed: kind 2, not fphp and asimdhp (FP16 starts off
+	 * until it is measured: only kw.isa=+fp16 turns it on), then kw.isa=
+	 * from left to right.
+	 */
 	for (int i = 0; i < NFEAT; i++)
-		want[i] = a64_feats[i].kind == 2 ? 1 : -1; /* -1: either */
+		want[i] = a64_feats[i].kind == 2 ? 1 : a64_feats[i].hwcap & (3UL << 9) ? 0 : -1; /* -1: either */
 	p = strstr(cmdline, "kw.isa=");
 	if (p && (p == cmdline || p[-1] == ' ')) {
 		p += 7;
@@ -380,8 +394,15 @@ static void isa_checks(void)
 			if (*tok == '-' || *tok == '+')
 				tok++;
 			i = feat_find(tok, end - tok);
-			if (i >= 0 && a64_feats[i].kind == 1)
+			if (i >= 0 && a64_feats[i].kind == 1) {
 				want[i] = on ? -1 : 0;
+				if (!strcmp(a64_feats[i].name, "lrcpc") || !strcmp(a64_feats[i].name, "ilrcpc"))
+					want[feat_find("lrcpc", 5)] = want[feat_find("ilrcpc", 6)] = want[i];
+				if (a64_feats[i].hwcap & (3UL << 9)) /* fphp, asimdhp: one feature */
+					for (int j = 0; j < NFEAT; j++)
+						if (a64_feats[j].hwcap & (3UL << 9))
+							want[j] = want[i];
+			}
 		}
 	}
 
@@ -414,12 +435,18 @@ static void isa_checks(void)
 	 * ID_AA64ISAR0_EL1 (kwemu's answer) says what AT_HWCAP says: AES (2 with
 	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3, DP
 	 * (asimddp); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
+	 * ID_AA64ISAR1_EL1: JSCVT, LRCPC (2 with ilrcpc, which kwemu lists only
+	 * together with lrcpc).
 	 */
 	if (hwcap & (1UL << 11)) {
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
+		unsigned long isar1 = MRS(id_aa64isar1_el1), want_isar1 = (hwcap & (1UL << 13)) >> 1;
 
-		CHECK(MRS(id_aa64isar1_el1) == ((hwcap & (1UL << 13)) >> 1),
-		      "ID_AA64ISAR1_EL1.JSCVT matches AT_HWCAP");
+		if (hwcap & (1UL << 15))
+			want_isar1 |= (hwcap & (1UL << 26) ? 2UL : 1UL) << 20;
+		CHECK(isar1 == want_isar1 && !(hwcap & (1UL << 15)) == !(hwcap & (1UL << 26)),
+		      "ID_AA64ISAR1_EL1 %#lx matches AT_HWCAP (want %#lx: JSCVT, LRCPC); lrcpc and ilrcpc together",
+		      isar1, want_isar1);
 		if (hwcap & (1UL << 3))
 			want_isar0 |= (hwcap & (1UL << 4) ? 2UL : 1UL) << 4;
 		if (hwcap & (1UL << 5))
@@ -436,6 +463,26 @@ static void isa_checks(void)
 			want_isar0 |= 1UL << 44;
 		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
 		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
+	}
+	/*
+	 * FP16 (fphp and asimdhp, always together): ID_AA64PFR0_EL1.FP and
+	 * .AdvSIMD are 1 (half precision) with it, 0 without, and FPCR.FZ16
+	 * is RES0 without it.
+	 */
+	CHECK(!(hwcap & (1UL << 9)) == !(hwcap & (1UL << 10)), "AT_HWCAP: fphp and asimdhp together");
+	{
+		unsigned long f0, f1;
+
+		__asm__ volatile("mrs %0, fpcr\n\tmsr fpcr, %2\n\tmrs %1, fpcr\n\tmsr fpcr, %0"
+				 : "=&r"(f0), "=&r"(f1) : "r"(1UL << 19));
+		CHECK(!(f1 & (1UL << 19)) == !(hwcap & (1UL << 9)), "FPCR.FZ16 reads back %lu (want %d: fphp)",
+		      (f1 >> 19) & 1, !!(hwcap & (1UL << 9)));
+	}
+	if (hwcap & (1UL << 11)) {
+		unsigned long pfr0 = MRS(id_aa64pfr0_el1);
+		unsigned long want_pfr0 = hwcap & (1UL << 9) ? 0x110011UL : 0x11UL;
+
+		CHECK(pfr0 == want_pfr0, "ID_AA64PFR0_EL1 %#lx matches AT_HWCAP (want %#lx)", pfr0, want_pfr0);
 	}
 	CHECK(getauxval(AT_HWCAP2) == 0 && getauxval(29 /* AT_HWCAP3 */) == 0 && !getauxval(AT_SYSINFO_EHDR) &&
 	      getauxval(AT_PLATFORM) && !strcmp((char *)getauxval(AT_PLATFORM), "aarch64") &&
@@ -1287,6 +1334,41 @@ static int kat_dotprod(void)
 	return ok;
 }
 
+/*
+ * LDAPUR and STLUR (FEAT_LRCPC2): every size and extension at an offset
+ * of Xn, both ways. LLVM has no .arch_extension for them.
+ */
+#define RCPC2_LD(insn, reg, p, off) ({ uint64_t _v; __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "0, [%1, #" #off "]" \
+								     : "=&r"(_v) : "r"(p) : "memory"); _v; })
+#define RCPC2_ST(insn, reg, p, off, v) __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "1, [%0, #" #off "]" \
+							: : "r"(p), "r"((uint64_t)(v)) : "memory")
+
+static int kat_lrcpc2(void)
+{
+	static uint64_t m[64] __attribute__((aligned(16)));
+	uint8_t *p = (uint8_t *)m + 256;
+	int ok = 1;
+
+	m[31] = 0xf1e2d3c4b5a69788UL;
+	m[32] = 0x1122334455667788UL;
+	ok &= RCPC2_LD("ldapur", "x", p, -8) == 0xf1e2d3c4b5a69788UL;
+	ok &= RCPC2_LD("ldapur", "w", p, 0) == 0x55667788UL;
+	ok &= RCPC2_LD("ldapurb", "w", p, -1) == 0xf1;
+	ok &= RCPC2_LD("ldapursb", "x", p, -1) == 0xfffffffffffffff1UL;
+	ok &= RCPC2_LD("ldapursb", "w", p, -1) == 0xfffffff1UL;
+	ok &= RCPC2_LD("ldapurh", "w", p, 2) == 0x5566;
+	ok &= RCPC2_LD("ldapursh", "x", p, -2) == 0xfffffffffffff1e2UL;
+	ok &= RCPC2_LD("ldapursh", "w", p, -2) == 0xfffff1e2UL;
+	ok &= RCPC2_LD("ldapursw", "x", p, -4) == 0xfffffffff1e2d3c4UL;
+	RCPC2_ST("stlur", "x", p, -256, 0x0102030405060708UL);
+	RCPC2_ST("stlur", "w", p, 252, 0x1aabbccddUL);
+	RCPC2_ST("stlurh", "w", p, 8, 0x2eeff);
+	RCPC2_ST("stlurb", "w", p, 255, 0x199);
+	ok &= m[0] == 0x0102030405060708UL && m[63] == 0x99bbccdd00000000UL && m[33] == 0xeeff;
+	ok &= RCPC2_LD("ldapur", "x", p, 248) == m[63];
+	return ok;
+}
+
 /* fn() (1 = right, 0 = wrong), or minus the signal it raised. */
 static int guarded(int (*fn)(void))
 {
@@ -1321,6 +1403,7 @@ static void crypto_checks(void)
 		{ "sha3", "SHA3-256 of \"\" and \"abc\", SHAKE128 of \"\" (Keccak-f[1600] on EOR3, RAX1, XAR, BCAX)", 1UL << 17, kat_sha3 },
 		{ "asimddp", "SDOT, UDOT (vector, by element) against a C model, extremes and wrapping", 1UL << 20, kat_dotprod },
 		{ "sha512", "SHA-512 of FIPS 180 \"abc\" and the 2-block message", 1UL << 21, kat_sha512 },
+		{ "ilrcpc", "LDAPUR, STLUR (FEAT_LRCPC2): every size and extension, offsets both ways", 1UL << 26, kat_lrcpc2 },
 	};
 	unsigned long hwcap = getauxval(AT_HWCAP);
 
@@ -1480,11 +1563,15 @@ static void fp_checks(char *self)
 	}
 	CHECK(!bad, "fp: FPSR flags (IOC, DZC, OFC, UFC, IXC, IDC, sticky), FZ and DN: %d wrong", bad);
 
-	/* What FPCR and FPSR keep (.agents/a64/isa.md: AHP, DN, FZ, RMode; QC, IDC, IXC..IOC). */
+	/*
+	 * What FPCR and FPSR keep (.agents/a64/isa.md: AHP, DN, FZ, RMode, and
+	 * FZ16 with fphp; QC, IDC, IXC..IOC).
+	 */
+	unsigned long fpcr_want = 0x07c00000 | (getauxval(AT_HWCAP) & (1UL << 9) ? 1UL << 19 : 0);
 	__asm__ volatile("msr fpcr, %2\n\tmrs %0, fpcr\n\tmsr fpcr, %3\n\tmsr fpsr, %2\n\tmrs %1, fpsr\n\tmsr fpsr, xzr"
 			 : "=&r"(fpcr_rb), "=&r"(fpsr_rb) : "r"(~0UL), "r"(old));
-	CHECK(fpcr_rb == 0x07c00000 && fpsr_rb == 0x0800009f, "fp: FPCR reads back %#lx (want 0x7c00000), FPSR %#lx (want 0x800009f)",
-	      fpcr_rb, fpsr_rb);
+	CHECK(fpcr_rb == fpcr_want && fpsr_rb == 0x0800009f, "fp: FPCR reads back %#lx (want %#lx), FPSR %#lx (want 0x800009f)",
+	      fpcr_rb, fpcr_want, fpsr_rb);
 
 	/* fork copies FPCR and FPSR; exec starts with both 0. */
 	int st_fork = -1, st_exec = -1;
@@ -2101,7 +2188,9 @@ static void landlock_checks(void)
  * dropped); syscall stops with x0 the first argument, a syscall changed and
  * one skipped through NT_ARM_SYSTEM_CALL, and the first argument changed
  * through x0; a BRK written over compiled code through /proc/self/mem and
- * by PTRACE_POKETEXT, then the original put back, twice on one page;
+ * by PTRACE_POKETEXT, then the original put back, twice on one page; a BRK
+ * written to a child's [sigpage] at a signal handler's return, which other
+ * processes must not see;
  * PTRACE_SINGLESTEP over a branch and an SVC (reported at its exit),
  * through a compiled loop, and into a signal handler.
  */
@@ -2439,6 +2528,53 @@ static void pt_poke_checks(void)
 	      sm == 0 ? "ok" : "BAD", sm, stops, rc);
 }
 
+/*
+ * A breakpoint where a handler without SA_RESTORER returns, as a debugger's
+ * "finish" sets: the tracee gets its own copy of [sigpage], and the page
+ * that all processes map keeps its two instructions.
+ */
+static void pt_sigpage_checks(void)
+{
+	unsigned long start = 0, end = 0;
+	struct k_sigaction_ ksa = { on_sigpage, SA_SIGINFO, NULL, 0 };
+	int have = find_map("[sigpage]", &start, &end), poked = 0, hit = 0, back = 0, rc;
+	const volatile uint32_t *page = (const uint32_t *)start;
+	uint32_t want[2] = { 0xd2801168, 0xd4000001 }, orig = 0;	/* mov x8, #139; svc #0 */
+	int shared_ok;
+	struct pt_gpr g;
+	pid_t pid = have ? fork() : -1;
+
+	if (pid == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		fr_ran = 0;
+		syscall(SYS_rt_sigaction, SIGUSR2, &ksa, NULL, 8);
+		raise(SIGSTOP);
+		syscall(SYS_kill, getpid(), SIGUSR2);
+		syscall(SYS_kill, getpid(), SIGUSR2);
+		_exit(fr_ran == 2 && fr_lr == start ? 0 : 1);
+	}
+	if (pid < 0) {
+		CHECK(0, "ptrace [sigpage]: no page or no child");
+		return;
+	}
+	if (pt_wait(pid) == SIGSTOP) {
+		orig = pt_peek32(pid, start);
+		poked = pt_poke32(pid, start, PT_BRK(9)) == 0;
+	}
+	/* Other processes' page: mapped here, untouched. */
+	shared_ok = page[0] == want[0] && page[1] == want[1];
+	if (poked && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 && pt_cont(PTRACE_CONT, pid, SIGUSR2) == SIGTRAP &&
+	    pt_regset(PTRACE_GETREGSET, pid, NT_PRSTATUS, &g, sizeof(g)) == sizeof(g))
+		hit = g.pc == start;
+	if (hit)
+		back = pt_poke32(pid, start, orig) == 0 && pt_cont(PTRACE_CONT, pid, 0) == SIGUSR2 &&
+		       ptrace(PTRACE_CONT, pid, 0, (void *)(long)SIGUSR2) == 0;
+	rc = pt_reap(pid, !back);
+	CHECK(orig == want[0] && poked && shared_ok && hit && back && rc == 0,
+	      "ptrace [sigpage]: BRK written %s, not in other processes %s, trapped at the handler's return %s, child %#x",
+	      poked ? "ok" : "BAD", shared_ok ? "ok" : "BAD", hit ? "ok" : "BAD", rc);
+}
+
 static volatile int pt_usr1;
 static void pt_on_usr1(int sig)
 {
@@ -2615,6 +2751,7 @@ static void ptrace_checks(void)
 	pt_regs_checks();
 	pt_syscall_checks();
 	pt_poke_checks();
+	pt_sigpage_checks();
 	pt_step_checks();
 	core_checks();
 }
@@ -3583,12 +3720,93 @@ static void fb_race_check(const char *node)
 }
 
 /*
+ * A mode change while a write() or read() of /dev/fb0 through the same open
+ * file sleeps in the fault of its user page (a userfaultfd page, supplied
+ * after the attempt) must fail with EBUSY: it would free the buffer under
+ * the copy. Afterwards the copy is whole and the mode changes.
+ */
+static struct {
+	int fd, write;
+	char *page;
+	ssize_t n;
+} fb_io;
+
+static void *fb_io_thread(void *arg)
+{
+	(void)arg;
+	fb_io.n = fb_io.write ? pwrite(fb_io.fd, fb_io.page, 4096, 0) : pread(fb_io.fd, fb_io.page, 4096, 0);
+	return NULL;
+}
+
+static void fb_io_check(const char *node)
+{
+	struct uffdio_api api = { .api = UFFD_API };
+	struct uffdio_register reg = { .mode = UFFDIO_REGISTER_MODE_MISSING };
+	struct fb_var_screeninfo orig, v;
+	int uffd = syscall(SYS_userfaultfd, O_CLOEXEC), during[2] = { -1, -1 }, after[2] = { -1, -1 }, i;
+	ssize_t n[2] = { -1, -1 };
+	char src[4096], back[4096], *area;
+	int same = 0;
+
+	fb_io.fd = open(node, O_RDWR);
+	area = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	reg.range.start = (unsigned long)area;
+	reg.range.len = 2 * 4096;
+	memset(src, 'w', sizeof(src));
+	if (uffd >= 0 && fb_io.fd >= 0 && area != MAP_FAILED && !ioctl(uffd, UFFDIO_API, &api) &&
+	    !ioctl(uffd, UFFDIO_REGISTER, &reg) && !ioctl(fb_io.fd, FBIOGET_VSCREENINFO, &orig)) {
+		v = orig;
+		v.xres = v.xres_virtual = 128;
+		v.yres = v.yres_virtual = 128;
+		for (i = 0; i < 2; i++) {
+			struct pollfd pfd = { .fd = uffd, .events = POLLIN };
+			struct uffdio_copy cp = {
+				.dst = (unsigned long)area + i * 4096, .src = (unsigned long)src, .len = 4096,
+			};
+			struct fb_var_screeninfo t = v;
+			struct uffd_msg msg;
+			pthread_t th;
+
+			fb_io.write = !i;
+			fb_io.page = area + i * 4096;
+			fb_io.n = -1;
+			if (pthread_create(&th, NULL, fb_io_thread, NULL))
+				break;
+			/* The thread is now asleep in the fault. */
+			if (poll(&pfd, 1, 5000) == 1 && read(uffd, &msg, sizeof(msg)) == sizeof(msg))
+				during[i] = ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t) ? errno : 0;
+			ioctl(uffd, UFFDIO_COPY, &cp);
+			pthread_join(th, NULL);
+			n[i] = fb_io.n;
+			if (pread(fb_io.fd, back, sizeof(back), 0) == sizeof(back))
+				same += !memcmp(back, i ? area + 4096 : src, sizeof(back));
+			t = v;
+			after[i] = ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t) ? errno : 0;
+			t = orig;
+			ioctl(fb_io.fd, FBIOPUT_VSCREENINFO, &t);
+		}
+	}
+	if (area != MAP_FAILED)
+		munmap(area, 2 * 4096);
+	if (uffd >= 0)
+		close(uffd);
+	if (fb_io.fd >= 0)
+		close(fb_io.fd);
+	CHECK(during[0] == EBUSY && during[1] == EBUSY && n[0] == 4096 && n[1] == 4096 && same == 2 && !after[0] &&
+	      !after[1],
+	      "kwfb: mode change during a write() %d, a read() %d (EBUSY is %d); they return %zd and %zd, %d/2 whole; "
+	      "mode change after them %d, %d",
+	      during[0], during[1], EBUSY, n[0], n[1], same, after[0], after[1]);
+}
+
+/*
  * kwfb (drivers/video/fbdev/kwfb.c): /dev/fb0 (char 29:0; chrdev_node)
  * exists only with a host display (CLI --display). One program at a time:
  * while an open file exists a second open fails with EBUSY, also once its
  * opener has closed it but a forked child still holds the shared file, and
  * while a mapping outlives close(); when the last reference is gone (the
- * child's exit, munmap) the device opens again. Then fb_race_check().
+ * child's exit, munmap) the device opens again. Then fb_race_check()
+ * and fb_io_check().
  */
 static void fb_checks(void)
 {
@@ -3649,6 +3867,7 @@ static void fb_checks(void)
 	      map != MAP_FAILED ? "ok" : "FAILED", busy_map ? strerror(busy_map) : "allowed?",
 	      after_map ? strerror(after_map) : "ok");
 	fb_race_check(node);
+	fb_io_check(node);
 	if (made)
 		unlink(node);
 }
@@ -3927,30 +4146,50 @@ static int cg_set(const char *dir, const char *name, const char *val)
 }
 
 /*
+ * A vfork child that counts in n[0] between syscalls until killed, its pid
+ * in n[1], while its parent waits in wait_for_vfork_done().
+ */
+static void freeze_vfork(volatile unsigned long *n)
+{
+	prctl(PR_SET_NAME, "kwfrz-vfork");
+	if (vfork() == 0) {
+		n[1] = getpid();
+		for (;;) {
+			getppid();
+			n[0]++;
+		}
+	}
+	_exit(0);
+}
+
+/*
  * The cgroup v2 freezer across park cycles (park.c, kernel/signal.c): a
  * frozen task leaves its trap to park and must trap again however the
  * cycle ends. Two frozen children count in a busy loop; their counts must
  * stay still across a cycle that completes and across one that fails
  * because a stopped child cannot park (-EBUSY after 2 s), and the cgroup
- * stays frozen.
+ * stays frozen. A vfork child frozen in a second cgroup counts too: it must
+ * stay in its trap, since it cannot park before its exec or exit (park.c),
+ * and its count must stay still across the cycle that fails.
  */
 static void park_freeze_check(void)
 {
 	const char *root = "/tmp/kwtest-cg", *dir = "/tmp/kwtest-cg/frozen";
+	const char *vdir = "/tmp/kwtest-cg/vfork";
 	struct park_info done = { 0 }, failed = { 0 };
 	volatile unsigned long *n;
-	unsigned long n0 = 0, n1[2] = { 0 }, n2[2] = { 0 };
+	unsigned long n0 = 0, n1[3] = { 0 }, n2[3] = { 0 };
 	int ok = 0, stopped = 0, frozen = 0, status, i;
-	pid_t pid[3] = { -1, -1, -1 };
+	pid_t pid[4] = { -1, -1, -1, -1 };
 	char buf[16];
 
 	mkdir(root, 0755);
-	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755)) {
+	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755) || mkdir(vdir, 0755)) {
 		CHECK(0, "park: frozen cgroup: no cgroup2 (%s)", strerror(errno));
 		return;
 	}
 	n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	n[0] = n[1] = 0;
+	n[0] = n[1] = n[2] = n[3] = n[4] = 0;
 	pid[0] = fork();
 	if (pid[0] == 0)
 		freeze_counter("kwfrz-done", &n[0]);
@@ -3978,33 +4217,135 @@ static void park_freeze_check(void)
 	snprintf(buf, sizeof(buf), "%d", pid[1]);
 	if (cg_set(dir, "cgroup.procs", buf) || freeze_wait(dir))
 		goto out;
+	/* The vfork pair: its parent moves to the cgroup (n[4]) before it vforks. */
+	pid[3] = fork();
+	if (pid[3] == 0) {
+		while (!n[4])
+			usleep(1000);
+		freeze_vfork(&n[2]);
+	}
+	snprintf(buf, sizeof(buf), "%d", pid[3]);
+	if (cg_set(vdir, "cgroup.procs", buf))
+		goto out;
+	n[4] = 1;
+	for (i = 0; i < 5000 && !n[2]; i++)
+		usleep(1000);
+	if (!n[2] || cg_set(vdir, "cgroup.freeze", "1") || freeze_wait(vdir))
+		goto out;
 	ok = 1;
 	n1[1] = n[1];
+	n1[2] = n[2];
 	park_cycle(&failed);
 	/* A frozen task that left its trap and missed the park would run meanwhile. */
 	sleep(1);
 	n2[0] = n[0];
 	n2[1] = n[1];
-	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1");
+	n2[2] = n[2];
+	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1") &&
+		 file_has("/tmp/kwtest-cg/vfork/cgroup.events", "frozen 1");
 out:
-	for (i = 0; i < 3; i++) {
+	/* The vfork child goes to init once its parent dies: reaped here when kwtest is init. */
+	if (n[3])
+		kill(n[3], SIGKILL);
+	for (i = 0; i < 4; i++) {
 		if (pid[i] > 0) {
 			kill(pid[i], SIGKILL);
 			waitpid(pid[i], &status, 0);
 		}
 	}
+	if (n[3])
+		waitpid(n[3], &status, 0);
+	rmdir(vdir);
 	rmdir(dir);
 	umount(root);
 	if (!ok)
 		CHECK(0, "park: frozen cgroup: could not freeze the children");
 	else
 		CHECK(!done.result && failed.result == -EBUSY && stopped && frozen && n1[0] == n0 &&
-		      n2[0] == n1[0] && n2[1] == n1[1],
+		      n2[0] == n1[0] && n2[1] == n1[1] && n2[2] == n1[2],
 		      "park: frozen cgroup: a cycle that completes (result %d) and one that fails (result %d, "
-		      "blocker %s): frozen counts moved by %lu, %lu and %lu (want 0), cgroup %s",
+		      "blocker %s): frozen counts moved by %lu, %lu and %lu, the vfork child's by %lu "
+		      "(want 0), cgroups %s",
 		      done.result, failed.result, failed.blocker, n1[0] - n0, n2[0] - n1[0], n2[1] - n1[1],
-		      frozen ? "frozen" : "NOT frozen");
+		      n2[2] - n1[2], frozen ? "frozen" : "NOT frozen");
 	munmap((void *)n, 4096);
+}
+
+/*
+ * A vfork child as a PATH search runs it: an execve that fails, then a
+ * 1 ms sleep, over and over, counting rounds in shared[0]. Once it sees
+ * shared[1] (a park cycle is about to be requested) it goes on for 200 ms
+ * more and exits. Only its own frame, below its parent's, is written.
+ */
+static __attribute__((noreturn)) void park_vfork_child(volatile int *shared)
+{
+	static const struct timespec ms = { 0, 1000000 };
+	char *const argv[] = { "kwtest-vfork", NULL };
+	double end = mono() + 5;
+
+	for (;;) {
+		execve("/nonexistent/kwtest-vfork", argv, argv + 1);
+		nanosleep(&ms, NULL);
+		shared[0]++;
+		if (shared[1] == 1) {
+			shared[1] = 2;
+			end = mono() + 0.2;
+		}
+		if (mono() > end)
+			_exit(0);
+	}
+}
+
+/*
+ * A vfork child parks only once it has exec'd or exited (park.c): until
+ * then its parent sleeps in wait_for_vfork_done(), where it cannot park,
+ * so a child parked meanwhile kept it there until the cycle failed with
+ * -EBUSY after 2 s. A cycle requested while the child runs must complete.
+ */
+static void park_vfork_check(void)
+{
+	struct park_info p = { 0 };
+	volatile int *shared;
+	int status = -1, started, cycled, n0, n1, i;
+	double t0, ms;
+	pid_t pid;
+
+	shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	shared[0] = shared[1] = 0;
+	pid = fork();
+	if (pid == 0) {
+		pid_t child;
+		int st = -1;
+
+		prctl(PR_SET_NAME, "kwvfork");
+		child = vfork();
+		if (child == 0)
+			park_vfork_child(shared);
+		if (child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st))
+			_exit(0);
+		_exit(1);
+	}
+	for (i = 0; i < 5000 && !shared[0]; i++)
+		usleep(1000);
+	started = shared[0] > 0;
+	n0 = shared[0];
+	shared[1] = 1;
+	t0 = mono();
+	cycled = started && !park_cycle(&p);
+	ms = (mono() - t0) * 1000;
+	n1 = shared[0];
+	waitpid(pid, &status, 0);
+	if (!started)
+		CHECK(0, "park: vfork: the vfork child did not start");
+	else if (!cycled)
+		CHECK(0, "park: vfork: the cycle did not finish (/proc/kwpark)");
+	else
+		CHECK(!p.result && WIFEXITED(status) && !WEXITSTATUS(status),
+		      "park: vfork: a cycle requested while a vfork child runs: result %d (blocker %s) after "
+		      "%.0f ms, %d rounds of the child during it, child and parent %s",
+		      p.result, p.blocker, ms, n1 - n0,
+		      WIFEXITED(status) && !WEXITSTATUS(status) ? "exited 0" : "FAILED");
+	munmap((void *)shared, 4096);
 }
 
 /*
@@ -4866,6 +5207,11 @@ static void mv_pingpong_check(void)
  * mode (to the waker's CPU, which is about to sleep, or an idle one) and
  * stay away, and every read() must return its byte as usual (no EINTR, no
  * short read). Before, it woke on CPU 0 every time while CPU 1 idled.
+ *
+ * With @poll the waker does not sleep until it has the answer, so its CPU
+ * is never idle when the sleeper gets back to user mode (as when it is just
+ * slower than the sleeper): the sleeper must take one of the other CPUs,
+ * which idle.
  */
 #define MV_WAKES 60
 static struct {
@@ -4905,7 +5251,7 @@ static void *mv_wake_sleeper(void *arg)
 	return NULL;
 }
 
-static void mv_wake_check(void)
+static void mv_wake_check(int poll)
 {
 	struct mv_stats a, b;
 	pthread_t hog, sl;
@@ -4927,9 +5273,16 @@ static void mv_wake_check(void)
 		err += mv_setaff(mv_w.tid, mv.all) != 0;	/* asleep: held on CPU 0 */
 	err += mv_setaff(0, 2) != 0;	/* the waker on CPU 1 */
 	for (i = 0; i < MV_WAKES && !err; i++) {
-		int v;
+		int v, n;
 
-		if (write(mv_w.p1[1], &i, sizeof(i)) != sizeof(i) || read(mv_w.p2[0], &v, sizeof(v)) != sizeof(v)) {
+		if (write(mv_w.p1[1], &i, sizeof(i)) != sizeof(i)) {
+			err++;
+			break;
+		}
+		if (poll)
+			while (!ioctl(mv_w.p2[0], FIONREAD, &n) && !n)
+				;
+		if (read(mv_w.p2[0], &v, sizeof(v)) != sizeof(v)) {
 			err++;
 			break;
 		}
@@ -4951,8 +5304,8 @@ static void mv_wake_check(void)
 	close(mv_w.p2[0]);
 	close(mv_w.p2[1]);
 	CHECK(!err && !mv_w.bad && left <= MV_WAKES - 20,
-	      "move: a thread woken in read() on a CPU a busy thread keeps: away from it from wakeup %d of %d on (%d away, %d bad, err %d), %lu better CPUs named, %lu taken",
-	      left + 1, MV_WAKES, away, mv_w.bad, err, b.hinted - a.hinted, b.followed - a.followed);
+	      "move: a thread woken in read() on a CPU a busy thread keeps%s: away from it from wakeup %d of %d on (%d away, %d bad, err %d), %lu better CPUs named, %lu taken",
+	      poll ? ", by one that does not sleep" : "", left + 1, MV_WAKES, away, mv_w.bad, err, b.hinted - a.hinted, b.followed - a.followed);
 }
 
 /*
@@ -5024,7 +5377,9 @@ static void move_checks(void)
 	mv_other_check();
 	mv_signal_check();
 	mv_pingpong_check();
-	mv_wake_check();
+	mv_wake_check(0);
+	if (mv.online > 2)
+		mv_wake_check(1);
 	mv_exec_check();
 	mv_setaff(0, mv.all);
 	if (mv_stats_read(&b)) {
@@ -5640,6 +5995,7 @@ int main(int argc, char **argv)
 	fb_checks();
 	park_checks();
 	park_freeze_check();
+	park_vfork_check();
 	smp_checks();
 	cpuset_fork_checks();
 	lse_smp_checks();

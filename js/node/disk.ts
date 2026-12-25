@@ -140,8 +140,11 @@ export class FileDisk implements BlockDevice {
 			this.gen++;
 			this.#sealed = false;
 		}
+		let covered = views.length > 1 ? fs.writevSync(this.fd, views, off) : 0;
 		for (const v of views) {
-			writeAt(this.fd, v, off);
+			const done = Math.min(covered, v.length);
+			covered -= done;
+			if (done < v.length) writeAt(this.fd, done ? v.subarray(done) : v, off + done);
 			off += v.length;
 		}
 	}
@@ -163,11 +166,18 @@ export class FileBase implements DiskBase {
 	size: number;
 	/** The path, size and mtime: a snapshot of an unwritten CowDisk over it checks them. */
 	identity: string;
+	#stamp: string;
 
 	constructor(path: string) {
 		this.fd = fs.openSync(path, "r");
 		this.size = sectors(fs.fstatSync(this.fd).size);
-		this.identity = `${path} ${fileStamp(this.fd)}`;
+		this.#stamp = fileStamp(this.fd);
+		this.identity = `${path} ${this.#stamp}`;
+	}
+
+	snapshotIdentity(): string {
+		if (fileStamp(this.fd) !== this.#stamp) throw new Error(`${this.identity}: the base image changed after it was opened`);
+		return this.identity;
 	}
 
 	read(off: number, len: number): Uint8Array {
@@ -178,6 +188,17 @@ export class FileBase implements DiskBase {
 
 	close(): void {
 		fs.closeSync(this.fd);
+	}
+}
+
+/** A file-backed overlay owns the read-only file it opened. */
+export class FileCowDisk extends CowDisk {
+	constructor(path: string, log?: (msg: string) => void) {
+		super(new FileBase(path), { log });
+	}
+
+	close(): void {
+		(this.base as FileBase).close();
 	}
 }
 
@@ -194,7 +215,7 @@ export interface OpenDiskOptions {
  */
 export async function openDisk(spec: string, { snapshot = false, readOnly = false }: OpenDiskOptions = {}): Promise<BlockDevice> {
 	if (/^https?:\/\//.test(spec)) return readOnly ? new BaseDisk(await HttpBase.open(spec, { strict: true })) : new CowDisk(await HttpBase.open(spec));
-	if (snapshot && !readOnly) return new CowDisk(new FileBase(spec));
+	if (snapshot && !readOnly) return new FileCowDisk(spec);
 	return new FileDisk(spec, { readOnly });
 }
 

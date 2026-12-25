@@ -69,3 +69,33 @@ test("nudges: detached at once, except in SpiderMonkey (Firefox), whose collecti
 		else delete (globalThis as { navigator?: unknown }).navigator;
 	}
 });
+
+test("nudges: halving after an allocation failure at 2 GiB or 4 GiB stays positive", () => {
+	const g = globalThis as { ArrayBuffer: unknown };
+	const RealArrayBuffer = ArrayBuffer;
+	const origNow = performance.now;
+	for (const failAt of [2 ** 31, 2 ** 32]) {
+		let now = 1000;
+		const made: number[] = [];
+		performance.now = () => now;
+		g.ArrayBuffer = class {
+			constructor(n: number) {
+				made.push(n);
+				if (n < 0 || n >= failAt) throw new RangeError(`alloc failed: ${n}`);
+			}
+			transfer(): void {}
+		};
+		try {
+			const jit = new JitHost({ memory: () => new WebAssembly.Memory({ initial: 1 }), memory64: () => false, retainedNudge: 0 });
+			for (let i = 0; i < 10; i++) {
+				jit.compile(0, 0, 1);
+				now += 300;
+			}
+			assert.ok(made.every((n) => n > 0), `expected all nudge sizes > 0 for failAt=${failAt}, got ${JSON.stringify(made)}`);
+			assert.ok(made.includes(failAt / 2), `expected halving to ${failAt / 2}, got ${JSON.stringify(made)}`);
+		} finally {
+			g.ArrayBuffer = RealArrayBuffer;
+			performance.now = origNow;
+		}
+	}
+});

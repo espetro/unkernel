@@ -46,7 +46,7 @@ const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
-       [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
+       [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--code-cache MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
@@ -98,6 +98,13 @@ Guest address-space layout randomisation (ASLR) is off: the bundled initramfs
 sets kernel.randomize_va_space to 0, so a program gets the same addresses in
 every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
 command line.
+
+--code-cache sets the most kwemu's caches of decoded and compiled guest code
+may grow to in MiB per guest CPU, from 9 to 24 (the kernel's default, unless
+--mem is small for the CPUs), appending kw.cache=MiB to the command line.
+They start at 9, and a CPU that runs a compiler or another program with much
+hot code takes the rest; the memory is part of --mem, and the guest uses it
+until then. --code-cache 9 keeps them at 9.
 
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
@@ -437,6 +444,11 @@ const sizeFlag = (name: string): boolean | number | undefined => {
 	return v;
 };
 const zram = sizeFlag("zram"), zswap = sizeFlag("zswap");
+const codeCacheArg = opt("code-cache");
+if (flag("code-cache") && (!/^\d+$/.test(codeCacheArg ?? "") || Number(codeCacheArg) < 9 || Number(codeCacheArg) > 24)) {
+	process.stderr.write("[host] --code-cache MiB: a whole number from 9 to 24\n");
+	process.exit(1);
+}
 if (zram && zswap) {
 	process.stderr.write("[host] --zram and --zswap: choose one\n");
 	process.exit(1);
@@ -700,7 +712,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), codeCacheMiB: codeCacheArg === undefined ? undefined : Number(codeCacheArg), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),
@@ -807,8 +819,8 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	}
 }
 
-// vm.sync() (the sync IRQ, as the page raises it) and log when every
-// persistent disk has completed a flush issued after the request.
+// vm.sync() (the sync IRQ, as the page raises it) and log when the guest's
+// sync, which flushes the disk of every writable file system, has completed.
 function requestSync(): void {
 	const t = performance.now();
 	process.stderr.write("\n[host] sync requested\n");

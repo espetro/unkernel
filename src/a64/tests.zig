@@ -256,6 +256,49 @@ test "a64 run: illegal, breakpoint, misaligned pc, interrupt polling" {
     m.cpu.irq_pending = null;
 }
 
+test "a64 run: indirect branches ignore the top byte of their target" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{0xd420_0000}); // brk #0
+    // br x2, blr x2, ret x2 to 0x10000 with bit 60 set, as OCaml 5 marks
+    // a scanned return address.
+    const branches = [_]u32{ 0xd61f_0040, 0xd63f_0040, 0xd65f_0040 };
+    for (branches, 0..) |inst, i| {
+        const va = 0x11000 + 0x1000 * @as(u64, i);
+        m.code(va, &.{inst});
+        m.regs.pc = va;
+        m.regs.x[2] = 0x1000_0000_0001_0000;
+        try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+        try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+        if (i == 1) try t.expectEqual(va + 4, m.regs.x[30]);
+    }
+    // blr x30 with a tagged x30 jumps to the old one, untagged.
+    m.code(0x14000, &.{0xd63f_03c0});
+    m.regs.pc = 0x14000;
+    m.regs.x[30] = 0xff00_0000_0001_0000;
+    try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+    try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+    try t.expectEqual(@as(u64, 0x14004), m.regs.x[30]);
+    // kw_run enters as an exception return, which also ignores the tag.
+    m.regs.pc = 0x0f00_0000_0001_0000;
+    try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+    try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+    // With bit 55 set the address is kept whole (TBI1 is clear): it faults
+    // there, or is misaligned there.
+    m.code(0x15000, &.{0xd61f_0040}); // br x2
+    for ([_]u64{ 0x1080_0000_0001_0000, 0x0080_0000_0001_0000 }) |tgt| {
+        m.regs.pc = 0x15000;
+        m.regs.x[2] = tgt;
+        try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(10));
+        try t.expectEqual(tgt, m.regs.pc);
+        try t.expectEqual(tgt, m.cpu.ev.addr);
+    }
+    m.regs.pc = 0x15000;
+    m.regs.x[2] = 0x0080_0000_0001_0002;
+    try t.expectEqual(@as(u32, mach.EV_MISALIGNED), m.run(10));
+    try t.expectEqual(@as(u64, 0x0080_0000_0001_0002), m.cpu.ev.addr);
+}
+
 test "a64 run: faults are precise (pair store across a page end, writeback, loads)" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
@@ -329,13 +372,14 @@ test "a64 run: tpidr_el0, nzcv, fpcr, dczid, dc zva, ldr literal, q-register loa
     try t.expectEqual(@as(u64, 0x9000_0000), m.regs.x[6]);
     try t.expectEqual(@as(u128, std.math.maxInt(u128) / 255 * 0xee), m.regs.v[0]);
     try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), m.regs.x[7]);
-    try t.expectEqual(@as(u64, 0x9abc_def0 & c.FPCR_MASK), m.regs.x[8]);
+    try t.expectEqual(@as(u64, 0x9abc_def0 & (c.FPCR_MASK | c.FPCR_FZ16)), m.regs.x[8]);
 }
 
 test "a64 run: unimplemented groups raise ILLEGAL with the raw word" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
-    // fadd (half precision): FP16 arithmetic is not ARMv8.0
+    // fadd (half precision) while FP16 is off
+    _ = @import("run.zig").setIsa(m.cpu, 0);
     for ([_]u32{0x1ee22800}) |w| {
         m.code(0x10000, &.{w});
         try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
@@ -434,7 +478,8 @@ test "a64 simd_move, simd_ldst: reserved encodings raise ILLEGAL" {
         0x0e011c00, // ins (general), Q = 0
         0x4e013c00, // umov x, .b
         0x0e042c00, // smov w, .s
-        0x0f00fc00, // fmov .4h (FEAT_FP16)
+        0x2f00fc00, // fmov .4h with op = 1
+        0x0f00ec00, // o2 = 1, cmode 1110
         0x2f00f400, // fmov .1d (Q = 0)
         0x5e010c00, // scalar copy, imm4 != 0
         0x0e000400, // dup, imm5 = 00000

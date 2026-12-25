@@ -86,7 +86,7 @@ export interface JitStats {
 	compiled: number;
 	/** Compiled blocks currently installed (compiled - freed). */
 	live: number;
-	/** Most blocks installed at once (kwemu's pool has 1024 slots). */
+	/** Most blocks installed at once (kwemu's pool has 1024 slots per CPU, more with a larger code cache). */
 	maxLive: number;
 	/** Slots kwemu released (block overwritten, evicted or cache reset). */
 	freed: number;
@@ -576,7 +576,7 @@ export class JitHost {
 			this.stats.gcNudges++;
 		} catch {
 			// Out of address space (phones): try smaller next time.
-			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes >>= 1;
+			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes = Math.floor(this.#nudgeBytes / 2);
 		}
 	}
 
